@@ -162,33 +162,121 @@ std::uint32_t upload_rgba_texture(const unsigned char* pixels, int w, int h) {
     return static_cast<std::uint32_t>(tex);
 }
 
-// Downsample huge camera images cleanly to keep GPU memory & OpenGL 2.1 upload instant
-std::vector<unsigned char> downsample_rgba(const unsigned char* src, int sw, int sh, int& out_w, int& out_h) {
-    constexpr int kMaxDim = 1600;
-    if (sw <= kMaxDim && sh <= kMaxDim) {
-        out_w = sw;
-        out_h = sh;
-        return std::vector<unsigned char>(src, src + static_cast<std::size_t>(sw) * sh * 4);
+// Downsample image cleanly to max_dim and apply JPEG EXIF Orientation (3=180, 6=90 CW, 8=90 CCW)
+std::vector<unsigned char> downsample_and_orient_rgba(const unsigned char* src,
+                                                      int sw,
+                                                      int sh,
+                                                      int max_dim,
+                                                      int exif_orientation,
+                                                      int& out_w,
+                                                      int& out_h) {
+    int dw = sw;
+    int dh = sh;
+    float scale = 1.0f;
+    if (sw > max_dim || sh > max_dim) {
+        scale = static_cast<float>(max_dim) / static_cast<float>(std::max(sw, sh));
+        dw = std::max(1, static_cast<int>(std::round(static_cast<float>(sw) * scale)));
+        dh = std::max(1, static_cast<int>(std::round(static_cast<float>(sh) * scale)));
     }
 
-    const float scale = static_cast<float>(kMaxDim) / static_cast<float>(std::max(sw, sh));
-    out_w = std::max(1, static_cast<int>(std::round(static_cast<float>(sw) * scale)));
-    out_h = std::max(1, static_cast<int>(std::round(static_cast<float>(sh) * scale)));
-
-    std::vector<unsigned char> dst(static_cast<std::size_t>(out_w) * out_h * 4);
-    for (int y = 0; y < out_h; ++y) {
+    std::vector<unsigned char> tmp(static_cast<std::size_t>(dw) * dh * 4);
+    for (int y = 0; y < dh; ++y) {
         const int sy = std::min(sh - 1, static_cast<int>((static_cast<float>(y) + 0.5f) / scale));
-        for (int x = 0; x < out_w; ++x) {
+        for (int x = 0; x < dw; ++x) {
             const int sx = std::min(sw - 1, static_cast<int>((static_cast<float>(x) + 0.5f) / scale));
-            const std::size_t di = (static_cast<std::size_t>(y) * out_w + x) * 4;
+            const std::size_t di = (static_cast<std::size_t>(y) * dw + x) * 4;
             const std::size_t si = (static_cast<std::size_t>(sy) * sw + sx) * 4;
-            dst[di + 0] = src[si + 0];
-            dst[di + 1] = src[si + 1];
-            dst[di + 2] = src[si + 2];
-            dst[di + 3] = src[si + 3];
+            tmp[di + 0] = src[si + 0];
+            tmp[di + 1] = src[si + 1];
+            tmp[di + 2] = src[si + 2];
+            tmp[di + 3] = src[si + 3];
         }
     }
-    return dst;
+
+    if (exif_orientation == 6) {
+        // 90 deg CW: (x, y) -> (dh - 1 - y, x)
+        out_w = dh;
+        out_h = dw;
+        std::vector<unsigned char> rot(static_cast<std::size_t>(out_w) * out_h * 4);
+        for (int y = 0; y < dh; ++y) {
+            for (int x = 0; x < dw; ++x) {
+                const int rx = dh - 1 - y;
+                const int ry = x;
+                const std::size_t si = (static_cast<std::size_t>(y) * dw + x) * 4;
+                const std::size_t di = (static_cast<std::size_t>(ry) * out_w + rx) * 4;
+                rot[di + 0] = tmp[si + 0]; rot[di + 1] = tmp[si + 1];
+                rot[di + 2] = tmp[si + 2]; rot[di + 3] = tmp[si + 3];
+            }
+        }
+        return rot;
+    }
+    if (exif_orientation == 8) {
+        // 90 deg CCW: (x, y) -> (y, dw - 1 - x)
+        out_w = dh;
+        out_h = dw;
+        std::vector<unsigned char> rot(static_cast<std::size_t>(out_w) * out_h * 4);
+        for (int y = 0; y < dh; ++y) {
+            for (int x = 0; x < dw; ++x) {
+                const int rx = y;
+                const int ry = dw - 1 - x;
+                const std::size_t si = (static_cast<std::size_t>(y) * dw + x) * 4;
+                const std::size_t di = (static_cast<std::size_t>(ry) * out_w + rx) * 4;
+                rot[di + 0] = tmp[si + 0]; rot[di + 1] = tmp[si + 1];
+                rot[di + 2] = tmp[si + 2]; rot[di + 3] = tmp[si + 3];
+            }
+        }
+        return rot;
+    }
+    if (exif_orientation == 3) {
+        // 180 deg
+        out_w = dw;
+        out_h = dh;
+        std::vector<unsigned char> rot(static_cast<std::size_t>(out_w) * out_h * 4);
+        for (int y = 0; y < dh; ++y) {
+            for (int x = 0; x < dw; ++x) {
+                const int rx = dw - 1 - x;
+                const int ry = dh - 1 - y;
+                const std::size_t si = (static_cast<std::size_t>(y) * dw + x) * 4;
+                const std::size_t di = (static_cast<std::size_t>(ry) * out_w + rx) * 4;
+                rot[di + 0] = tmp[si + 0]; rot[di + 1] = tmp[si + 1];
+                rot[di + 2] = tmp[si + 2]; rot[di + 3] = tmp[si + 3];
+            }
+        }
+        return rot;
+    }
+
+    out_w = dw;
+    out_h = dh;
+    return tmp;
+}
+
+LoadedTexture load_photo_texture_with_cap(const observe::core::Photo& photo,
+                                          const std::filesystem::path& project_root,
+                                          int max_dim) {
+    std::error_code ec;
+    std::filesystem::path resolved(photo.file_path);
+    if (resolved.is_relative() && !project_root.empty()) {
+        const auto candidate = project_root / resolved;
+        if (std::filesystem::exists(candidate, ec) && !ec) {
+            resolved = candidate;
+        }
+    }
+
+    LoadedTexture loaded;
+    if (!photo.file_path.empty() && std::filesystem::exists(resolved, ec) && !ec) {
+        const auto exif = observe::core::read_jpeg_exif_file(resolved);
+        int sw = 0, sh = 0, comp = 0;
+        if (unsigned char* data = stbi_load(resolved.string().c_str(), &sw, &sh, &comp, 4)) {
+            int dw = 0, dh = 0;
+            auto scaled = downsample_and_orient_rgba(data, sw, sh, max_dim, exif.orientation, dw, dh);
+            stbi_image_free(data);
+            loaded.gl_id = upload_rgba_texture(scaled.data(), dw, dh);
+            loaded.width = dw;
+            loaded.height = dh;
+            loaded.is_placeholder = false;
+        }
+    }
+    return loaded;
 }
 
 // Generates a stylized placeholder photograph with distinct parallax/camera angle per demo photo
@@ -301,52 +389,68 @@ PhotoTextureCache::~PhotoTextureCache() {
     clear();
 }
 
-const LoadedTexture& PhotoTextureCache::get_or_load(const observe::core::Photo& photo,
-                                                    const std::filesystem::path& project_root) {
+void PhotoTextureCache::begin_frame(int max_thumb_loads_per_frame) {
+    thumb_budget_remaining_ = std::max(1, max_thumb_loads_per_frame);
+}
+
+const LoadedTexture* PhotoTextureCache::get_thumbnail_lazy(const observe::core::Photo& photo,
+                                                           const std::filesystem::path& project_root) {
     const std::string key = photo.id + "|" + photo.file_path;
-    if (auto it = cache_.find(key); it != cache_.end()) {
-        return it->second;
+    if (auto it = thumb_cache_.find(key); it != thumb_cache_.end()) {
+        return &it->second;
     }
-
-    std::error_code ec;
-    std::filesystem::path resolved(photo.file_path);
-    if (resolved.is_relative() && !project_root.empty()) {
-        const auto candidate = project_root / resolved;
-        if (std::filesystem::exists(candidate, ec) && !ec) {
-            resolved = candidate;
-        }
+    if (thumb_budget_remaining_ <= 0) {
+        return nullptr;
     }
+    --thumb_budget_remaining_;
 
-    LoadedTexture loaded;
-    if (!photo.file_path.empty() && std::filesystem::exists(resolved, ec) && !ec) {
-        int sw = 0, sh = 0, comp = 0;
-        if (unsigned char* data = stbi_load(resolved.string().c_str(), &sw, &sh, &comp, 4)) {
-            int dw = 0, dh = 0;
-            auto scaled = downsample_rgba(data, sw, sh, dw, dh);
-            stbi_image_free(data);
-            loaded.gl_id = upload_rgba_texture(scaled.data(), dw, dh);
-            loaded.width = dw;
-            loaded.height = dh;
-            loaded.is_placeholder = false;
-        }
-    }
-
+    LoadedTexture loaded = load_photo_texture_with_cap(photo, project_root, 180);
     if (loaded.gl_id == 0) {
         loaded = make_demo_placeholder_texture(photo);
     }
 
-    auto [it, _] = cache_.emplace(key, loaded);
-    return it->second;
+    auto [it, _] = thumb_cache_.emplace(key, loaded);
+    return &it->second;
+}
+
+const LoadedTexture& PhotoTextureCache::get_or_load(const observe::core::Photo& photo,
+                                                    const std::filesystem::path& project_root) {
+    const std::string key = photo.id + "|" + photo.file_path;
+    if (active_full_key_ == key && active_full_tex_.gl_id != 0) {
+        return active_full_tex_;
+    }
+
+    if (active_full_tex_.gl_id != 0) {
+        const GLuint old_id = static_cast<GLuint>(active_full_tex_.gl_id);
+        glDeleteTextures(1, &old_id);
+        active_full_tex_ = LoadedTexture{};
+    }
+
+    LoadedTexture loaded = load_photo_texture_with_cap(photo, project_root, 1600);
+    if (loaded.gl_id == 0) {
+        loaded = make_demo_placeholder_texture(photo);
+    }
+
+    active_full_key_ = key;
+    active_full_tex_ = loaded;
+    return active_full_tex_;
 }
 
 void PhotoTextureCache::clear() {
-    for (auto& [_, tex] : cache_) {
+    for (auto& [_, tex] : thumb_cache_) {
         if (tex.gl_id != 0) {
             const GLuint id = static_cast<GLuint>(tex.gl_id);
             glDeleteTextures(1, &id);
         }
     }
-    cache_.clear();
+    thumb_cache_.clear();
+
+    if (active_full_tex_.gl_id != 0) {
+        const GLuint id = static_cast<GLuint>(active_full_tex_.gl_id);
+        glDeleteTextures(1, &id);
+        active_full_tex_ = LoadedTexture{};
+    }
+    active_full_key_.clear();
 }
 
 } // namespace observe::app

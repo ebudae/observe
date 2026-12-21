@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <commdlg.h>
+#include <shobjidl.h>
 #endif
 
 namespace observe::app {
@@ -92,6 +93,43 @@ std::vector<std::filesystem::path> open_photos_dialog() {
     }
 #endif
     return results;
+}
+
+std::optional<std::filesystem::path> open_folder_dialog() {
+#ifdef _WIN32
+    std::optional<std::filesystem::path> result;
+    const HRESULT hr_init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool did_init = SUCCEEDED(hr_init);
+
+    IFileOpenDialog* dialog = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
+                                   IID_IFileOpenDialog, reinterpret_cast<void**>(&dialog)))) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dialog->GetOptions(&opts))) {
+            dialog->SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        dialog->SetTitle(L"Seleccionar carpeta con fotos");
+        if (SUCCEEDED(dialog->Show(nullptr))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+                PWSTR path_w = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path_w)) && path_w) {
+                    result = std::filesystem::path(path_w);
+                    CoTaskMemFree(path_w);
+                }
+                item->Release();
+            }
+        }
+        dialog->Release();
+    }
+
+    if (did_init) {
+        CoUninitialize();
+    }
+    return result;
+#else
+    return std::nullopt;
+#endif
 }
 
 std::optional<std::filesystem::path> open_model_dialog() {

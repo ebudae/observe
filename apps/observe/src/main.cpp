@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -245,18 +246,16 @@ void action_save_project(AppState& state, bool force_dialog) {
     }
 }
 
-void action_add_photos(AppState& state) {
-    Group* target_group = resolve_editable_atomic_group(state);
-    if (!target_group) {
-        state.log("Crea un grupo atómico antes de añadir fotos.");
-        return;
-    }
+void import_photo_files_into_group(AppState& state,
+                                   Group* target_group,
+                                   const std::vector<std::filesystem::path>& files) {
+    if (!target_group || files.empty()) return;
 
-    const auto files = open_photos_dialog();
-    if (files.empty()) return;
-
+    const std::size_t n = files.size();
     const std::size_t start_count = target_group->photo_ids.size();
-    for (std::size_t i = 0; i < files.size(); ++i) {
+    const double ring_radius = (n > 40) ? 4.2 : 3.2;
+
+    for (std::size_t i = 0; i < n; ++i) {
         const auto& fp = files[i];
         Photo ph;
         ph.id = "photo-" + std::to_string(state.project.photos.size() + 1);
@@ -272,18 +271,22 @@ void action_add_photos(AppState& state) {
             ph.height = h;
         }
 
-        // Automatically read JPEG EXIF (phone make/model/focal) & bind shared CameraProfile (Rule R-10)
+        // Automatically read JPEG EXIF (phone make/model/focal/orientation) & bind shared CameraProfile (Rule R-10)
         const ExifMetadata exif = read_jpeg_exif_file(fp);
+        if (exif.orientation == 6 || exif.orientation == 8) {
+            std::swap(ph.width, ph.height);
+        }
         CameraProfile& cam_prof = state.project.find_or_create_camera_profile_from_exif(exif, ph.width, ph.height);
         ph.camera_profile_id = cam_prof.id;
         ph.intrinsics = cam_prof.intrinsics;
 
-        // Place initial editable manual prior in a clean arc facing the origin
-        const double angle = glm::radians(-45.0 + 18.0 * static_cast<double>(start_count + i));
-        const double r = 5.0;
+        // Distribute initial editable manual priors cleanly around a full circle (handles 5 to 500+ photos cleanly)
+        const double denom = static_cast<double>(std::max<std::size_t>(1, start_count + n));
+        const double angle = (2.0 * 3.14159265358979323846) * static_cast<double>(start_count + i) / denom;
+        const double height = 1.35 + 0.15 * std::sin(angle * 2.0);
         ph.prior_pose = CameraPose::look_at(
-            {r * std::sin(angle), 1.65, r * std::cos(angle)},
-            {0.0, 1.2, 0.0},
+            {ring_radius * std::sin(angle), height, ring_radius * std::cos(angle)},
+            {0.0, 0.75, 0.0},
             Provenance::Manual,
             0.5);
 
@@ -305,6 +308,44 @@ void action_add_photos(AppState& state) {
     }
     state.log("Añadidas " + std::to_string(files.size()) + " foto(s) a '" + target_group->name +
               "' (" + std::to_string(pending.size()) + " pendientes aditivas)" + cam_summary);
+}
+
+void action_add_photos(AppState& state) {
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Crea un grupo antes de añadir fotos.");
+        return;
+    }
+    const auto files = open_photos_dialog();
+    import_photo_files_into_group(state, target_group, files);
+}
+
+void action_add_photo_folder(AppState& state) {
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Crea un grupo antes de importar una carpeta.");
+        return;
+    }
+    auto folder = open_folder_dialog();
+    if (!folder) return;
+
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(*folder, ec)) {
+        if (ec || !entry.is_regular_file()) continue;
+        std::string ext = entry.path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" || ext == ".tga") {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+        state.log("No se encontraron imágenes (.jpg/.png) en " + folder->string());
+        return;
+    }
+    target_group->folder_path = folder->string();
+    import_photo_files_into_group(state, target_group, files);
 }
 
 void action_import_model(AppState& state) {
@@ -705,6 +746,7 @@ int main(int argc, char* argv[]) {
         const float scale_y = static_cast<float>(draw_h) / H;
 
         // ==================== Begin Dear ImGui Frame ====================
+        state.tex_cache.begin_frame(4); // Progressive lazy thumbnail uploads (smooth even with 200+ phone photos)
         imgui_bridge.new_frame(window);
 
         float menu_h = 26.0f;
@@ -727,6 +769,9 @@ int main(int argc, char* argv[]) {
                 ImGui::Separator();
                 if (ImGui::MenuItem("Añadir fotos al grupo activo...")) {
                     action_add_photos(state);
+                }
+                if (ImGui::MenuItem("Importar carpeta completa de fotos...")) {
+                    action_add_photo_folder(state);
                 }
                 if (ImGui::MenuItem("Importar modelo 3D (.obj/.ply/.gltf/.fbx)...")) {
                     action_import_model(state);
@@ -783,10 +828,12 @@ int main(int argc, char* argv[]) {
             ImGui::Separator();
             ImGui::TextDisabled("%s", state.project.name.c_str());
 
-            const float quick_w = 345.0f;
+            const float quick_w = 420.0f;
             if (ImGui::GetContentRegionAvail().x > quick_w) {
                 ImGui::SetCursorPosX(ImGui::GetWindowWidth() - quick_w);
                 if (ImGui::SmallButton("+ Nuevo")) state.open_new_project_modal = true;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+ Carpeta")) action_add_photo_folder(state);
                 ImGui::SameLine();
                 if (ImGui::SmallButton("+ Fotos")) action_add_photos(state);
                 ImGui::SameLine();
@@ -1253,19 +1300,25 @@ int main(int argc, char* argv[]) {
                             ImGui::PushStyleColor(ImGuiCol_Border, is_sel ? ImVec4(0.95f, 0.68f, 0.22f, 1.0f) : ImVec4(0.25f, 0.28f, 0.33f, 1.0f));
 
                             if (ImGui::BeginChild("##card", ImVec2(card_w, card_h), true, ImGuiWindowFlags_NoScrollbar)) {
-                                if (ph) {
-                                    const auto& tex = state.tex_cache.get_or_load(*ph, state.project.root_directory);
-                                    if (tex.gl_id != 0) {
-                                        if (ImGui::ImageButton("##thumb",
-                                                               static_cast<ImTextureID>(static_cast<uintptr_t>(tex.gl_id)),
-                                                               ImVec2(card_w - 22.0f, thumb_h - 6.0f))) {
-                                            state.selected_camera_idx = i;
-                                        }
-                                        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                                            state.selected_camera_idx = i;
-                                            state.center_mode = CenterViewMode::PhotoLayers2D;
-                                            state.log("Abriendo Capas 2D desde tira: " + cam.photo_name);
-                                        }
+                                // Only decode/upload thumbnail if this card is actually visible in the scroll strip!
+                                const bool card_visible = ImGui::IsRectVisible(ImVec2(card_w, card_h));
+                                const LoadedTexture* tex = (ph && card_visible)
+                                    ? state.tex_cache.get_thumbnail_lazy(*ph, state.project.root_directory)
+                                    : nullptr;
+                                if (tex && tex->gl_id != 0) {
+                                    if (ImGui::ImageButton("##thumb",
+                                                           static_cast<ImTextureID>(static_cast<uintptr_t>(tex->gl_id)),
+                                                           ImVec2(card_w - 22.0f, thumb_h - 6.0f))) {
+                                        state.selected_camera_idx = i;
+                                    }
+                                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                                        state.selected_camera_idx = i;
+                                        state.center_mode = CenterViewMode::PhotoLayers2D;
+                                        state.log("Abriendo Capas 2D desde tira: " + cam.photo_name);
+                                    }
+                                } else {
+                                    if (ImGui::Button("Cargando...", ImVec2(card_w - 16.0f, thumb_h))) {
+                                        state.selected_camera_idx = i;
                                     }
                                 }
                                 ImGui::TextUnformatted(cam.photo_name.c_str());

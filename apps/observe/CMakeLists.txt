@@ -24,5 +24,5 @@ target_link_libraries(observe_app
 )
 
 if(WIN32)
-    target_link_libraries(observe_app PRIVATE comdlg32)
+    target_link_libraries(observe_app PRIVATE comdlg32 ole32)
 endif()

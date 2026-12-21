@@ -46,12 +46,24 @@ class PhotoTextureCache {
 public:
     ~PhotoTextureCache();
 
+    // Resets per-frame lazy thumbnail upload budget (call once per frame before UI)
+    void begin_frame(int max_thumb_loads_per_frame = 3);
+
+    // Lightweight thumbnail (~180px max) for scrollable strips with hundreds/thousands of photos.
+    // Returns nullptr if budget for this frame was reached (will load smoothly on subsequent frames).
+    const LoadedTexture* get_thumbnail_lazy(const observe::core::Photo& photo,
+                                            const std::filesystem::path& project_root);
+
+    // High-res texture (~1600px max) for the single active photo in the 2D Layer Editor.
     const LoadedTexture& get_or_load(const observe::core::Photo& photo,
                                      const std::filesystem::path& project_root);
     void clear();
 
 private:
-    std::unordered_map<std::string, LoadedTexture> cache_;
+    std::unordered_map<std::string, LoadedTexture> thumb_cache_;
+    std::string active_full_key_;
+    LoadedTexture active_full_tex_;
+    int thumb_budget_remaining_ = 3;
 };
 
 } // namespace observe::app
