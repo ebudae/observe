@@ -19,7 +19,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 namespace observe::app {
@@ -250,65 +254,228 @@ std::vector<unsigned char> downsample_and_orient_rgba(const unsigned char* src,
     return tmp;
 }
 
-LoadedTexture load_photo_texture_with_cap(const observe::core::Photo& photo,
-                                          const std::filesystem::path& project_root,
-                                          int max_dim) {
+struct DecodedPixels {
+    std::vector<unsigned char> rgba;
+    int width = 0;
+    int height = 0;
+    bool is_placeholder = false;
+    double sharpness_score = -1.0;
+};
+
+struct ThumbCacheHeader {
+    std::uint32_t magic = 0x4F544842u; // "OTHB"
+    std::uint32_t version = 1u;
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::uint64_t source_size = 0;
+    std::int64_t source_mtime = 0;
+    double sharpness_score = -1.0;
+};
+
+std::uint64_t fnv1a_64(const std::string& s) noexcept {
+    std::uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : s) {
+        h ^= static_cast<std::uint64_t>(c);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+std::filesystem::path resolve_photo_path(const std::string& file_path,
+                                         const std::filesystem::path& project_root) {
     std::error_code ec;
-    std::filesystem::path resolved(photo.file_path);
+    std::filesystem::path resolved(file_path);
     if (resolved.is_relative() && !project_root.empty()) {
         const auto candidate = project_root / resolved;
         if (std::filesystem::exists(candidate, ec) && !ec) {
-            resolved = candidate;
+            return candidate;
         }
     }
-
-    LoadedTexture loaded;
-    if (!photo.file_path.empty() && std::filesystem::exists(resolved, ec) && !ec) {
-        const auto exif = observe::core::read_jpeg_exif_file(resolved);
-        int sw = 0, sh = 0, comp = 0;
-        if (unsigned char* data = stbi_load(resolved.string().c_str(), &sw, &sh, &comp, 4)) {
-            // Compute full-resolution sharpness (Laplacian variance) on a center <= 512x512 crop (~1ms, zero extra disk I/O)
-            const int cw = std::min(sw, 512);
-            const int ch = std::min(sh, 512);
-            const int ox = (sw - cw) / 2;
-            const int oy = (sh - ch) / 2;
-            std::vector<std::uint8_t> gray(static_cast<std::size_t>(cw) * ch);
-            for (int y = 0; y < ch; ++y) {
-                for (int x = 0; x < cw; ++x) {
-                    const std::size_t si = (static_cast<std::size_t>(oy + y) * sw + (ox + x)) * 4;
-                    const int lum = (77 * data[si + 0] + 150 * data[si + 1] + 29 * data[si + 2]) >> 8;
-                    gray[static_cast<std::size_t>(y) * cw + x] = static_cast<std::uint8_t>(lum);
-                }
-            }
-            loaded.sharpness_score = observe::core::compute_laplacian_variance(gray.data(), cw, ch);
-
-            int dw = 0, dh = 0;
-            auto scaled = downsample_and_orient_rgba(data, sw, sh, max_dim, exif.orientation, dw, dh);
-            stbi_image_free(data);
-            loaded.gl_id = upload_rgba_texture(scaled.data(), dw, dh);
-            loaded.width = dw;
-            loaded.height = dh;
-            loaded.is_placeholder = false;
-        }
-    }
-    return loaded;
+    return resolved;
 }
 
-// Generates a stylized placeholder photograph with distinct parallax/camera angle per demo photo
-LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
-    constexpr int w = 640;
-    constexpr int h = 480;
-    std::vector<unsigned char> px(static_cast<std::size_t>(w) * h * 4, 255);
-
-    const bool is_south = (photo.id.find("s0") != std::string::npos);
-
-    // Derive camera parallax shift from photo pose X coordinate so each demo photo looks visibly distinct
-    float cam_x = 0.0f;
-    if (photo.computed_pose.has_value()) {
-        cam_x = static_cast<float>(photo.computed_pose->position.x);
-    } else if (photo.prior_pose.has_value()) {
-        cam_x = static_cast<float>(photo.prior_pose->position.x);
+std::filesystem::path get_thumb_cache_file(const std::filesystem::path& resolved_photo,
+                                           const std::filesystem::path& project_root) {
+    std::error_code ec;
+    std::filesystem::path cache_dir;
+    if (!project_root.empty() && std::filesystem::exists(project_root, ec) && !ec) {
+        cache_dir = project_root / ".observe_thumbs";
+    } else {
+        const auto tmp = std::filesystem::temp_directory_path(ec);
+        if (ec || tmp.empty()) return {};
+        cache_dir = tmp / "observe_thumb_cache";
     }
+
+    std::filesystem::path norm = resolved_photo.lexically_normal();
+    const std::uint64_t hash = fnv1a_64(norm.string());
+    std::ostringstream oss;
+    oss << std::hex << std::setw(16) << std::setfill('0') << hash << ".othumb";
+    return cache_dir / oss.str();
+}
+
+bool read_thumb_disk_cache(const std::filesystem::path& cache_file,
+                           std::uint64_t source_size,
+                           std::int64_t source_mtime,
+                           DecodedPixels& out) {
+    if (cache_file.empty()) return false;
+    std::ifstream in(cache_file, std::ios::binary);
+    if (!in.is_open()) return false;
+
+    ThumbCacheHeader hdr{};
+    in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!in || hdr.magic != 0x4F544842u || hdr.version != 1u) return false;
+    if (hdr.source_size != source_size || hdr.source_mtime != source_mtime) return false;
+    if (hdr.width <= 0 || hdr.height <= 0 || hdr.width > 512 || hdr.height > 512) return false;
+
+    const std::size_t byte_count = static_cast<std::size_t>(hdr.width) * static_cast<std::size_t>(hdr.height) * 4u;
+    out.rgba.resize(byte_count);
+    in.read(reinterpret_cast<char*>(out.rgba.data()), static_cast<std::streamsize>(byte_count));
+    if (!in) {
+        out.rgba.clear();
+        return false;
+    }
+
+    out.width = hdr.width;
+    out.height = hdr.height;
+    out.sharpness_score = hdr.sharpness_score;
+    out.is_placeholder = false;
+    return true;
+}
+
+void write_thumb_disk_cache(const std::filesystem::path& cache_file,
+                            std::uint64_t source_size,
+                            std::int64_t source_mtime,
+                            const DecodedPixels& data) {
+    if (cache_file.empty() || data.rgba.empty() || data.width <= 0 || data.height <= 0) return;
+
+    std::error_code ec;
+    std::filesystem::create_directories(cache_file.parent_path(), ec);
+    if (ec) return;
+
+    // Write to per-thread temp file then atomically rename to avoid readers seeing partial files
+    const auto tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    std::filesystem::path tmp_file = cache_file;
+    tmp_file += "." + std::to_string(tid_hash) + ".tmp";
+
+    {
+        std::ofstream out(tmp_file, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return;
+
+        ThumbCacheHeader hdr{};
+        hdr.width = data.width;
+        hdr.height = data.height;
+        hdr.source_size = source_size;
+        hdr.source_mtime = source_mtime;
+        hdr.sharpness_score = data.sharpness_score;
+        out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        out.write(reinterpret_cast<const char*>(data.rgba.data()),
+                  static_cast<std::streamsize>(data.rgba.size()));
+        if (!out) {
+            out.close();
+            std::filesystem::remove(tmp_file, ec);
+            return;
+        }
+    }
+
+    std::filesystem::rename(tmp_file, cache_file, ec);
+    if (ec) {
+        // On Windows, rename over an existing file can fail if raced; remove temp cleanly
+        std::filesystem::remove(cache_file, ec);
+        ec.clear();
+        std::filesystem::rename(tmp_file, cache_file, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_file, ec);
+        }
+    }
+}
+
+DecodedPixels decode_photo_pixels_with_cap(const std::string& file_path,
+                                           const std::filesystem::path& project_root,
+                                           int max_dim,
+                                           bool use_disk_cache) {
+    DecodedPixels decoded;
+    if (file_path.empty()) return decoded;
+
+    std::error_code ec;
+    const std::filesystem::path resolved = resolve_photo_path(file_path, project_root);
+    if (!std::filesystem::exists(resolved, ec) || ec) {
+        return decoded;
+    }
+
+    std::uint64_t src_size = 0;
+    std::int64_t src_mtime = 0;
+    std::filesystem::path cache_file;
+    if (use_disk_cache) {
+        src_size = std::filesystem::file_size(resolved, ec);
+        if (ec) src_size = 0;
+        ec.clear();
+        const auto wt = std::filesystem::last_write_time(resolved, ec);
+        if (!ec) {
+            src_mtime = static_cast<std::int64_t>(wt.time_since_epoch().count());
+        }
+        cache_file = get_thumb_cache_file(resolved, project_root);
+        if (read_thumb_disk_cache(cache_file, src_size, src_mtime, decoded)) {
+            return decoded;
+        }
+    }
+
+    // Single sequential read supports Unicode Windows paths and avoids opening NTFS files twice
+    std::ifstream in(resolved, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return decoded;
+    const std::streamsize sz = in.tellg();
+    if (sz <= 0 || sz > 256 * 1024 * 1024) return decoded;
+    in.seekg(0, std::ios::beg);
+    std::vector<std::uint8_t> raw_bytes(static_cast<std::size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(raw_bytes.data()), sz)) {
+        return decoded;
+    }
+
+    const auto exif = observe::core::parse_jpeg_exif_bytes(raw_bytes.data(), raw_bytes.size());
+    int sw = 0, sh = 0, comp = 0;
+    if (unsigned char* data = stbi_load_from_memory(raw_bytes.data(),
+                                                    static_cast<int>(raw_bytes.size()),
+                                                    &sw,
+                                                    &sh,
+                                                    &comp,
+                                                    4)) {
+        // Compute full-resolution sharpness (Laplacian variance) on a center <= 512x512 crop
+        const int cw = std::min(sw, 512);
+        const int ch = std::min(sh, 512);
+        const int ox = (sw - cw) / 2;
+        const int oy = (sh - ch) / 2;
+        std::vector<std::uint8_t> gray(static_cast<std::size_t>(cw) * ch);
+        for (int y = 0; y < ch; ++y) {
+            for (int x = 0; x < cw; ++x) {
+                const std::size_t si = (static_cast<std::size_t>(oy + y) * sw + (ox + x)) * 4;
+                const int lum = (77 * data[si + 0] + 150 * data[si + 1] + 29 * data[si + 2]) >> 8;
+                gray[static_cast<std::size_t>(y) * cw + x] = static_cast<std::uint8_t>(lum);
+            }
+        }
+        decoded.sharpness_score = observe::core::compute_laplacian_variance(gray.data(), cw, ch);
+
+        int dw = 0, dh = 0;
+        decoded.rgba = downsample_and_orient_rgba(data, sw, sh, max_dim, exif.orientation, dw, dh);
+        stbi_image_free(data);
+        decoded.width = dw;
+        decoded.height = dh;
+        decoded.is_placeholder = false;
+
+        if (use_disk_cache && !cache_file.empty()) {
+            write_thumb_disk_cache(cache_file, src_size, src_mtime, decoded);
+        }
+    }
+    return decoded;
+}
+
+// Generates a stylized placeholder photograph (pure CPU, safe to run on background worker threads)
+DecodedPixels make_demo_placeholder_pixels(const std::string& photo_id, float cam_x, int w, int h) {
+    DecodedPixels out;
+    out.width = w;
+    out.height = h;
+    out.is_placeholder = true;
+    out.rgba.assign(static_cast<std::size_t>(w) * h * 4, 255);
+
+    const bool is_south = (photo_id.find("s0") != std::string::npos);
     const float parallax = std::clamp(cam_x * 0.032f, -0.22f, 0.22f);
     const float warm_tint = is_south ? 0.10f : -0.02f;
 
@@ -319,7 +486,6 @@ LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
             float r = 0.14f, g = 0.17f, b = 0.22f;
 
             if (v < 0.26f) {
-                // Sky gradient with directional sun glow depending on camera angle
                 const float t = v / 0.26f;
                 const float sun_u = is_south ? (0.72f - parallax) : (0.28f - parallax);
                 const float sun_glow = std::max(0.0f, 1.0f - std::abs(u - sun_u) * 3.5f) * 0.18f;
@@ -327,7 +493,6 @@ LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
                 g = (is_south ? (0.34f + 0.18f * t) : (0.30f + 0.22f * t)) + sun_glow * 0.85f;
                 b = (is_south ? (0.46f + 0.14f * t) : (0.56f + 0.16f * t)) + sun_glow * 0.4f;
             } else if (v >= 0.72f) {
-                // Perspective stone plaza tiles shifting with camera X
                 const float depth = 0.25f + (v - 0.72f) * 4.2f;
                 const float tile_x = (u - 0.5f) / depth * 2.2f + cam_x * 0.35f;
                 const float tile_z = 1.0f / depth * 2.2f;
@@ -338,7 +503,6 @@ LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
                 g = 0.31f * checker;
                 b = 0.27f * checker;
             } else {
-                // Background facade wall & shifted arches
                 r = 0.26f + warm_tint * 0.5f;
                 g = 0.27f;
                 b = 0.30f;
@@ -357,7 +521,6 @@ LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
                 }
             }
 
-            // Central statue silhouette (subtle parallax in foreground)
             const float statue_u = 0.50f - parallax * 0.25f;
             if (std::abs(u - statue_u) < 0.055f && v > 0.36f && v < 0.72f) {
                 const float rim = 0.85f + 0.25f * ((u - statue_u) / 0.055f);
@@ -366,7 +529,6 @@ LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
                 b = 0.26f * rim;
             }
 
-            // Parked van silhouette in north session (foreground right parallax)
             const float van_u = 0.79f - parallax * 0.55f;
             if (!is_south && std::abs(u - van_u) < 0.11f && v > 0.56f && v < 0.75f) {
                 r = 0.52f;
@@ -374,7 +536,6 @@ LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
                 b = 0.24f;
             }
 
-            // Trees at left/right flanks
             const float tree_l = 0.10f - parallax * 0.45f;
             if (std::abs(u - tree_l) < 0.07f && v > 0.30f && v < 0.72f) {
                 r = 0.18f;
@@ -383,29 +544,119 @@ LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
             }
 
             const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4;
-            px[idx + 0] = static_cast<unsigned char>(std::clamp(r, 0.0f, 1.0f) * 255.0f);
-            px[idx + 1] = static_cast<unsigned char>(std::clamp(g, 0.0f, 1.0f) * 255.0f);
-            px[idx + 2] = static_cast<unsigned char>(std::clamp(b, 0.0f, 1.0f) * 255.0f);
-            px[idx + 3] = 255;
+            out.rgba[idx + 0] = static_cast<unsigned char>(std::clamp(r, 0.0f, 1.0f) * 255.0f);
+            out.rgba[idx + 1] = static_cast<unsigned char>(std::clamp(g, 0.0f, 1.0f) * 255.0f);
+            out.rgba[idx + 2] = static_cast<unsigned char>(std::clamp(b, 0.0f, 1.0f) * 255.0f);
+            out.rgba[idx + 3] = 255;
         }
     }
+    return out;
+}
 
-    LoadedTexture tex;
-    tex.gl_id = upload_rgba_texture(px.data(), w, h);
-    tex.width = w;
-    tex.height = h;
-    tex.is_placeholder = true;
-    return tex;
+float extract_demo_cam_x(const observe::core::Photo& photo) noexcept {
+    if (photo.computed_pose.has_value()) {
+        return static_cast<float>(photo.computed_pose->position.x);
+    }
+    if (photo.prior_pose.has_value()) {
+        return static_cast<float>(photo.prior_pose->position.x);
+    }
+    return 0.0f;
 }
 
 } // namespace
 
 PhotoTextureCache::~PhotoTextureCache() {
-    clear();
+    shutdown();
 }
 
-void PhotoTextureCache::begin_frame(int max_thumb_loads_per_frame) {
-    thumb_budget_remaining_ = std::max(1, max_thumb_loads_per_frame);
+void PhotoTextureCache::ensure_workers_started() {
+    std::lock_guard<std::mutex> lock(queue_mtx_);
+    if (workers_started_ || stopping_) return;
+    workers_started_ = true;
+    const unsigned int hw = std::thread::hardware_concurrency();
+    const unsigned int count = std::clamp(hw > 1 ? hw - 1 : 2u, 2u, 8u);
+    workers_.reserve(count);
+    for (unsigned int i = 0; i < count; ++i) {
+        workers_.emplace_back([this]() { worker_loop(); });
+    }
+}
+
+void PhotoTextureCache::worker_loop() {
+    while (true) {
+        ThumbJob job;
+        {
+            std::unique_lock<std::mutex> lock(queue_mtx_);
+            queue_cv_.wait(lock, [this]() { return stopping_ || !pending_jobs_.empty(); });
+            if (stopping_) return;
+            job = std::move(pending_jobs_.front());
+            pending_jobs_.pop_front();
+            ++active_workers_;
+        }
+
+        // Skip stale jobs from an old project right away
+        bool stale = false;
+        {
+            std::lock_guard<std::mutex> lock(queue_mtx_);
+            stale = (job.generation != generation_);
+        }
+
+        DecodedPixels px;
+        if (!stale) {
+            px = decode_photo_pixels_with_cap(job.file_path, job.project_root, 180, true);
+            if (px.rgba.empty()) {
+                px = make_demo_placeholder_pixels(job.photo_id, job.demo_cam_x, 240, 180);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(queue_mtx_);
+            if (active_workers_ > 0) --active_workers_;
+            if (!stale && job.generation == generation_ && !px.rgba.empty()) {
+                DecodedThumb done;
+                done.key = std::move(job.key);
+                done.rgba = std::move(px.rgba);
+                done.width = px.width;
+                done.height = px.height;
+                done.is_placeholder = px.is_placeholder;
+                done.sharpness_score = px.sharpness_score;
+                done.generation = job.generation;
+                completed_thumbs_.push_back(std::move(done));
+            }
+        }
+    }
+}
+
+void PhotoTextureCache::begin_frame(int max_thumb_uploads_per_frame) {
+    std::vector<DecodedThumb> ready;
+    std::uint64_t current_gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(queue_mtx_);
+        current_gen = generation_;
+        if (!completed_thumbs_.empty()) {
+            const std::size_t take = std::min<std::size_t>(
+                completed_thumbs_.size(),
+                static_cast<std::size_t>(std::max(1, max_thumb_uploads_per_frame)));
+            ready.reserve(take);
+            for (std::size_t i = 0; i < take; ++i) {
+                ready.push_back(std::move(completed_thumbs_[i]));
+            }
+            completed_thumbs_.erase(completed_thumbs_.begin(),
+                                    completed_thumbs_.begin() + static_cast<std::ptrdiff_t>(take));
+        }
+    }
+
+    for (auto& item : ready) {
+        if (item.generation != current_gen || item.rgba.empty()) continue;
+        if (thumb_cache_.find(item.key) != thumb_cache_.end()) continue;
+
+        LoadedTexture tex;
+        tex.gl_id = upload_rgba_texture(item.rgba.data(), item.width, item.height);
+        tex.width = item.width;
+        tex.height = item.height;
+        tex.is_placeholder = item.is_placeholder;
+        tex.sharpness_score = item.sharpness_score;
+        thumb_cache_.emplace(std::move(item.key), tex);
+    }
 }
 
 const LoadedTexture* PhotoTextureCache::get_thumbnail_lazy(const observe::core::Photo& photo,
@@ -414,18 +665,28 @@ const LoadedTexture* PhotoTextureCache::get_thumbnail_lazy(const observe::core::
     if (auto it = thumb_cache_.find(key); it != thumb_cache_.end()) {
         return &it->second;
     }
-    if (thumb_budget_remaining_ <= 0) {
-        return nullptr;
-    }
-    --thumb_budget_remaining_;
 
-    LoadedTexture loaded = load_photo_texture_with_cap(photo, project_root, 180);
-    if (loaded.gl_id == 0) {
-        loaded = make_demo_placeholder_texture(photo);
+    ensure_workers_started();
+    {
+        std::lock_guard<std::mutex> lock(queue_mtx_);
+        if (in_flight_keys_.insert(key).second) {
+            ThumbJob job;
+            job.key = key;
+            job.photo_id = photo.id;
+            job.file_path = photo.file_path;
+            job.project_root = project_root;
+            job.demo_cam_x = extract_demo_cam_x(photo);
+            job.generation = generation_;
+            pending_jobs_.push_back(std::move(job));
+            queue_cv_.notify_one();
+        }
     }
+    return nullptr;
+}
 
-    auto [it, _] = thumb_cache_.emplace(key, loaded);
-    return &it->second;
+std::size_t PhotoTextureCache::pending_thumbnail_count() const {
+    std::lock_guard<std::mutex> lock(queue_mtx_);
+    return pending_jobs_.size() + active_workers_ + completed_thumbs_.size();
 }
 
 const LoadedTexture& PhotoTextureCache::get_or_load(const observe::core::Photo& photo,
@@ -441,10 +702,17 @@ const LoadedTexture& PhotoTextureCache::get_or_load(const observe::core::Photo& 
         active_full_tex_ = LoadedTexture{};
     }
 
-    LoadedTexture loaded = load_photo_texture_with_cap(photo, project_root, 1600);
-    if (loaded.gl_id == 0) {
-        loaded = make_demo_placeholder_texture(photo);
+    DecodedPixels px = decode_photo_pixels_with_cap(photo.file_path, project_root, 1600, false);
+    if (px.rgba.empty()) {
+        px = make_demo_placeholder_pixels(photo.id, extract_demo_cam_x(photo), 640, 480);
     }
+
+    LoadedTexture loaded;
+    loaded.gl_id = upload_rgba_texture(px.rgba.data(), px.width, px.height);
+    loaded.width = px.width;
+    loaded.height = px.height;
+    loaded.is_placeholder = px.is_placeholder;
+    loaded.sharpness_score = px.sharpness_score;
 
     active_full_key_ = key;
     active_full_tex_ = loaded;
@@ -452,6 +720,14 @@ const LoadedTexture& PhotoTextureCache::get_or_load(const observe::core::Photo& 
 }
 
 void PhotoTextureCache::clear() {
+    {
+        std::lock_guard<std::mutex> lock(queue_mtx_);
+        ++generation_;
+        pending_jobs_.clear();
+        in_flight_keys_.clear();
+        completed_thumbs_.clear();
+    }
+
     for (auto& [_, tex] : thumb_cache_) {
         if (tex.gl_id != 0) {
             const GLuint id = static_cast<GLuint>(tex.gl_id);
@@ -466,6 +742,24 @@ void PhotoTextureCache::clear() {
         active_full_tex_ = LoadedTexture{};
     }
     active_full_key_.clear();
+}
+
+void PhotoTextureCache::shutdown() {
+    {
+        std::lock_guard<std::mutex> lock(queue_mtx_);
+        stopping_ = true;
+        ++generation_;
+        pending_jobs_.clear();
+        in_flight_keys_.clear();
+        completed_thumbs_.clear();
+    }
+    queue_cv_.notify_all();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
+    workers_.clear();
+    workers_started_ = false;
+    clear();
 }
 
 } // namespace observe::app

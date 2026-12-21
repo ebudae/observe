@@ -3,11 +3,16 @@
 #include "observe/core/environment.hpp"
 #include "observe/core/project.hpp"
 
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace observe::app {
@@ -47,24 +52,60 @@ class PhotoTextureCache {
 public:
     ~PhotoTextureCache();
 
-    // Resets per-frame lazy thumbnail upload budget (call once per frame before UI)
-    void begin_frame(int max_thumb_loads_per_frame = 3);
+    // Uploads ready background-decoded thumbnails to OpenGL (non-blocking; call once per frame on GL thread).
+    void begin_frame(int max_thumb_uploads_per_frame = 32);
 
-    // Lightweight thumbnail (~180px max) for scrollable strips with hundreds/thousands of photos.
-    // Returns nullptr if budget for this frame was reached (will load smoothly on subsequent frames).
+    // Lightweight thumbnail (~180px max) for scrollable strips and 3D frustum previews.
+    // Returns cached GPU texture immediately if ready; otherwise queues async background decode + disk cache lookup.
     const LoadedTexture* get_thumbnail_lazy(const observe::core::Photo& photo,
                                             const std::filesystem::path& project_root);
+
+    // Number of thumbnails currently queued or decoding in background worker threads.
+    [[nodiscard]] std::size_t pending_thumbnail_count() const;
 
     // High-res texture (~1600px max) for the single active photo in the 2D Layer Editor.
     const LoadedTexture& get_or_load(const observe::core::Photo& photo,
                                      const std::filesystem::path& project_root);
     void clear();
+    void shutdown();
 
 private:
+    struct ThumbJob {
+        std::string key;
+        std::string photo_id;
+        std::string file_path;
+        std::filesystem::path project_root;
+        float demo_cam_x = 0.0f;
+        std::uint64_t generation = 0;
+    };
+
+    struct DecodedThumb {
+        std::string key;
+        std::vector<unsigned char> rgba;
+        int width = 0;
+        int height = 0;
+        bool is_placeholder = false;
+        double sharpness_score = -1.0;
+        std::uint64_t generation = 0;
+    };
+
+    void ensure_workers_started();
+    void worker_loop();
+
     std::unordered_map<std::string, LoadedTexture> thumb_cache_;
     std::string active_full_key_;
     LoadedTexture active_full_tex_;
-    int thumb_budget_remaining_ = 3;
+
+    mutable std::mutex queue_mtx_;
+    std::condition_variable queue_cv_;
+    std::deque<ThumbJob> pending_jobs_;
+    std::unordered_set<std::string> in_flight_keys_;
+    std::vector<DecodedThumb> completed_thumbs_;
+    std::vector<std::thread> workers_;
+    std::uint64_t generation_ = 1;
+    std::size_t active_workers_ = 0;
+    bool workers_started_ = false;
+    bool stopping_ = false;
 };
 
 } // namespace observe::app

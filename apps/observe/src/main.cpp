@@ -865,7 +865,7 @@ int main(int argc, char* argv[]) {
         const float scale_y = static_cast<float>(draw_h) / H;
 
         // ==================== Begin Dear ImGui Frame ====================
-        state.tex_cache.begin_frame(4); // Progressive lazy thumbnail uploads (smooth even with 200+ phone photos)
+        state.tex_cache.begin_frame(32); // Upload ready background-decoded thumbnails (zero main-thread JPEG I/O)
         imgui_bridge.new_frame(window);
 
         float menu_h = 26.0f;
@@ -1435,6 +1435,11 @@ int main(int argc, char* argv[]) {
             ImGui::PopStyleColor();
 
             ImGui::SameLine();
+            const std::size_t pending_thumbs = state.tex_cache.pending_thumbnail_count();
+            if (pending_thumbs > 0) {
+                ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "|  Miniaturas: %zu pendientes...", pending_thumbs);
+                ImGui::SameLine();
+            }
             ImGui::TextDisabled("|  %s", state.status_message.c_str());
             ImGui::Separator();
 
@@ -1706,7 +1711,7 @@ int main(int argc, char* argv[]) {
     }
 
     state.layer_editor.release_gpu_resources();
-    state.tex_cache.clear();
+    state.tex_cache.shutdown();
     imgui_bridge.shutdown();
     ImGui::DestroyContext();
 
