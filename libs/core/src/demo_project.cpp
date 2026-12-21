@@ -299,43 +299,6 @@ Project create_demo_project() {
     proj.groups.push_back(std::move(grp_north));
     proj.groups.push_back(std::move(grp_south));
 
-    // ==================== GROUP 3: Non-Destructive Merged Group ====================
-    MergedGroupChild north_child;
-    north_child.child_group_id = "grp-north";
-    north_child.transform = Transform3D{};
-    north_child.locked = true;
-    north_child.provenance = Provenance::Manual;
-
-    MergedGroupChild south_child;
-    south_child.child_group_id = "grp-south";
-    south_child.transform.position = {0.0, 0.0, 0.0};
-    south_child.transform.rotation = glm::dquat(1.0, 0.0, 0.0, 0.0);
-    south_child.transform.scale = {1.0, 1.0, 1.0};
-    south_child.provenance = Provenance::Manual;
-
-    AlignmentConstraint id_anchor;
-    id_anchor.id = "align-statue-01";
-    id_anchor.type = AlignmentConstraintType::SharedInstanceId;
-    id_anchor.group_a_id = "grp-north";
-    id_anchor.group_b_id = "grp-south";
-    id_anchor.shared_instance_id = "statue-01";
-    id_anchor.weight = 2.0;
-
-    AlignmentConstraint bridge_photos;
-    bridge_photos.id = "align-bridge-01";
-    bridge_photos.type = AlignmentConstraintType::VisualBridgePhotos;
-    bridge_photos.group_a_id = "grp-north";
-    bridge_photos.group_b_id = "grp-south";
-    bridge_photos.photo_a_id = "photo-n03";
-    bridge_photos.photo_b_id = "photo-s02";
-    bridge_photos.weight = 1.0;
-
-    proj.create_merged_group(
-        "grp-merged",
-        "Plaza Completa (Fusion No Destructiva)",
-        {north_child, south_child},
-        {id_anchor, bridge_photos});
-
     return proj;
 }
 

@@ -73,10 +73,6 @@ struct AppState {
     bool open_new_group_modal = false;
     char new_group_name[128] = "Grupo Nuevo";
 
-    bool open_merge_modal = false;
-    char merge_group_name[128] = "Fusion de Grupos";
-    std::vector<bool> merge_selection;
-
     char new_instance_id_buf[64] = "";
     char new_instance_label_buf[64] = "";
 
@@ -455,8 +451,8 @@ int main(int argc, char* argv[]) {
         }
     } else {
         state.project = create_demo_project();
-        state.active_group_idx = state.project.groups.empty() ? 0 : state.project.groups.size() - 1;
-        state.log("Demo cargada: Plaza del Reloj (2 grupos atómicos + 1 fusión no destructiva).");
+        state.active_group_idx = 0;
+        state.log("Demo cargada: Plaza del Reloj (grupos Plaza Norte y Plaza Sur).");
     }
 
     if (smoke_test) {
@@ -673,7 +669,7 @@ int main(int argc, char* argv[]) {
                 if (ImGui::MenuItem("Cargar proyecto Demo (Plaza del Reloj)")) {
                     state.project = create_demo_project();
                     state.current_project_path.clear();
-                    state.active_group_idx = state.project.groups.size() - 1;
+                    state.active_group_idx = 0;
                     state.selected_camera_idx = 0;
                     state.tex_cache.clear();
                     state.camera.reset();
@@ -687,16 +683,8 @@ int main(int argc, char* argv[]) {
             }
 
             if (ImGui::BeginMenu("Grupos")) {
-                if (ImGui::MenuItem("Nuevo grupo atómico...")) {
+                if (ImGui::MenuItem("Nuevo grupo...")) {
                     state.open_new_group_modal = true;
-                }
-                if (ImGui::MenuItem("Fusionar grupos (no destructivo)...")) {
-                    state.merge_selection.assign(state.project.groups.size(), false);
-                    if (state.project.groups.size() >= 2) {
-                        state.merge_selection[0] = true;
-                        state.merge_selection[1] = true;
-                    }
-                    state.open_merge_modal = true;
                 }
                 ImGui::EndMenu();
             }
@@ -768,31 +756,21 @@ int main(int argc, char* argv[]) {
             ImGui::TextColored(ImVec4(0.95f, 0.68f, 0.24f, 1.0f), "PROYECTO Y GRUPOS");
             ImGui::SameLine();
             if (ImGui::SmallButton("+ Grupo")) state.open_new_group_modal = true;
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Fusionar")) {
-                state.merge_selection.assign(state.project.groups.size(), false);
-                if (state.project.groups.size() >= 2) {
-                    state.merge_selection[0] = true;
-                    state.merge_selection[1] = true;
-                }
-                state.open_merge_modal = true;
-            }
             ImGui::Separator();
 
             const float groups_h = std::max(120.0f, main_h * 0.40f);
             if (ImGui::BeginChild("##GroupsList", ImVec2(0.0f, groups_h), false)) {
                 for (std::size_t i = 0; i < state.project.groups.size(); ++i) {
                     const auto& g = state.project.groups[i];
+                    if (!g.visible) continue;
                     const bool selected = (i == state.active_group_idx);
 
                     ImGui::PushID(static_cast<int>(i));
                     const ImVec4 dot_col(g.accent_color.r, g.accent_color.g, g.accent_color.b, 1.0f);
-                    ImGui::TextColored(dot_col, g.kind == GroupKind::Merged ? "[M]" : "[A]");
+                    ImGui::ColorButton("##gcol", dot_col, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker, ImVec2(12.0f, 12.0f));
                     ImGui::SameLine();
 
-                    std::string label = g.name;
-                    if (g.dirty) label += " *";
-                    if (ImGui::Selectable(label.c_str(), selected)) {
+                    if (ImGui::Selectable(g.name.c_str(), selected)) {
                         state.active_group_idx = i;
                         state.selected_camera_idx = 0;
                     }
@@ -971,31 +949,6 @@ int main(int argc, char* argv[]) {
                     } else {
                         ImGui::TextDisabled("Selecciona una foto para inspeccionar su pose.");
                     }
-
-                    // Non-destructive child transforms if active group is Merged
-                    if (!state.project.groups.empty() && state.project.groups[state.active_group_idx].kind == GroupKind::Merged) {
-                        Group& merged = state.project.groups[state.active_group_idx];
-                        ImGui::Separator();
-                        ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.65f, 1.0f), "Alineación Fusión No Destructiva");
-                        for (std::size_t ci = 0; ci < merged.merged_children.size(); ++ci) {
-                            auto& ch = merged.merged_children[ci];
-                            const Group* cg = state.project.find_group(ch.child_group_id);
-                            ImGui::PushID(static_cast<int>(ci));
-                            ImGui::Text("%s", cg ? cg->name.c_str() : ch.child_group_id.c_str());
-                            float t[3] = {static_cast<float>(ch.transform.position.x),
-                                          static_cast<float>(ch.transform.position.y),
-                                          static_cast<float>(ch.transform.position.z)};
-                            if (ImGui::DragFloat3("Offset (m)", t, 0.05f)) {
-                                ch.transform.position = {t[0], t[1], t[2]};
-                                ch.provenance = Provenance::Manual;
-                            }
-                            float sc = static_cast<float>(ch.transform.scale.x);
-                            if (ImGui::DragFloat("Escala", &sc, 0.01f, 0.1f, 10.0f)) {
-                                ch.transform.scale = {sc, sc, sc};
-                            }
-                            ImGui::PopID();
-                        }
-                    }
                     ImGui::EndTabItem();
                 }
 
@@ -1013,7 +966,8 @@ int main(int argc, char* argv[]) {
                             auto& reg = selected_photo->regions[r];
                             ImGui::PushID(static_cast<int>(r));
                             const glm::vec3 c = default_color_for(reg.semantic_class);
-                            ImGui::TextColored(ImVec4(c.r, c.g, c.b, 1.0f), "■");
+                            ImGui::ColorButton("##rcol", ImVec4(c.r, c.g, c.b, 1.0f),
+                                               ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker, ImVec2(12.0f, 12.0f));
                             ImGui::SameLine();
                             std::string title = semantic_label_es(reg.semantic_class);
                             if (!reg.instance_id.empty()) title += " #" + reg.instance_id;
@@ -1038,7 +992,7 @@ int main(int argc, char* argv[]) {
                     ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.22f, 1.0f), "Catálogo de Objetos con ID");
                     for (const auto& inst : state.project.instances) {
                         const auto photos_with = state.project.find_photos_with_instance(inst.id);
-                        ImGui::BulletText("%s (%s) — %zu fotos", inst.id.c_str(), inst.label.c_str(), photos_with.size());
+                        ImGui::BulletText("%s (%s) - %zu fotos", inst.id.c_str(), inst.label.c_str(), photos_with.size());
                     }
                     ImGui::InputTextWithHint("##newid", "ID (ej. estatua-02)", state.new_instance_id_buf, sizeof(state.new_instance_id_buf));
                     ImGui::InputTextWithHint("##newlbl", "Nombre visible", state.new_instance_label_buf, sizeof(state.new_instance_label_buf));
@@ -1222,7 +1176,7 @@ int main(int argc, char* argv[]) {
                 if (state.new_project_use_demo) {
                     state.project = create_demo_project();
                     state.project.name = state.new_project_name;
-                    state.active_group_idx = state.project.groups.size() - 1;
+                    state.active_group_idx = 0;
                 } else {
                     state.project = Project{};
                     state.project.id = "proj-custom";
@@ -1249,10 +1203,10 @@ int main(int argc, char* argv[]) {
         }
 
         if (state.open_new_group_modal) {
-            ImGui::OpenPopup("Nuevo Grupo Atómico");
+            ImGui::OpenPopup("Nuevo Grupo");
             state.open_new_group_modal = false;
         }
-        if (ImGui::BeginPopupModal("Nuevo Grupo Atómico", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::BeginPopupModal("Nuevo Grupo", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::InputText("Nombre del grupo", state.new_group_name, sizeof(state.new_group_name));
             ImGui::Separator();
             if (ImGui::Button("Crear Grupo", ImVec2(120.0f, 0.0f))) {
@@ -1265,49 +1219,6 @@ int main(int argc, char* argv[]) {
                 state.active_group_idx = state.project.groups.size() - 1;
                 state.selected_camera_idx = 0;
                 state.log("Grupo creado: " + state.project.groups.back().name);
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Cancelar", ImVec2(110.0f, 0.0f))) {
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndPopup();
-        }
-
-        if (state.open_merge_modal) {
-            ImGui::OpenPopup("Fusionar Grupos (No Destructivo)");
-            state.open_merge_modal = false;
-        }
-        if (ImGui::BeginPopupModal("Fusionar Grupos (No Destructivo)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::InputText("Nombre de la fusión", state.merge_group_name, sizeof(state.merge_group_name));
-            ImGui::TextDisabled("Selecciona 2 o más grupos (los originales permanecerán intactos):");
-            if (state.merge_selection.size() != state.project.groups.size()) {
-                state.merge_selection.assign(state.project.groups.size(), false);
-            }
-            std::size_t picked_count = 0;
-            for (std::size_t i = 0; i < state.project.groups.size(); ++i) {
-                bool sel = state.merge_selection[i];
-                if (ImGui::Checkbox(state.project.groups[i].name.c_str(), &sel)) {
-                    state.merge_selection[i] = sel;
-                }
-                if (sel) ++picked_count;
-            }
-            ImGui::Separator();
-            if (ImGui::Button("Crear Fusión", ImVec2(120.0f, 0.0f)) && picked_count >= 2) {
-                std::vector<MergedGroupChild> children;
-                for (std::size_t i = 0; i < state.project.groups.size(); ++i) {
-                    if (state.merge_selection[i]) {
-                        children.push_back({state.project.groups[i].id, Transform3D{}, false, Provenance::Manual});
-                    }
-                }
-                std::string err;
-                const std::string new_id = "grp-merged-" + std::to_string(state.project.groups.size() + 1);
-                if (state.project.create_merged_group(new_id, state.merge_group_name, std::move(children), {}, &err)) {
-                    state.active_group_idx = state.project.groups.size() - 1;
-                    state.log("Fusión no destructiva creada: " + state.project.groups.back().name);
-                } else {
-                    state.log("Error en fusión: " + err);
-                }
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();

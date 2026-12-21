@@ -258,9 +258,9 @@ bool resolve_recursive(const Project& project,
                 }
                 return false;
             }
-            if (!child_group->visible) {
-                continue;
-            }
+            // Note: Source child groups are intentionally hidden/archived (visible=false) when merged
+            // so a photo never appears in multiple active groups simultaneously; resolving the merged
+            // group always traverses its archived children.
             const Transform3D child_world = Transform3D::compose(world_xform, child.transform);
             if (!resolve_recursive(project, child.child_group_id, child_world, active_stack,
                                    out_scene, instance_to_groups, error_out)) {
@@ -311,6 +311,13 @@ Group* Project::create_merged_group(std::string group_id,
         if (would_create_cycle(group_id, child.child_group_id)) {
             if (error_out) *error_out = "Merging would introduce a cycle with child: " + child.child_group_id;
             return nullptr;
+        }
+    }
+
+    // Rule R-04: Hide/archive absorbed child groups so no photo belongs to multiple active groups at once.
+    for (const auto& child : children) {
+        if (Group* cg = find_group(child.child_group_id)) {
+            cg->visible = false;
         }
     }
 

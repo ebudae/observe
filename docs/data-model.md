@@ -110,12 +110,11 @@ Cada clase de `SemanticPolicyMatrix` declara:
 
 ---
 
-## 3. Resolución no destructiva de un grupo fusionado
+## 3. Regla de exclusividad y resolución de grupos fusionados *(fase `v0.6`)*
 
-Al visualizar o evaluar un grupo `Merged`, `observe_core` recorre recursivamente el DAG de `merged_children` (garantizando ausencia de ciclos) y compone las transformaciones `T_world = T_parent * T_child`:
-- Las **poses de cámara** (priors y calculadas) se transforman al espacio común del grupo fusionado preservando referencia a su grupo de origen.
-- Los **puntos de geometría del entorno** de cada grupo hijo se transforman al espacio común conservando su `semantic_class`, `instance_id` y `source_group_id`.
-- Los grupos hijos **jamás se modifican** durante la lectura o visualización de la fusión.
+- **Una foto solo puede pertenecer a un único grupo activo/visible a la vez.**
+- Al crear un grupo `Merged`, sus grupos hijos pasan automáticamente a estado oculto/archivado (`visible = false`), desapareciendo del listado activo para evitar duplicar fotos en múltiples grupos simultáneos, pero permaneciendo intactos para poder revertir la fusión.
+- Al evaluar un grupo `Merged`, `observe_core` recorre recursivamente el DAG de `merged_children` (garantizando ausencia de ciclos) y compone las transformaciones `T_world = T_parent * T_child` sobre las poses, puntos de entorno y modelos de los hijos archivados sin mutarlos.
 
 ---
 

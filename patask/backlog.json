@@ -46,9 +46,9 @@
     },
     {
       "id": "R-04",
-      "title": "Fusión de grupos no destructiva (DAG)",
+      "title": "Pertenencia exclusiva de fotos y fusión no destructiva",
       "severity": "hard",
-      "rule": "Fusionar grupos crea un grupo compuesto sin modificar los grupos originales y rechaza cualquier ciclo."
+      "rule": "Una misma foto no puede estar en varios grupos activos a la vez. Al fusionar grupos (fase v0.6), los grupos originales se ocultan/archivan automáticamente sin borrarse y se rechaza cualquier ciclo."
     },
     {
       "id": "R-05",

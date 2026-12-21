@@ -225,7 +225,11 @@ void test_non_destructive_group_merge_and_cycles() {
     Group* merged = proj.create_merged_group("g-merged", "Merged 1+2", {ch1, ch2}, {}, &err);
     CHECK(merged != nullptr);
 
-    // Original groups must remain completely untouched
+    // Absorbed source groups must be hidden/archived so photos never appear in multiple active groups (Rule R-04),
+    // while their underlying geometry/photos remain completely intact.
+    CHECK(!proj.find_group("g1")->visible);
+    CHECK(!proj.find_group("g2")->visible);
+    CHECK(proj.find_group("g-merged")->visible);
     CHECK(approx(proj.find_group("g2")->environment.points[0].position.x, 2.0));
     CHECK(approx(proj.find_photo("p2")->prior_pose->position.x, 0.0));
 
@@ -298,12 +302,13 @@ void test_json_serialization_roundtrip() {
     CHECK(approx(p_new->prior_pose->position.x, p_orig->prior_pose->position.x));
     CHECK(approx(p_new->prior_pose->orientation.w, p_orig->prior_pose->orientation.w));
 
-    const Group* m_orig = original.find_group("grp-merged");
-    const Group* m_new = parsed.find_group("grp-merged");
-    CHECK(m_orig != nullptr && m_new != nullptr);
-    CHECK(m_new->kind == GroupKind::Merged);
-    CHECK(m_new->merged_children.size() == m_orig->merged_children.size());
-    CHECK(m_new->alignment_constraints.size() == m_orig->alignment_constraints.size());
+    const Group* g_orig = original.find_group("grp-north");
+    const Group* g_new = parsed.find_group("grp-north");
+    CHECK(g_orig != nullptr && g_new != nullptr);
+    CHECK(g_new->kind == GroupKind::Atomic);
+    CHECK(g_new->photo_ids.size() == g_orig->photo_ids.size());
+    CHECK(g_new->models.size() == g_orig->models.size());
+    CHECK(g_new->textures.size() == g_orig->textures.size());
 
     // Also test file save/load round-trip in temp directory
     const auto temp_path = std::filesystem::temp_directory_path() / "observe_roundtrip_test.observe.json";
@@ -321,13 +326,13 @@ void test_pipeline_validation_stage() {
 
     PipelineContext ctx;
     ctx.project = &proj;
-    ctx.target_group_id = "grp-merged";
+    ctx.target_group_id = "grp-north";
 
     float last_progress = 0.0f;
     const StageResult res = runner.run(ctx, [&](float p, std::string_view) { last_progress = p; });
     CHECK(res.success);
-    CHECK(ctx.photos_with_priors == 9);
-    CHECK(ctx.identified_regions >= 9);
+    CHECK(ctx.photos_with_priors == 5);
+    CHECK(ctx.identified_regions >= 5);
     CHECK(ctx.excluded_regions >= 5);
     CHECK(approx(static_cast<double>(last_progress), 1.0, 1e-3));
 }

@@ -25,12 +25,12 @@ Este documento define las **invariantes no negociables** de **Observe**. Toda de
   - `confidence`: valor normalizado `[0.0, 1.0]`
 - Un dato editado manualmente (`Manual`) o verificado (`AiVerified`) **nunca puede ser sobrescrito silenciosamente** por una inferencia automática de IA.
 
-## R-04 · Fusión de grupos estrictamente no destructiva
+## R-04 · Pertenencia exclusiva de fotos y fusión no destructiva *(fase futura `v0.6`)*
 
-- Fusionar dos o más grupos **nunca elimina, muta ni degrada** los grupos originales.
-- Un grupo fusionado (`GroupKind::Merged`) es un nodo compuesto dentro de un **grafo acíclico dirigido (DAG)** que referencia a sus grupos hijos junto con sus transformaciones relativas y restricciones de alineación.
+- **Invariante de pertenencia exclusiva**: una misma foto **no puede pertenecer a varios grupos activos/visibles a la vez**.
+- Cuando dos o más grupos se fusionan en un grupo compuesto (`GroupKind::Merged`), los grupos originales pasan automáticamente a estado **oculto/archivado** (`visible = false`), de forma que sus fotos solo existen activamente en el grupo fusionado.
+- La fusión sigue siendo **no destructiva**: los grupos originales no se borran ni mutan, conservándose archivados para poder restaurarlos si se deshace la fusión.
 - El núcleo **debe rechazar** cualquier fusión que introduzca un ciclo en el grafo de grupos.
-- Cualquier edición posterior en un grupo hijo debe reflejarse en los grupos compuestos (marcándolos como pendientes de re-alineación/actualización si procede) sin romper referencias.
 
 ## R-05 · Matriz de políticas semánticas obligatoria
 

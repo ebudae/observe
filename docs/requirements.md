@@ -31,7 +31,7 @@ Un proyecto organiza sus fotos en grupos. Existen dos tipos de grupo:
    - **Entorno (`Environment`)**: puntos de geometría (nube de puntos dispersa y densa) y representación visible 3D de la escena del grupo, plano de suelo estimado y contexto de cielo/fondo.
    - **Modelo (`ModelAsset`)**: malla 3D reconstruida (malla estática principal, capa opcional de árboles/vegetación y sub-mallas opcionales por objeto con ID).
    - **Texturas (`TextureSet`)**: mapas de color/albedo, normales, rugosidad y coordenadas UV.
-2. **Grupo fusionado (`Merged`, no destructivo)**: combina 2 o más grupos existentes (atómicos o previamente fusionados) sin modificar ni borrar los originales. Almacena:
+2. **Grupo fusionado (`Merged`, no destructivo — fase futura `v0.6`)**: combina 2 o más grupos existentes. **Regla de exclusividad**: como una misma foto no puede estar en varios grupos activos a la vez, al fusionar dos o más grupos los grupos originales se **ocultan/archivan** automáticamente (conservándose intactos en segundo plano solo por si se deshace la fusión). Almacena:
    - Lista de grupos hijos con su transformación relativa 3D (traslación, rotación, escala).
    - Restricciones de alineación usadas en la fusión:
      - Colocación manual 3D por el usuario,
@@ -75,12 +75,10 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
 - Importar carpetas de fotos creando automáticamente grupos o añadiendo fotos a un grupo existente.
 - Leer dimensiones de imagen y metadatos básicos (con soporte progresivo de EXIF/GPS/focal).
 
-### RF-02 · Gestión de grupos y fusión no destructiva
-- Listar, renombrar, mostrar/ocultar y seleccionar grupos en un panel jerárquico.
-- Crear un grupo fusionado a partir de 2 o más grupos sin alterar los originales.
-- Ajustar manualmente la transformación 3D (traslación/rotación/escala) de cada grupo hijo dentro del grupo fusionado.
-- Registrar restricciones de fusión por `InstanceId` compartido y por pares de fotos puente.
-- Validar ausencia de ciclos en la jerarquía de grupos.
+### RF-02 · Gestión de grupos (y fusión futura en `v0.6`)
+- Listar, crear, renombrar y seleccionar grupos atómicos en el panel izquierdo; cada foto pertenece a un único grupo activo a la vez.
+- *(Fase `v0.6`)* Crear un grupo fusionado a partir de 2 o más grupos ocultando automáticamente los grupos origen para mantener la exclusividad de pertenencia de cada foto, sin destruirlos para permitir deshacer la fusión.
+- *(Fase `v0.6`)* Ajustar la transformación 3D de alineación, registrar restricciones por `InstanceId` compartido / fotos puente y validar ausencia de ciclos.
 
 ### RF-03 · Interfaz de paneles fijos (estilo Ableton) y visor espacial 3D
 - Layout desktop de **paneles fijos acoplados (*tiled panes*)** con divisores redimensionables sin ventanas flotantes accidentales: barra de menú superior, explorador izquierdo (grupos y fotos), área central con conmutador rápido entre **Modelo 3D / Entorno** y **Capas de la Foto (2D)**, inspector derecho (pose, capas, modelos, políticas) y panel inferior (tira de fotos con miniaturas y consola de pipeline).
