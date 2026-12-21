@@ -17,7 +17,10 @@ enum class BitmapPaintTool {
     Line = 2,
     Rect = 3,
     Polygon = 4,
-    Fill = 5
+    Fill = 5,
+    GuideVertical = 6,
+    GuideHorizontal = 7,
+    FlatFace = 8
 };
 
 struct PhotoLayerEditorState {
@@ -30,6 +33,9 @@ struct PhotoLayerEditorState {
     char active_instance_id[64] = "";
     float brush_radius_px = 18.0f;
     bool protect_assigned = false;
+    bool show_structural_guides = true;
+    observe::core::StructuralConstraintKind flat_face_kind = observe::core::StructuralConstraintKind::FlatHorizontalPlane;
+    float guide_known_length_m = 0.0f;
 
     // Interactive stroke/shape state
     bool stroke_active = false;

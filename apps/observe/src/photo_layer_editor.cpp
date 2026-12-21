@@ -216,7 +216,10 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     tool_button("Línea", BitmapPaintTool::Line); ImGui::SameLine();
     tool_button("Rectángulo", BitmapPaintTool::Rect); ImGui::SameLine();
     tool_button("Polígono", BitmapPaintTool::Polygon); ImGui::SameLine();
-    tool_button("Rellenar", BitmapPaintTool::Fill);
+    tool_button("Rellenar", BitmapPaintTool::Fill); ImGui::SameLine();
+    tool_button("Vertical |", BitmapPaintTool::GuideVertical); ImGui::SameLine();
+    tool_button("Horizontal -", BitmapPaintTool::GuideHorizontal); ImGui::SameLine();
+    tool_button("Cara Lisa", BitmapPaintTool::FlatFace);
 
     ImGui::SameLine();
     ImGui::SetNextItemWidth(125.0f);
@@ -248,6 +251,28 @@ bool draw_photo_layer_editor(observe::core::Project& project,
 
     ImGui::SameLine();
     ImGui::Checkbox("Proteger pintado", &state.protect_assigned);
+    ImGui::SameLine();
+    ImGui::Checkbox("Guías", &state.show_structural_guides);
+
+    if (state.tool == BitmapPaintTool::GuideVertical || state.tool == BitmapPaintTool::GuideHorizontal) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(95.0f);
+        ImGui::DragFloat("Medida (m)", &state.guide_known_length_m, 0.05f, 0.0f, 200.0f, "%.2fm");
+    } else if (state.tool == BitmapPaintTool::FlatFace) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(155.0f);
+        const char* flat_names[] = {"Suelo horizontal", "Pared vertical", "Plano cualquiera", "Alisar rugosidad"};
+        int flat_idx = 0;
+        if (state.flat_face_kind == StructuralConstraintKind::FlatVerticalPlane) flat_idx = 1;
+        else if (state.flat_face_kind == StructuralConstraintKind::FlatArbitraryPlane) flat_idx = 2;
+        else if (state.flat_face_kind == StructuralConstraintKind::SmoothSurface) flat_idx = 3;
+        if (ImGui::Combo("##flatkind", &flat_idx, flat_names, 4)) {
+            if (flat_idx == 0) state.flat_face_kind = StructuralConstraintKind::FlatHorizontalPlane;
+            else if (flat_idx == 1) state.flat_face_kind = StructuralConstraintKind::FlatVerticalPlane;
+            else if (flat_idx == 2) state.flat_face_kind = StructuralConstraintKind::FlatArbitraryPlane;
+            else state.flat_face_kind = StructuralConstraintKind::SmoothSurface;
+        }
+    }
 
     // ==================== Row 2: Undo/Redo, Clear, Save PNG, Opacity, Visibility Chips ====================
     const bool ctrl_held = ImGui::GetIO().KeyCtrl;
@@ -293,21 +318,41 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         }
     }
 
-    if (state.tool == BitmapPaintTool::Polygon && state.draft_polygon_uv.size() >= 3) {
+    if ((state.tool == BitmapPaintTool::Polygon || state.tool == BitmapPaintTool::FlatFace) &&
+        state.draft_polygon_uv.size() >= 3) {
         ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.48f, 0.14f, 1.0f));
-        if (ImGui::SmallButton("Cerrar polígono")) {
-            const std::uint8_t lbl = encode_semantic_label(state.active_class);
-            const std::uint16_t inst = mask.intern_instance_id(state.active_instance_id);
-            if (inst > 0 && project.find_instance(state.active_instance_id) == nullptr) {
-                project.instances.push_back({state.active_instance_id, state.active_instance_id, state.active_class,
-                                             default_color_for(state.active_class), "Creado en mapa de bits 2D"});
+        const char* close_lbl = (state.tool == BitmapPaintTool::FlatFace) ? "Cerrar cara lisa" : "Cerrar polígono";
+        if (ImGui::SmallButton(close_lbl)) {
+            if (state.tool == BitmapPaintTool::FlatFace) {
+                StructuralConstraint sc;
+                sc.id = "sc-flat-" + photo->id + "-" + std::to_string(photo->structural_constraints.size() + 1);
+                sc.kind = state.flat_face_kind;
+                sc.label = (state.flat_face_kind == StructuralConstraintKind::FlatHorizontalPlane) ? "Suelo horizontal liso"
+                         : (state.flat_face_kind == StructuralConstraintKind::FlatVerticalPlane) ? "Pared plana lisa"
+                         : (state.flat_face_kind == StructuralConstraintKind::SmoothSurface) ? "Cara sin rugosidad"
+                         : "Plano liso";
+                sc.points_uv = state.draft_polygon_uv;
+                sc.enforce_zero_roughness = true;
+                sc.smoothness_strength = 1.0f;
+                sc.provenance = Provenance::Manual;
+                photo->structural_constraints.push_back(std::move(sc));
+                state.draft_polygon_uv.clear();
+                modified = true;
+                status_out = "Restricción de cara lisa / sin rugosidad añadida.";
+            } else {
+                const std::uint8_t lbl = encode_semantic_label(state.active_class);
+                const std::uint16_t inst = mask.intern_instance_id(state.active_instance_id);
+                if (inst > 0 && project.find_instance(state.active_instance_id) == nullptr) {
+                    project.instances.push_back({state.active_instance_id, state.active_instance_id, state.active_class,
+                                                 default_color_for(state.active_class), "Creado en mapa de bits 2D"});
+                }
+                mask.push_undo_snapshot();
+                mask.paint_polygon_uv(state.draft_polygon_uv, lbl, inst, state.protect_assigned);
+                state.draft_polygon_uv.clear();
+                modified = true;
+                status_out = std::string("Polígono rasterizado en capa ") + class_label_es_utf8(state.active_class);
             }
-            mask.push_undo_snapshot();
-            mask.paint_polygon_uv(state.draft_polygon_uv, lbl, inst, state.protect_assigned);
-            state.draft_polygon_uv.clear();
-            modified = true;
-            status_out = std::string("Polígono rasterizado en capa ") + class_label_es_utf8(state.active_class);
         }
         ImGui::PopStyleColor();
     }
@@ -530,6 +575,133 @@ bool draw_photo_layer_editor(observe::core::Project& project,
                 if (filled > 0) {
                     modified = true;
                     status_out = "Relleno aplicado: " + std::to_string(filled) + " píxeles.";
+                }
+            }
+        }
+        // ---- Tool 7 & 8: Structural World Vertical / Horizontal Guide Lines ----
+        else if (state.tool == BitmapPaintTool::GuideVertical || state.tool == BitmapPaintTool::GuideHorizontal) {
+            const bool is_vert = (state.tool == BitmapPaintTool::GuideVertical);
+            const ImU32 guide_col = is_vert ? IM_COL32(80, 235, 255, 255) : IM_COL32(95, 245, 145, 255);
+            if (in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                state.shape_dragging = true;
+                state.shape_start_mask = screen_to_uv(mp); // Store normalized UV in shape_start_mask
+            }
+            if (state.shape_dragging) {
+                const glm::vec2 cur_uv = screen_to_uv(mp);
+                const ImVec2 p0(img_min.x + state.shape_start_mask.x * draw_w, img_min.y + state.shape_start_mask.y * draw_h);
+                const ImVec2 p1(img_min.x + cur_uv.x * draw_w, img_min.y + cur_uv.y * draw_h);
+                dl->AddLine(p0, p1, guide_col, 2.5f);
+                dl->AddCircleFilled(p0, 4.0f, guide_col);
+                dl->AddCircleFilled(p1, 4.0f, guide_col);
+
+                if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                    if (glm::length(cur_uv - state.shape_start_mask) > 0.015f) {
+                        StructuralConstraint sc;
+                        sc.id = std::string(is_vert ? "sc-v-" : "sc-h-") + photo->id + "-" +
+                                std::to_string(photo->structural_constraints.size() + 1);
+                        sc.kind = is_vert ? StructuralConstraintKind::VerticalLine : StructuralConstraintKind::HorizontalLine;
+                        sc.label = is_vert ? "Línea vertical real" : "Línea horizontal real";
+                        sc.points_uv = {state.shape_start_mask, cur_uv};
+                        sc.known_length_m = static_cast<double>(state.guide_known_length_m);
+                        sc.provenance = Provenance::Manual;
+                        photo->structural_constraints.push_back(std::move(sc));
+                        modified = true;
+                        status_out = is_vert ? "Guía vertical añadida." : "Guía horizontal añadida.";
+                    }
+                    state.shape_dragging = false;
+                }
+            }
+        }
+        // ---- Tool 9: Flat / Zero-Roughness Face Polygon ----
+        else if (state.tool == BitmapPaintTool::FlatFace) {
+            const ImU32 flat_col = IM_COL32(250, 200, 72, 245);
+            if (in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                state.draft_polygon_uv.push_back(screen_to_uv(mp));
+            }
+            if (in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && state.draft_polygon_uv.size() >= 3) {
+                StructuralConstraint sc;
+                sc.id = "sc-flat-" + photo->id + "-" + std::to_string(photo->structural_constraints.size() + 1);
+                sc.kind = state.flat_face_kind;
+                sc.label = (state.flat_face_kind == StructuralConstraintKind::FlatHorizontalPlane) ? "Suelo horizontal liso"
+                         : (state.flat_face_kind == StructuralConstraintKind::FlatVerticalPlane) ? "Pared plana lisa"
+                         : (state.flat_face_kind == StructuralConstraintKind::SmoothSurface) ? "Cara sin rugosidad"
+                         : "Plano liso";
+                sc.points_uv = state.draft_polygon_uv;
+                sc.enforce_zero_roughness = true;
+                sc.smoothness_strength = 1.0f;
+                sc.provenance = Provenance::Manual;
+                photo->structural_constraints.push_back(std::move(sc));
+                state.draft_polygon_uv.clear();
+                modified = true;
+                status_out = "Cara plana / sin rugosidad registrada.";
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                state.draft_polygon_uv.clear();
+            }
+            if (!state.draft_polygon_uv.empty()) {
+                std::vector<ImVec2> pts;
+                pts.reserve(state.draft_polygon_uv.size() + 1);
+                for (const auto& uv : state.draft_polygon_uv) {
+                    const ImVec2 p(img_min.x + uv.x * draw_w, img_min.y + uv.y * draw_h);
+                    pts.push_back(p);
+                    dl->AddCircleFilled(p, 4.5f, flat_col);
+                }
+                if (in_image) pts.push_back(mp);
+                if (pts.size() >= 2) {
+                    dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), flat_col, 0, 2.2f);
+                }
+            }
+        }
+
+        // Draw existing Structural Constraints (Vertical/Horizontal lines & Flat/Smooth faces)
+        if (state.show_structural_guides) {
+            for (const auto& sc : photo->structural_constraints) {
+                if ((sc.kind == StructuralConstraintKind::VerticalLine || sc.kind == StructuralConstraintKind::HorizontalLine) &&
+                    sc.points_uv.size() >= 2) {
+                    const bool is_v = (sc.kind == StructuralConstraintKind::VerticalLine);
+                    const ImU32 col = is_v ? IM_COL32(72, 232, 255, 255) : IM_COL32(88, 242, 140, 255);
+                    const ImVec2 p0(img_min.x + sc.points_uv[0].x * draw_w, img_min.y + sc.points_uv[0].y * draw_h);
+                    const ImVec2 p1(img_min.x + sc.points_uv[1].x * draw_w, img_min.y + sc.points_uv[1].y * draw_h);
+                    dl->AddLine(p0, p1, IM_COL32(10, 12, 16, 200), 4.5f);
+                    dl->AddLine(p0, p1, col, 2.4f);
+                    dl->AddCircleFilled(p0, 4.0f, col);
+                    dl->AddCircleFilled(p1, 4.0f, col);
+
+                    char badge[64];
+                    if (sc.known_length_m > 0.001) {
+                        std::snprintf(badge, sizeof(badge), "[%s %.2fm]", is_v ? "V" : "H", sc.known_length_m);
+                    } else {
+                        std::snprintf(badge, sizeof(badge), "[%s]", is_v ? "VERT" : "HORIZ");
+                    }
+                    const ImVec2 mid((p0.x + p1.x) * 0.5f + 6.0f, (p0.y + p1.y) * 0.5f - 8.0f);
+                    const ImVec2 ts = ImGui::CalcTextSize(badge);
+                    dl->AddRectFilled(ImVec2(mid.x - 3.0f, mid.y - 2.0f),
+                                      ImVec2(mid.x + ts.x + 3.0f, mid.y + ts.y + 2.0f),
+                                      IM_COL32(14, 16, 20, 215), 3.0f);
+                    dl->AddText(mid, col, badge);
+                } else if (sc.points_uv.size() >= 3) {
+                    const ImU32 col = IM_COL32(252, 204, 76, 240);
+                    std::vector<ImVec2> pts;
+                    pts.reserve(sc.points_uv.size());
+                    ImVec2 cen(0.0f, 0.0f);
+                    for (const auto& uv : sc.points_uv) {
+                        const ImVec2 p(img_min.x + uv.x * draw_w, img_min.y + uv.y * draw_h);
+                        pts.push_back(p);
+                        cen.x += p.x;
+                        cen.y += p.y;
+                    }
+                    cen.x /= static_cast<float>(pts.size());
+                    cen.y /= static_cast<float>(pts.size());
+                    dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, ImDrawFlags_Closed, 2.2f);
+                    const char* tag = (sc.kind == StructuralConstraintKind::FlatHorizontalPlane) ? "SUELO PLANO"
+                                    : (sc.kind == StructuralConstraintKind::FlatVerticalPlane) ? "PARED LISA"
+                                    : (sc.kind == StructuralConstraintKind::SmoothSurface) ? "SIN RUGOSIDAD"
+                                    : "CARA PLANA";
+                    const ImVec2 ts = ImGui::CalcTextSize(tag);
+                    dl->AddRectFilled(ImVec2(cen.x - ts.x * 0.5f - 4.0f, cen.y - ts.y * 0.5f - 2.0f),
+                                      ImVec2(cen.x + ts.x * 0.5f + 4.0f, cen.y + ts.y * 0.5f + 2.0f),
+                                      IM_COL32(16, 18, 22, 215), 3.0f);
+                    dl->AddText(ImVec2(cen.x - ts.x * 0.5f, cen.y - ts.y * 0.5f), col, tag);
                 }
             }
         }

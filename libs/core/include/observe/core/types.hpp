@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace observe::core {
 
@@ -69,6 +70,30 @@ struct CameraProfile {
     double sensor_width_mm = 36.0;
     CameraIntrinsics intrinsics;
     bool shared_calibration = true;
+};
+
+enum class StructuralConstraintKind {
+    VerticalLine,        // Real-world vertical edge aligned with +Y gravity axis
+    HorizontalLine,      // Real-world horizontal edge perpendicular to +Y
+    FlatHorizontalPlane, // Strictly horizontal flat surface (e.g. floor / tabletop) with zero roughness
+    FlatVerticalPlane,   // Strictly vertical flat surface (e.g. wall / facade) with zero roughness
+    FlatArbitraryPlane,  // Planar face at any angle with zero roughness
+    SmoothSurface        // De-roughen / edge-preserving smooth face without forcing strict planarity
+};
+
+[[nodiscard]] std::string_view to_string(StructuralConstraintKind k) noexcept;
+[[nodiscard]] std::optional<StructuralConstraintKind> structural_constraint_kind_from_string(std::string_view s) noexcept;
+
+struct StructuralConstraint {
+    std::string id;
+    StructuralConstraintKind kind = StructuralConstraintKind::VerticalLine;
+    std::string label;
+    std::vector<glm::vec2> points_uv; // 2 endpoints for lines, 3+ polygon vertices for flat/smooth surfaces
+    double known_length_m = 0.0;      // Optional metric length (> 0 calibrates scale)
+    float smoothness_strength = 1.0f; // [0..1] roughness removal / planarity strength
+    bool enforce_zero_roughness = true;
+    Provenance provenance = Provenance::Manual;
+    double confidence = 1.0;
 };
 
 struct CameraPose {

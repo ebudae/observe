@@ -236,6 +236,19 @@ Project create_demo_project() {
                                   {{0.18f, 0.56f}, {0.28f, 0.56f}, {0.28f, 0.82f}, {0.18f, 0.82f}}, "", Provenance::Manual, 1.0});
         }
 
+        // Sample structural constraints: vertical pillar edge + horizontal cornice + flat horizontal ground
+        ph.structural_constraints.push_back({
+            "sc-vert-" + ph.id, StructuralConstraintKind::VerticalLine, "Pilar vertical",
+            {{0.22f, 0.28f}, {0.22f, 0.58f}}, 3.0, 1.0f, true, Provenance::Manual, 1.0});
+        ph.structural_constraints.push_back({
+            "sc-horiz-" + ph.id, StructuralConstraintKind::HorizontalLine, "Cornisa horizontal",
+            {{0.16f, 0.27f}, {0.84f, 0.27f}}, 0.0, 1.0f, true, Provenance::Manual, 1.0});
+        if (i == 0) {
+            ph.structural_constraints.push_back({
+                "sc-floor-" + ph.id, StructuralConstraintKind::FlatHorizontalPlane, "Suelo plano sin rugosidad",
+                {{0.05f, 0.75f}, {0.95f, 0.75f}, {0.95f, 0.96f}, {0.05f, 0.96f}}, 0.0, 1.0f, true, Provenance::Manual, 1.0});
+        }
+
         grp_north.photo_ids.push_back(ph.id);
         proj.photos.push_back(std::move(ph));
     }

@@ -81,8 +81,16 @@ Valores por defecto obligatorios de la matriz de políticas configurables:
   3. Solo se marcan *dirty* y se actualizan (geometría/textura) los *chunks* intersectados por las fotos nuevas (respetando *chunks* bloqueados y el modo `FillGapsOnly`).
 - El **Refinamiento Global** (BA completo / cierre de bucles / consolidación de costuras) existe siempre como acción separada bajo demanda.
 
-## R-10 · Cámaras heterogéneas y escala métrica
+## R-10 · Cámaras heterogéneas, auto-calibración EXIF y escala métrica
 
 - Un mismo grupo debe poder mezclar fotografías de distintas cámaras, móviles, drones y longitudes focales mediante perfiles de cámara (`CameraProfile`) con calibración intrínseca independiente o compartida.
-- Los flujos de exportación deben preservar las unidades métricas reales (calibrables por plano de suelo o referencias de distancia) para compatibilidad con motores 3D, VFX y CAD/impresión 3D.
+- Al importar fotografías (p. ej. de móvil sin conocer los intrínsecos manualmente), Observe extrae automáticamente fabricante, modelo y focal desde **EXIF** (o aplica auto-calibración compartida dentro del grupo cuando no cambia el zoom).
+- Los flujos de exportación deben preservar las unidades métricas reales (calibrables por plano de suelo o cotas de distancia conocida) para compatibilidad con motores 3D, VFX y CAD/impresión 3D.
+
+## R-11 · Restricciones geométricas del mundo real y caras sin rugosidad
+
+- El usuario (y en el futuro la IA) puede anotar sobre las fotos **restricciones estructurales**:
+  - **Líneas estrictamente verticales** (`VerticalLine` -> alineadas con `+Y` / gravedad) y **líneas estrictamente horizontales** (`HorizontalLine`), con longitud conocida opcional en metros (`known_length_m`) para fijar escala métrica.
+  - **Planos y caras sin rugosidad** (`FlatHorizontalPlane` para suelos/mesas, `FlatVerticalPlane` para paredes/fachadas, `FlatArbitraryPlane` y `SmoothSurface`) que restringen el mallado y el post-procesado para eliminar bultos/ruido preservando aristas vivas.
+
 

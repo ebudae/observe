@@ -2,6 +2,7 @@
 
 #include "observe/core/bitmap_mask.hpp"
 #include "observe/core/environment.hpp"
+#include "observe/core/exif_reader.hpp"
 #include "observe/core/semantics.hpp"
 #include "observe/core/types.hpp"
 
@@ -27,6 +28,7 @@ struct Photo {
     std::optional<CameraPose> prior_pose;
     std::optional<CameraPose> computed_pose;
     std::vector<SemanticRegion> regions;
+    std::vector<StructuralConstraint> structural_constraints; // Vertical/horizontal lines & flat/zero-roughness faces
     std::string class_mask_file_path; // Optional indexed 8-bit PNG label map (0=Unassigned, 1..9=classes)
     SemanticBitmapMask bitmap_mask;   // In-memory panoptic bitmap mask (lazy initialized on demand)
 
@@ -145,6 +147,8 @@ struct Project {
 
     [[nodiscard]] CameraProfile* find_camera_profile(std::string_view profile_id);
     [[nodiscard]] const CameraProfile* find_camera_profile(std::string_view profile_id) const;
+    // Automatically matches or registers a shared CameraProfile from photo EXIF & dimensions (Rule R-10)
+    CameraProfile& find_or_create_camera_profile_from_exif(const ExifMetadata& exif, int image_w, int image_h);
 
     [[nodiscard]] Photo* find_photo(std::string_view photo_id);
     [[nodiscard]] const Photo* find_photo(std::string_view photo_id) const;

@@ -82,9 +82,15 @@
     },
     {
       "id": "R-10",
-      "title": "Cámaras heterogéneas y escala métrica",
+      "title": "Cámaras heterogéneas, EXIF automático y escala métrica",
       "severity": "hard",
-      "rule": "Un grupo soporta múltiples perfiles de cámara/lente (CameraProfile) y exportación con escala métrica real (glTF/FBX/OBJ/PLY/STL watertight)."
+      "rule": "Un grupo soporta múltiples perfiles CameraProfile detectados automáticamente desde EXIF (o auto-calibrados) y exportación con escala métrica real (glTF/FBX/OBJ/PLY/STL watertight)."
+    },
+    {
+      "id": "R-11",
+      "title": "Restricciones geométricas y caras sin rugosidad",
+      "severity": "hard",
+      "rule": "Soportar líneas verticales/horizontales (con cota métrica opcional) y planos/caras lisas sin rugosidad (suelo horizontal, paredes planas y herramientas de aplanado/suavizado preservando aristas)."
     }
   ],
   "versions": [

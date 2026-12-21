@@ -52,6 +52,7 @@ erDiagram
 - `prior_pose`: `std::optional<CameraPose>` (estimación manual o IA previa al cálculo)
 - `computed_pose`: `std::optional<CameraPose>` (pose calculada por SfM)
 - `regions`: vector de `SemanticRegion`
+- `structural_constraints`: vector de `StructuralConstraint` (guías geométricas del mundo real en coordenadas normalizadas `points_uv`: `VerticalLine`, `HorizontalLine`, `FlatHorizontalPlane`, `FlatVerticalPlane`, `FlatArbitraryPlane`, `SmoothSurface`, con `known_length_m` opcional y `enforce_zero_roughness`)
 
 ### 2.3 `CameraPose`
 - `position`: `glm::dvec3` (metros, Y-up)

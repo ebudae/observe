@@ -290,6 +290,31 @@ std::string serialize_project_to_json(const Project& project) {
         }
         w.EndArray();
 
+        w.Key("structural_constraints");
+        w.StartArray();
+        for (const auto& sc : photo.structural_constraints) {
+            w.StartObject();
+            w.Key("id"); write_str(w, sc.id);
+            w.Key("kind"); write_str(w, to_string(sc.kind));
+            w.Key("label"); write_str(w, sc.label);
+            w.Key("known_length_m"); w.Double(sc.known_length_m);
+            w.Key("smoothness_strength"); w.Double(static_cast<double>(sc.smoothness_strength));
+            w.Key("enforce_zero_roughness"); w.Bool(sc.enforce_zero_roughness);
+            w.Key("provenance"); write_str(w, to_string(sc.provenance));
+            w.Key("confidence"); w.Double(sc.confidence);
+            w.Key("points_uv");
+            w.StartArray();
+            for (const auto& pt : sc.points_uv) {
+                w.StartArray();
+                w.Double(static_cast<double>(pt.x));
+                w.Double(static_cast<double>(pt.y));
+                w.EndArray();
+            }
+            w.EndArray();
+            w.EndObject();
+        }
+        w.EndArray();
+
         w.EndObject();
     }
     w.EndArray();
@@ -572,6 +597,34 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                         }
                     }
                     photo.regions.push_back(std::move(reg));
+                }
+            }
+
+            if (pv.HasMember("structural_constraints") && pv["structural_constraints"].IsArray()) {
+                for (const auto& sv : pv["structural_constraints"].GetArray()) {
+                    if (!sv.IsObject()) continue;
+                    StructuralConstraint sc;
+                    sc.id = read_str(sv, "id");
+                    if (auto k = structural_constraint_kind_from_string(read_str(sv, "kind", "VerticalLine"))) {
+                        sc.kind = *k;
+                    }
+                    sc.label = read_str(sv, "label");
+                    sc.known_length_m = read_double(sv, "known_length_m", 0.0);
+                    sc.smoothness_strength = static_cast<float>(read_double(sv, "smoothness_strength", 1.0));
+                    sc.enforce_zero_roughness = read_bool(sv, "enforce_zero_roughness", true);
+                    if (auto prov = provenance_from_string(read_str(sv, "provenance", "Manual"))) {
+                        sc.provenance = *prov;
+                    }
+                    sc.confidence = read_double(sv, "confidence", 1.0);
+                    if (sv.HasMember("points_uv") && sv["points_uv"].IsArray()) {
+                        for (const auto& uv : sv["points_uv"].GetArray()) {
+                            if (uv.IsArray() && uv.Size() == 2) {
+                                sc.points_uv.emplace_back(static_cast<float>(uv[0].GetDouble()),
+                                                          static_cast<float>(uv[1].GetDouble()));
+                            }
+                        }
+                    }
+                    photo.structural_constraints.push_back(std::move(sc));
                 }
             }
 

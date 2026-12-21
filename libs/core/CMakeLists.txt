@@ -2,6 +2,7 @@ add_library(observe_core STATIC
     src/types.cpp
     src/semantics.cpp
     src/bitmap_mask.cpp
+    src/exif_reader.cpp
     src/project.cpp
     src/pipeline.cpp
     src/serialization.cpp

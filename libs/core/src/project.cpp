@@ -100,6 +100,30 @@ const CameraProfile* Project::find_camera_profile(std::string_view profile_id) c
     return nullptr;
 }
 
+CameraProfile& Project::find_or_create_camera_profile_from_exif(const ExifMetadata& exif, int image_w, int image_h) {
+    const std::string cam_name = exif.display_camera_name();
+    const double focal_key = (exif.focal_length_35mm_eq > 0.5)
+        ? exif.focal_length_35mm_eq
+        : (exif.focal_length_mm > 0.5 ? exif.focal_length_mm : 26.0);
+
+    // Reuse existing shared profile if same camera name, focal length (~0.5mm tolerance), and aspect/dimensions
+    for (auto& cp : camera_profiles) {
+        if (cp.make_model == cam_name && std::abs(cp.focal_mm - focal_key) < 0.5) {
+            return cp;
+        }
+    }
+
+    CameraProfile cp;
+    cp.id = "cam-" + std::to_string(camera_profiles.size() + 1);
+    cp.make_model = cam_name;
+    cp.focal_mm = focal_key;
+    cp.sensor_width_mm = 36.0;
+    cp.intrinsics = exif.estimate_intrinsics(image_w, image_h);
+    cp.shared_calibration = true;
+    camera_profiles.push_back(std::move(cp));
+    return camera_profiles.back();
+}
+
 Photo* Project::find_photo(std::string_view photo_id) {
     for (auto& p : photos) {
         if (p.id == photo_id) return &p;

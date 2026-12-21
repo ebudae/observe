@@ -271,6 +271,12 @@ void action_add_photos(AppState& state) {
             ph.height = h;
         }
 
+        // Automatically read JPEG EXIF (phone make/model/focal) & bind shared CameraProfile (Rule R-10)
+        const ExifMetadata exif = read_jpeg_exif_file(fp);
+        CameraProfile& cam_prof = state.project.find_or_create_camera_profile_from_exif(exif, ph.width, ph.height);
+        ph.camera_profile_id = cam_prof.id;
+        ph.intrinsics = cam_prof.intrinsics;
+
         // Place initial editable manual prior in a clean arc facing the origin
         const double angle = glm::radians(-45.0 + 18.0 * static_cast<double>(start_count + i));
         const double r = 5.0;
@@ -287,8 +293,17 @@ void action_add_photos(AppState& state) {
 
     state.project.mark_dependents_dirty(target_group->id);
     const auto pending = state.project.pending_additive_photos(target_group->id);
+    std::string cam_summary;
+    if (!state.project.photos.empty()) {
+        if (const auto* cp = state.project.find_camera_profile(state.project.photos.back().camera_profile_id)) {
+            char fbuf[96];
+            std::snprintf(fbuf, sizeof(fbuf), " | Perfil: %s (%.1fmm, FOV %.1f deg)",
+                          cp->make_model.c_str(), cp->focal_mm, cp->intrinsics.fov_y_deg);
+            cam_summary = fbuf;
+        }
+    }
     state.log("Añadidas " + std::to_string(files.size()) + " foto(s) a '" + target_group->name +
-              "' (" + std::to_string(pending.size()) + " pendientes de integración aditiva).");
+              "' (" + std::to_string(pending.size()) + " pendientes aditivas)" + cam_summary);
 }
 
 void action_import_model(AppState& state) {
@@ -1075,6 +1090,36 @@ int main(int argc, char* argv[]) {
                         if (erase_idx >= 0) {
                             selected_photo->regions.erase(selected_photo->regions.begin() + erase_idx);
                             state.project.mark_dependents_dirty(selected_photo_group_id);
+                        }
+
+                        ImGui::Separator();
+                        ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.98f, 1.0f), "Guías geométricas y caras lisas (%zu)",
+                                           selected_photo->structural_constraints.size());
+                        int erase_sc = -1;
+                        for (std::size_t si = 0; si < selected_photo->structural_constraints.size(); ++si) {
+                            auto& sc = selected_photo->structural_constraints[si];
+                            ImGui::PushID(static_cast<int>(500 + si));
+                            const char* tag = (sc.kind == StructuralConstraintKind::VerticalLine) ? "[V]"
+                                            : (sc.kind == StructuralConstraintKind::HorizontalLine) ? "[H]"
+                                            : "[LISA]";
+                            ImGui::Text("%s %s", tag, sc.label.c_str());
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("X")) erase_sc = static_cast<int>(si);
+
+                            if (sc.kind == StructuralConstraintKind::VerticalLine ||
+                                sc.kind == StructuralConstraintKind::HorizontalLine) {
+                                float len_m = static_cast<float>(sc.known_length_m);
+                                ImGui::SetNextItemWidth(110.0f);
+                                if (ImGui::DragFloat("Longitud (m)", &len_m, 0.05f, 0.0f, 500.0f, "%.2f")) {
+                                    sc.known_length_m = len_m;
+                                }
+                            } else {
+                                ImGui::Checkbox("Sin rugosidad (plano)", &sc.enforce_zero_roughness);
+                            }
+                            ImGui::PopID();
+                        }
+                        if (erase_sc >= 0) {
+                            selected_photo->structural_constraints.erase(selected_photo->structural_constraints.begin() + erase_sc);
                         }
                     }
 

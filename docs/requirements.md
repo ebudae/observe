@@ -136,6 +136,12 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
 - Dividir el entorno/modelo del grupo en **bloques espaciales (*chunks*)** adaptativos a la escala de la escena (objeto pequeño, interior/edificio, exterior extenso), actualizando solo los *chunks* intersectados por las fotos nuevas.
 - Ofrecer por separado una acción de **Refinamiento Global** bajo demanda (BA completo, cierre de bucles y consolidación de costuras).
 
+### RF-10 · Restricciones geométricas (vertical/horizontal) y caras sin rugosidad
+- Permitir trazar en las fotos **guías de línea vertical** (`VerticalLine`) y **línea horizontal** (`HorizontalLine`) para ayudar al cálculo de orientación, eje vertical/gravedad y horizonte real, con opción de indicar una **medida conocida en metros** (`known_length_m`) para clavar la escala métrica.
+- Permitir marcar **suelos completamente horizontales** (`FlatHorizontalPlane`), **paredes planas** (`FlatVerticalPlane`) y **caras planas sin rugosidad** (`FlatArbitraryPlane` / `SmoothSurface`) para eliminar bultos y ruido de superficie en la reconstrucción.
+- Incorporar herramientas 3D de post-procesado localizado: **Aplanar cara a plano (*Flatten*)** y **Quitar rugosidad (*Smooth* preservando aristas)**.
+- Extraer automáticamente metadatos **EXIF** (fabricante, modelo, distancia focal / equivalente 35mm) al importar fotos reales de móvil/cámara y agruparlas en perfiles compartidos (`CameraProfile`) sin exigir al usuario conocer los parámetros intrínsecos.
+
 ---
 
 ## 4. Requisitos no funcionales

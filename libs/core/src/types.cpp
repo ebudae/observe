@@ -78,6 +78,28 @@ double default_voxel_size_m(ScalePreset p) noexcept {
     return 0.02;
 }
 
+std::string_view to_string(StructuralConstraintKind k) noexcept {
+    switch (k) {
+        case StructuralConstraintKind::VerticalLine: return "VerticalLine";
+        case StructuralConstraintKind::HorizontalLine: return "HorizontalLine";
+        case StructuralConstraintKind::FlatHorizontalPlane: return "FlatHorizontalPlane";
+        case StructuralConstraintKind::FlatVerticalPlane: return "FlatVerticalPlane";
+        case StructuralConstraintKind::FlatArbitraryPlane: return "FlatArbitraryPlane";
+        case StructuralConstraintKind::SmoothSurface: return "SmoothSurface";
+    }
+    return "VerticalLine";
+}
+
+std::optional<StructuralConstraintKind> structural_constraint_kind_from_string(std::string_view s) noexcept {
+    if (s == "VerticalLine") return StructuralConstraintKind::VerticalLine;
+    if (s == "HorizontalLine") return StructuralConstraintKind::HorizontalLine;
+    if (s == "FlatHorizontalPlane") return StructuralConstraintKind::FlatHorizontalPlane;
+    if (s == "FlatVerticalPlane") return StructuralConstraintKind::FlatVerticalPlane;
+    if (s == "FlatArbitraryPlane") return StructuralConstraintKind::FlatArbitraryPlane;
+    if (s == "SmoothSurface") return StructuralConstraintKind::SmoothSurface;
+    return std::nullopt;
+}
+
 glm::dmat4 Transform3D::to_matrix() const noexcept {
     const glm::dmat4 t = glm::translate(glm::dmat4(1.0), position);
     const glm::dmat4 r = glm::toMat4(glm::normalize(rotation));

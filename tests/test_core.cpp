@@ -1,4 +1,5 @@
 #include "observe/core/demo_project.hpp"
+#include "observe/core/exif_reader.hpp"
 #include "observe/core/pipeline.hpp"
 #include "observe/core/project.hpp"
 #include "observe/core/semantics.hpp"
@@ -445,6 +446,96 @@ void test_panoptic_bitmap_mask() {
     CHECK(ph->bitmap_mask.class_at_uv(0.50f, 0.90f) == SemanticClass::Ground);
 }
 
+void test_structural_constraints_and_exif() {
+    // 1. Structural constraints serialization round-trip (VerticalLine, HorizontalLine, FlatHorizontalPlane)
+    Project proj = create_demo_project();
+    const Photo* n1 = proj.find_photo("photo-n01");
+    CHECK(n1 != nullptr);
+    CHECK(n1->structural_constraints.size() == 3);
+    CHECK(n1->structural_constraints[0].kind == StructuralConstraintKind::VerticalLine);
+    CHECK(approx(n1->structural_constraints[0].known_length_m, 3.0));
+    CHECK(n1->structural_constraints[2].kind == StructuralConstraintKind::FlatHorizontalPlane);
+    CHECK(n1->structural_constraints[2].enforce_zero_roughness);
+
+    const std::string json = serialize_project_to_json(proj);
+    auto parsed = deserialize_project_from_json(json);
+    CHECK(parsed.has_value());
+    const Photo* n1_parsed = parsed->find_photo("photo-n01");
+    CHECK(n1_parsed != nullptr);
+    CHECK(n1_parsed->structural_constraints.size() == 3);
+    CHECK(n1_parsed->structural_constraints[0].kind == StructuralConstraintKind::VerticalLine);
+    CHECK(approx(n1_parsed->structural_constraints[0].known_length_m, 3.0));
+    CHECK(n1_parsed->structural_constraints[2].kind == StructuralConstraintKind::FlatHorizontalPlane);
+
+    // 2. Construct a real minimal JPEG + APP1 Little-Endian EXIF buffer (Model="Pixel 9", Focal35mm=24)
+    std::vector<std::uint8_t> jpeg;
+    auto push_u16_be = [&](std::uint16_t v) { jpeg.push_back(static_cast<std::uint8_t>(v >> 8)); jpeg.push_back(static_cast<std::uint8_t>(v & 0xFF)); };
+
+    std::vector<std::uint8_t> tiff;
+    auto push_u16_le = [&](std::uint16_t v) { tiff.push_back(static_cast<std::uint8_t>(v & 0xFF)); tiff.push_back(static_cast<std::uint8_t>(v >> 8)); };
+    auto push_u32_le = [&](std::uint32_t v) {
+        tiff.push_back(static_cast<std::uint8_t>(v & 0xFF));
+        tiff.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+        tiff.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+        tiff.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
+    };
+
+    // TIFF Header (8 bytes): "II", 42, IFD0 offset = 8
+    tiff.push_back('I'); tiff.push_back('I');
+    push_u16_le(42);
+    push_u32_le(8);
+
+    // IFD0 at offset 8: 2 entries (2 + 2*12 + 4 = 30 bytes -> ends at offset 38)
+    // String "Pixel 9\0" (8 bytes) placed at offset 38..46; ExifSubIFD placed at offset 46
+    push_u16_le(2);
+    // Entry 1: Model (0x0110), ASCII(2), count 8, offset 38
+    push_u16_le(0x0110); push_u16_le(2); push_u32_le(8); push_u32_le(38);
+    // Entry 2: ExifIFD (0x8769), LONG(4), count 1, offset 46
+    push_u16_le(0x8769); push_u16_le(4); push_u32_le(1); push_u32_le(46);
+    push_u32_le(0); // Next IFD = 0
+
+    const char model_str[] = "Pixel 9";
+    for (int i = 0; i < 8; ++i) tiff.push_back(static_cast<std::uint8_t>(model_str[i]));
+
+    // ExifSubIFD at offset 46: 1 entry (FocalLengthIn35mmFilm 0xA405 = 24)
+    push_u16_le(1);
+    push_u16_le(0xA405); push_u16_le(3); push_u32_le(1); push_u16_le(24); push_u16_le(0);
+    push_u32_le(0);
+
+    // Wrap TIFF in JPEG SOI + APP1 ("Exif\0\0")
+    jpeg.push_back(0xFF); jpeg.push_back(0xD8);
+    jpeg.push_back(0xFF); jpeg.push_back(0xE1);
+    push_u16_be(static_cast<std::uint16_t>(2 + 6 + tiff.size()));
+    const char exif_hdr[6] = {'E', 'x', 'i', 'f', '\0', '\0'};
+    jpeg.insert(jpeg.end(), exif_hdr, exif_hdr + 6);
+    jpeg.insert(jpeg.end(), tiff.begin(), tiff.end());
+    jpeg.push_back(0xFF); jpeg.push_back(0xD9);
+
+    const ExifMetadata exif = parse_jpeg_exif_bytes(jpeg.data(), jpeg.size());
+    CHECK(exif.found);
+    CHECK(exif.model == "Pixel 9");
+    CHECK(approx(exif.focal_length_35mm_eq, 24.0));
+
+    const auto intr = exif.estimate_intrinsics(4000, 3000);
+    CHECK(approx(intr.focal_length_px, (24.0 / 36.0) * 4000.0, 1e-2));
+    CHECK(intr.fov_y_deg > 45.0 && intr.fov_y_deg < 65.0);
+
+    // Multiple phone photos with same EXIF must automatically share ONE CameraProfile
+    Project phone_proj;
+    auto& p1 = phone_proj.find_or_create_camera_profile_from_exif(exif, 4000, 3000);
+    const std::string p1_id = p1.id;
+    auto& p2 = phone_proj.find_or_create_camera_profile_from_exif(exif, 4000, 3000);
+    CHECK(p1_id == p2.id);
+    CHECK(phone_proj.camera_profiles.size() == 1);
+
+    // Different focal length (zoomed) creates a separate profile
+    ExifMetadata zoomed = exif;
+    zoomed.focal_length_35mm_eq = 70.0;
+    auto& p3 = phone_proj.find_or_create_camera_profile_from_exif(zoomed, 4000, 3000);
+    CHECK(p3.id != p1_id);
+    CHECK(phone_proj.camera_profiles.size() == 2);
+}
+
 } // namespace
 
 int main() {
@@ -457,6 +548,7 @@ int main() {
     test_pipeline_validation_stage();
     test_additive_chunks_and_camera_profiles();
     test_panoptic_bitmap_mask();
+    test_structural_constraints_and_exif();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All Observe core tests passed!\n";
