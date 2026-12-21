@@ -646,20 +646,24 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
     // 4. Multi-View Geometric Consistency Filtering & Oriented Voxel Fusion
     report_prog(progress, 0.82f, "Fusionando nube densa", "Filtrado geometrico multivista y voxeles");
 
-    // Determine auto voxel size from sparse/camera extent
+    // Determine auto voxel size from median physical pixel footprint (invariant to outliers & multi-island gaps!)
     double voxel_size = opts.voxel_size;
     if (voxel_size <= 1e-6) {
-        glm::dvec3 bmin(1e9), bmax(-1e9);
+        std::vector<double> footprints;
+        footprints.reserve(views.size());
         for (const auto& v : views) {
-            bmin = glm::min(bmin, v.center);
-            bmax = glm::max(bmax, v.center);
+            if (v.d_min > 1e-4f && v.d_max > v.d_min && v.K.fx > 20.0) {
+                const double d_med = std::sqrt(static_cast<double>(v.d_min) * static_cast<double>(v.d_max));
+                footprints.push_back(d_med / v.K.fx);
+            }
         }
-        for (const auto& pt : group.environment.points) {
-            bmin = glm::min(bmin, pt.position);
-            bmax = glm::max(bmax, pt.position);
+        if (!footprints.empty()) {
+            const std::size_t mid = footprints.size() / 2;
+            std::nth_element(footprints.begin(), footprints.begin() + static_cast<std::ptrdiff_t>(mid), footprints.end());
+            voxel_size = std::clamp(footprints[mid] * 1.85, 0.004, 0.035);
+        } else {
+            voxel_size = 0.015;
         }
-        const double diag = std::max(1.0, glm::length(bmax - bmin));
-        voxel_size = std::clamp(diag / 240.0, 0.008, 0.08);
     }
     const double inv_voxel = 1.0 / voxel_size;
 

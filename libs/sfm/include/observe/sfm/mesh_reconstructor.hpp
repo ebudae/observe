@@ -13,13 +13,16 @@
 namespace observe::sfm {
 
 struct MeshReconstructOptions {
-    std::string target_island_id;     // Empty = all visible islands in group; non-empty = single island
-    int grid_resolution = 112;        // Max voxel divisions along longest axis (32..176)
-    float trunc_voxels = 2.6f;        // TSDF truncation band in voxels
-    float tangential_voxels = 1.65f;  // Tangential splat radius in voxels (auto-widened for sparse clouds)
-    int taubin_iterations = 6;        // Edge-preserving non-shrinking Taubin smoothing passes (removes roughness)
-    bool flatten_ground_planes = true;// Gently levels Ground-labeled / near-horizontal surfaces
+    std::string target_island_id;         // Empty = all visible islands (each in its own tight TSDF grid)
+    int grid_resolution = 160;            // Max voxel divisions per island along longest axis (32..208)
+    float trunc_voxels = 2.4f;            // TSDF truncation band in voxels
+    float tangential_voxels = 1.65f;      // Tangential splat radius in voxels (auto-widened for sparse clouds)
+    int taubin_iterations = 8;            // Edge-preserving non-shrinking Taubin smoothing passes
+    bool flatten_ground_planes = true;    // Gently levels Ground-labeled / near-horizontal surfaces
     bool estimate_missing_normals = true; // Estimates & camera-orients normals when input points lack normals
+    bool reestimate_coherent_normals = true; // Local k-NN PCA normal coherence + gentle MLS denoising
+    bool filter_outliers = true;          // Spatial k-NN outlier removal before TSDF splatting
+    bool remove_small_components = true;  // Prunes tiny floating disconnected triangle shards
 };
 
 struct MeshReconstructResult {
@@ -32,6 +35,7 @@ struct MeshReconstructResult {
 
     observe::core::ModelAsset model;
     std::size_t input_points_used = 0;
+    std::size_t outliers_removed = 0;
     std::size_t vertex_count = 0;
     std::size_t triangle_count = 0;
     double elapsed_seconds = 0.0;
@@ -39,8 +43,8 @@ struct MeshReconstructResult {
 
 class MeshReconstructor {
 public:
-    // Reconstructs a colored, edge-preserving smoothed 3D mesh from a group's environment point cloud
-    // (respecting semantic include_in_mesh policy R-05 and island visibility).
+    // Reconstructs a colored, smooth, cleaned 3D mesh from a group's environment point cloud
+    // (reconstructing each visible SfM island in its own tight TSDF grid & honoring Rule R-05).
     [[nodiscard]] static MeshReconstructResult reconstruct_group_mesh(
         const observe::core::Project& project,
         std::string_view group_id,

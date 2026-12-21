@@ -21,9 +21,9 @@ struct MvsDenseOptions {
     int iterations = 3;               // Alternating PatchMatch propagation sweeps
     double min_zncc = 0.46;           // Minimum photometric ZNCC score (stricter 0.62 for Reflective pixels)
     int min_consistent_views = 2;     // Multi-view geometric depth-consistency votes required
-    double depth_consistency_rel = 0.035; // Max relative depth mismatch between views (3.5%)
-    double reproj_consistency_px = 1.8;   // Max forward-backward reprojection error (working px)
-    double voxel_size = 0.0;          // 0.0 = auto-computed from scene extent
+    double depth_consistency_rel = 0.028; // Max relative depth mismatch between views (2.8%)
+    double reproj_consistency_px = 1.5;   // Max forward-backward reprojection error (working px)
+    double voxel_size = 0.0;              // 0.0 = auto-computed from median physical pixel footprint
     std::size_t max_output_points = 140000;
     int max_threads = 0;              // 0 = auto (clamped 1..8)
 };

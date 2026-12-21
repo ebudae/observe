@@ -34,6 +34,7 @@ public:
                           const glm::vec3& base_color,
                           float alpha = 0.85f) override;
     void draw_mesh_colored(const std::vector<glm::vec3>& vertices,
+                           const std::vector<glm::vec3>& normals,
                            const std::vector<glm::vec3>& colors,
                            const std::vector<std::uint32_t>& indices,
                            const glm::mat4& world_transform,

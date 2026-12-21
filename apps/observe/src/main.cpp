@@ -111,6 +111,11 @@ struct AppState {
     bool model_only_filter = false;
     bool hide_excluded_in_3d = true;
 
+    // Mesh reconstruction quality controls (Inspector -> Modelos)
+    int mesh_grid_resolution = 160;
+    int mesh_taubin_iterations = 8;
+    bool mesh_clean_normals_and_shards = true;
+
     // Photo triage filter & workflow options
     PhotoFilter photo_filter = PhotoFilter::All;
     bool auto_advance_on_exclude = true;
@@ -867,6 +872,11 @@ bool action_start_mesh_reconstruct(AppState& state) {
     }
 
     observe::sfm::MeshReconstructOptions opts;
+    opts.grid_resolution = std::clamp(state.mesh_grid_resolution, 64, 208);
+    opts.taubin_iterations = std::clamp(state.mesh_taubin_iterations, 0, 20);
+    opts.reestimate_coherent_normals = state.mesh_clean_normals_and_shards;
+    opts.filter_outliers = state.mesh_clean_normals_and_shards;
+    opts.remove_small_components = state.mesh_clean_normals_and_shards;
     state.sfm_job_project_id = state.project.id;
     const bool started = state.sfm_runner.start_mesh_reconstruct(
         state.project,
@@ -1269,7 +1279,8 @@ int main(int argc, char* argv[]) {
                 if (mesh_res->success) {
                     observe::sfm::apply_mesh_result_to_project(state.project, mesh_res->group_id, *mesh_res);
                     state.show_models_solid = true;
-                    state.show_models_wireframe = false; // Show clean colored solid surface by default
+                    state.show_models_wireframe = false; // Show clean smooth-shaded surface by default
+                    state.show_point_cloud = false;      // Hide dots overlay so the solid mesh is immediately crisp (toggle 'Puntos' anytime)
                     state.log(mesh_res->summary);
                 } else if (mesh_res->cancelled) {
                     state.log(mesh_res->summary.empty() ? "Generación de malla cancelada por el usuario." : mesh_res->summary);
@@ -2922,6 +2933,9 @@ int main(int argc, char* argv[]) {
                 // ---- Tab 4: Models & Textures ----
                 if (ImGui::BeginTabItem("Modelos")) {
                     const bool busy_mod = state.sfm_runner.is_running();
+                    ImGui::SliderInt("Resolución TSDF", &state.mesh_grid_resolution, 96, 208, "%d vox");
+                    ImGui::SliderInt("Suavizado Taubin", &state.mesh_taubin_iterations, 0, 16);
+                    ImGui::Checkbox("Limpiar ruido, normales PCA y fragmentos", &state.mesh_clean_normals_and_shards);
                     ImGui::BeginDisabled(busy_mod);
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.56f, 0.34f, 0.78f, 1.0f));
                     if (ImGui::Button("Generar Malla 3D (TSDF)", ImVec2(-1.0f, 0.0f))) {
@@ -3583,8 +3597,8 @@ int main(int argc, char* argv[]) {
                                            m.asset.preview.colors.size() == m.asset.preview.vertices.size());
                     if (state.show_models_solid) {
                         if (has_vcol) {
-                            renderer.draw_mesh_colored(m.asset.preview.vertices, m.asset.preview.colors,
-                                                       m.asset.preview.indices, world_m, 1.0f);
+                            renderer.draw_mesh_colored(m.asset.preview.vertices, m.asset.preview.normals,
+                                                       m.asset.preview.colors, m.asset.preview.indices, world_m, 1.0f);
                         } else {
                             renderer.draw_mesh_shaded(m.asset.preview.vertices, m.asset.preview.indices, world_m, base_col, 0.32f);
                         }

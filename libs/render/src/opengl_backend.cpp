@@ -355,6 +355,7 @@ void OpenGLRenderBackend::draw_mesh_shaded(const std::vector<glm::vec3>& vertice
 }
 
 void OpenGLRenderBackend::draw_mesh_colored(const std::vector<glm::vec3>& vertices,
+                                            const std::vector<glm::vec3>& normals,
                                             const std::vector<glm::vec3>& colors,
                                             const std::vector<std::uint32_t>& indices,
                                             const glm::mat4& world_transform,
@@ -365,37 +366,66 @@ void OpenGLRenderBackend::draw_mesh_colored(const std::vector<glm::vec3>& vertic
         return;
     }
 
-    const glm::vec3 light_dir = glm::normalize(glm::vec3(0.45f, 0.82f, 0.35f));
+    const std::size_t nv = vertices.size();
+    const glm::mat3 normal_mat = glm::mat3(world_transform);
+    const glm::vec3 key_dir = glm::normalize(glm::vec3(0.42f, 0.82f, 0.38f));
+    const glm::vec3 fill_dir = glm::normalize(glm::vec3(-0.65f, 0.40f, -0.64f));
+
+    // Smooth per-vertex normals (use precomputed mesh normals when available, else compute area-weighted once)
+    std::vector<glm::vec3> smooth_n;
+    const std::vector<glm::vec3>* n_ptr = nullptr;
+    if (normals.size() == nv) {
+        n_ptr = &normals;
+    } else {
+        smooth_n.assign(nv, glm::vec3(0.0f));
+        for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+            const auto i0 = indices[i];
+            const auto i1 = indices[i + 1];
+            const auto i2 = indices[i + 2];
+            if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+            const glm::vec3 fn = glm::cross(vertices[i1] - vertices[i0], vertices[i2] - vertices[i0]);
+            smooth_n[i0] += fn;
+            smooth_n[i1] += fn;
+            smooth_n[i2] += fn;
+        }
+        for (auto& n : smooth_n) {
+            const float l = glm::length(n);
+            n = (l > 1e-7f) ? (n / l) : glm::vec3(0.0f, 1.0f, 0.0f);
+        }
+        n_ptr = &smooth_n;
+    }
+
+    // Soft Gouraud studio shading: preserves photorealistic photo albedo without harsh dark origami facets
+    std::vector<glm::vec4> shaded_rgba(nv);
+    for (std::size_t i = 0; i < nv; ++i) {
+        glm::vec3 wn = normal_mat * (*n_ptr)[i];
+        const float wl = glm::length(wn);
+        wn = (wl > 1e-6f) ? (wn / wl) : glm::vec3(0.0f, 1.0f, 0.0f);
+        const float key = std::abs(glm::dot(wn, key_dir));
+        const float fill = std::abs(glm::dot(wn, fill_dir));
+        const float hemi = 0.5f + 0.5f * wn.y;
+        const float shade = 0.72f + 0.16f * key + 0.06f * fill + 0.08f * hemi;
+        const glm::vec3 c = glm::clamp(colors[i] * shade, glm::vec3(0.0f), glm::vec3(1.0f));
+        shaded_rgba[i] = glm::vec4(c, alpha);
+    }
+
     const bool translucent = (alpha < 0.99f);
     if (translucent) {
         glDepthMask(GL_FALSE);
     }
 
-    glBegin(GL_TRIANGLES);
-    for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
-        const auto i0 = indices[i];
-        const auto i1 = indices[i + 1];
-        const auto i2 = indices[i + 2];
-        if (i0 >= vertices.size() || i1 >= vertices.size() || i2 >= vertices.size()) continue;
+    glPushMatrix();
+    glMultMatrixf(glm::value_ptr(world_transform));
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
 
-        const glm::vec3 v0 = glm::vec3(world_transform * glm::vec4(vertices[i0], 1.0f));
-        const glm::vec3 v1 = glm::vec3(world_transform * glm::vec4(vertices[i1], 1.0f));
-        const glm::vec3 v2 = glm::vec3(world_transform * glm::vec4(vertices[i2], 1.0f));
+    glVertexPointer(3, GL_FLOAT, 0, vertices.data());
+    glColorPointer(4, GL_FLOAT, 0, shaded_rgba.data());
+    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(indices.size()), GL_UNSIGNED_INT, indices.data());
 
-        const glm::vec3 n = glm::cross(v1 - v0, v2 - v0);
-        const float len = glm::length(n);
-        const float ndotl = (len > 1e-6f) ? std::abs(glm::dot(n / len, light_dir)) : 0.7f;
-        const float shade = 0.58f + 0.42f * ndotl;
-
-        const glm::vec3 c0 = glm::clamp(colors[i0] * shade, glm::vec3(0.0f), glm::vec3(1.0f));
-        const glm::vec3 c1 = glm::clamp(colors[i1] * shade, glm::vec3(0.0f), glm::vec3(1.0f));
-        const glm::vec3 c2 = glm::clamp(colors[i2] * shade, glm::vec3(0.0f), glm::vec3(1.0f));
-
-        glColor4f(c0.r, c0.g, c0.b, alpha); glVertex3fv(glm::value_ptr(v0));
-        glColor4f(c1.r, c1.g, c1.b, alpha); glVertex3fv(glm::value_ptr(v1));
-        glColor4f(c2.r, c2.g, c2.b, alpha); glVertex3fv(glm::value_ptr(v2));
-    }
-    glEnd();
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glPopMatrix();
 
     if (translucent) {
         glDepthMask(GL_TRUE);
