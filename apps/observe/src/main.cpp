@@ -39,9 +39,20 @@ enum class CenterViewMode {
     PhotoLayers2D
 };
 
+enum class GizmoMode {
+    Translate,
+    Rotate,
+    Scale
+};
+
+enum class SelectionKind {
+    PhotoCamera,
+    GuideObject
+};
+
 struct LayoutMetrics {
     float left_width = 270.0f;
-    float right_width = 340.0f;
+    float right_width = 345.0f;
     float bottom_height = 172.0f;
     float splitter_thickness = 4.0f;
 };
@@ -51,6 +62,8 @@ struct AppState {
     std::filesystem::path current_project_path;
     std::size_t active_group_idx = 0;
     std::size_t selected_camera_idx = 0;
+    SelectionKind selection_kind = SelectionKind::PhotoCamera;
+    std::string selected_guide_id;
 
     CenterViewMode center_mode = CenterViewMode::Model3D;
     LayoutMetrics layout;
@@ -62,6 +75,7 @@ struct AppState {
     bool show_priors = true;
     bool show_computed = true;
     bool show_camera_thumbnails = true;
+    bool show_guides = true;
     bool show_point_cloud = true;
     bool show_models_solid = true;
     bool show_models_wireframe = true;
@@ -69,10 +83,15 @@ struct AppState {
     bool model_only_filter = false;
 
     // 3D interactive gizmo state (0=X, 1=Y, 2=Z, -1=none)
+    GizmoMode gizmo_mode = GizmoMode::Translate;
     int gizmo_hovered_axis = -1;
     int gizmo_active_axis = -1;
     glm::dvec3 gizmo_drag_start_pos{0.0};
+    glm::dquat gizmo_drag_start_rot{1.0, 0.0, 0.0, 0.0};
+    glm::dvec3 gizmo_drag_start_scale{1.0, 1.0, 1.0};
     float gizmo_drag_start_t = 0.0f;
+    float gizmo_drag_start_angle = 0.0f;
+    bool alt_rotate_dragging = false;
     double blur_threshold = kDefaultBlurThreshold;
 
     // Modals
@@ -82,6 +101,14 @@ struct AppState {
 
     bool open_new_group_modal = false;
     char new_group_name[128] = "Grupo Nuevo";
+
+    bool open_new_guide_modal = false;
+    bool focus_guide_inspector_tab = false;
+    char new_guide_name[64] = "Mesa PC";
+    char new_guide_instance_id[64] = "mesa-pc";
+    int new_guide_shape = 0; // 0=Box, 1=Plane, 2=Cylinder
+    float new_guide_size[3] = {1.50f, 0.75f, 0.80f};
+    bool new_guide_exact_scale = false;
 
     char new_instance_id_buf[64] = "";
     char new_instance_label_buf[64] = "";
@@ -228,8 +255,11 @@ void action_open_project(AppState& state) {
             state.project.root_directory = path->parent_path().string();
             state.active_group_idx = 0;
             state.selected_camera_idx = 0;
+            state.selection_kind = SelectionKind::PhotoCamera;
+            state.selected_guide_id.clear();
             state.gizmo_active_axis = -1;
             state.gizmo_hovered_axis = -1;
+            state.alt_rotate_dragging = false;
             state.layer_editor.cached_photo_id.clear();
             state.layer_editor.draft_polygon_uv.clear();
             state.tex_cache.clear();
@@ -331,6 +361,131 @@ int hit_test_translation_gizmo(const OrbitCamera& camera,
         }
     }
     return best_axis;
+}
+
+float compute_rotation_ring_angle(const OrbitCamera& camera,
+                                  const ViewportRect& vp,
+                                  const glm::vec3& origin,
+                                  int axis,
+                                  float mouse_x,
+                                  float mouse_y,
+                                  float fallback_angle) {
+    const glm::vec3 normals[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    // Right-handed bases: cross(basis_a[a], basis_b[a]) == +normals[a] so ring drags track 1:1
+    const glm::vec3 basis_a[3] = {{0, 1, 0}, {0, 0, 1}, {1, 0, 0}};
+    const glm::vec3 basis_b[3] = {{0, 0, 1}, {1, 0, 0}, {0, 1, 0}};
+    if (axis < 0 || axis > 2) return fallback_angle;
+
+    const Ray3D ray = camera.screen_to_ray(mouse_x, mouse_y, vp);
+    glm::vec3 hit{0.0f};
+    if (!ray_intersect_plane(ray, origin, normals[axis], hit)) {
+        return fallback_angle;
+    }
+    const glm::vec3 rel = hit - origin;
+    const float u = glm::dot(rel, basis_a[axis]);
+    const float v = glm::dot(rel, basis_b[axis]);
+    if (u * u + v * v < 1e-8f) return fallback_angle;
+    return std::atan2(v, u);
+}
+
+int hit_test_rotation_gizmo(const OrbitCamera& camera,
+                            const ViewportRect& vp,
+                            const glm::vec3& origin,
+                            float radius,
+                            float mouse_x,
+                            float mouse_y,
+                            float* out_angle = nullptr) {
+    const Ray3D ray = camera.screen_to_ray(mouse_x, mouse_y, vp);
+    const glm::vec3 normals[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    // Right-handed bases: cross(basis_a[a], basis_b[a]) == +normals[a] so ring drags track 1:1
+    const glm::vec3 basis_a[3] = {{0, 1, 0}, {0, 0, 1}, {1, 0, 0}};
+    const glm::vec3 basis_b[3] = {{0, 0, 1}, {1, 0, 0}, {0, 1, 0}};
+    const float band = radius * 0.22f;
+
+    int best_axis = -1;
+    float best_ray_t = 1e9f;
+    float best_angle = 0.0f;
+
+    for (int a = 0; a < 3; ++a) {
+        glm::vec3 hit{0.0f};
+        float ray_t = 1e9f;
+        if (!ray_intersect_plane(ray, origin, normals[a], hit, &ray_t)) continue;
+        const glm::vec3 rel = hit - origin;
+        const float r = glm::length(rel);
+        if (std::abs(r - radius) <= band && ray_t < best_ray_t) {
+            best_ray_t = ray_t;
+            best_axis = a;
+            best_angle = std::atan2(glm::dot(rel, basis_b[a]), glm::dot(rel, basis_a[a]));
+        }
+    }
+    if (best_axis >= 0 && out_angle) {
+        *out_angle = best_angle;
+    }
+    return best_axis;
+}
+
+ProxyGuideObject* find_guide_in_project(Project& proj,
+                                        std::string_view guide_id,
+                                        std::string* out_group_id = nullptr) {
+    if (guide_id.empty()) return nullptr;
+    for (auto& g : proj.groups) {
+        for (auto& gd : g.environment.guide_objects) {
+            if (gd.id == guide_id) {
+                if (out_group_id) *out_group_id = g.id;
+                return &gd;
+            }
+        }
+    }
+    return nullptr;
+}
+
+std::string pick_guide_in_viewport(const OrbitCamera& camera,
+                                   const ViewportRect& vp,
+                                   const ResolvedGroupScene& scene,
+                                   float mouse_x,
+                                   float mouse_y) {
+    const Ray3D ray = camera.screen_to_ray(mouse_x, mouse_y, vp);
+    std::string best_id;
+    float best_ray_t = 1e9f;
+
+    for (const auto& rg : scene.guides) {
+        if (!rg.guide.visible) continue;
+        const glm::vec3 center = glm::vec3(rg.world_transform.position);
+        const float radius = std::clamp(
+            static_cast<float>(glm::length(rg.world_transform.scale)) * 0.45f,
+            0.35f,
+            4.5f);
+        float ray_t = 1e9f;
+        const float dist = ray_distance_to_point(ray, center, &ray_t);
+        if (dist <= radius && ray_t < best_ray_t) {
+            best_ray_t = ray_t;
+            best_id = rg.guide.id;
+        }
+    }
+    return best_id;
+}
+
+void apply_free_mouse_rotation(glm::dquat& orientation, float delta_x_px, float delta_y_px) {
+    const double yaw_rad = glm::radians(static_cast<double>(-delta_x_px) * 0.35);
+    const double pitch_rad = glm::radians(static_cast<double>(-delta_y_px) * 0.35);
+    const glm::dquat q_yaw = glm::angleAxis(yaw_rad, glm::dvec3(0.0, 1.0, 0.0));
+    orientation = glm::normalize(q_yaw * orientation);
+    const glm::dvec3 local_right = glm::normalize(orientation * glm::dvec3(1.0, 0.0, 0.0));
+    const glm::dquat q_pitch = glm::angleAxis(pitch_rad, local_right);
+    orientation = glm::normalize(q_pitch * orientation);
+}
+
+void register_instance_id_if_missing(Project& proj,
+                                     const std::string& instance_id,
+                                     const std::string& label,
+                                     const glm::vec3& color) {
+    if (instance_id.empty() || proj.find_instance(instance_id) != nullptr) return;
+    proj.instances.push_back({
+        instance_id,
+        label.empty() ? instance_id : label,
+        SemanticClass::Identified,
+        color,
+        "Guia 3D registrada manualmente"});
 }
 
 int pick_camera_in_viewport(const OrbitCamera& camera,
@@ -685,11 +840,15 @@ int main(int argc, char* argv[]) {
         std::optional<ResolvedGroupScene> resolved_opt;
         Photo* selected_photo = nullptr;
         std::string selected_photo_group_id;
+        ProxyGuideObject* selected_guide = nullptr;
+        std::string selected_guide_group_id;
 
         auto refresh_resolved_scene = [&]() {
             resolved_opt.reset();
             selected_photo = nullptr;
             selected_photo_group_id.clear();
+            selected_guide = nullptr;
+            selected_guide_group_id.clear();
             if (!state.project.groups.empty()) {
                 state.active_group_idx %= state.project.groups.size();
                 resolved_opt = state.project.resolve_group_scene(state.project.groups[state.active_group_idx].id, &resolve_err);
@@ -701,9 +860,20 @@ int main(int argc, char* argv[]) {
                 } else {
                     state.selected_camera_idx = 0;
                 }
+                if (!state.selected_guide_id.empty()) {
+                    selected_guide = find_guide_in_project(state.project, state.selected_guide_id, &selected_guide_group_id);
+                    if (!selected_guide) {
+                        state.selected_guide_id.clear();
+                        if (state.selection_kind == SelectionKind::GuideObject) {
+                            state.selection_kind = SelectionKind::PhotoCamera;
+                        }
+                    }
+                }
             } else {
                 state.active_group_idx = 0;
                 state.selected_camera_idx = 0;
+                state.selected_guide_id.clear();
+                state.selection_kind = SelectionKind::PhotoCamera;
             }
         };
 
@@ -744,33 +914,81 @@ int main(int argc, char* argv[]) {
                 cur_sel_photo = state.project.find_photo(resolved_opt->cameras[idx].photo_id);
                 cur_sel_grp = resolved_opt->cameras[idx].source_group_id;
             }
+            std::string cur_guide_grp;
+            ProxyGuideObject* cur_sel_guide = find_guide_in_project(state.project, state.selected_guide_id, &cur_guide_grp);
+
+            const bool editing_guide = (state.selection_kind == SelectionKind::GuideObject &&
+                                        cur_sel_guide != nullptr && cur_sel_guide->visible && state.show_guides);
+            const bool editing_photo = (!editing_guide && cur_sel_photo != nullptr &&
+                                        cur_sel_photo->prior_pose.has_value() && state.show_priors);
+            const GizmoMode effective_gizmo_mode =
+                (state.gizmo_mode == GizmoMode::Scale && !editing_guide) ? GizmoMode::Translate : state.gizmo_mode;
+            const glm::vec3 active_gizmo_origin = editing_guide
+                ? glm::vec3(cur_sel_guide->transform.position)
+                : (editing_photo ? glm::vec3(cur_sel_photo->prior_pose->position) : glm::vec3(0.0f));
 
             if (ev.type == SDL_MOUSEBUTTONDOWN && in_3d_rect) {
-                const bool shift_held = (SDL_GetModState() & KMOD_SHIFT) != 0;
+                const SDL_Keymod mods = SDL_GetModState();
+                const bool shift_held = (mods & KMOD_SHIFT) != 0;
+                const bool alt_held = (mods & KMOD_ALT) != 0;
                 const float mx = static_cast<float>(ev.button.x);
                 const float my = static_cast<float>(ev.button.y);
 
-                if (ev.button.button == SDL_BUTTON_LEFT && !shift_held && cur_sel_photo &&
-                    cur_sel_photo->prior_pose.has_value() && state.show_priors) {
-                    const glm::vec3 g_orig = glm::vec3(cur_sel_photo->prior_pose->position);
-                    const int hit_axis = hit_test_translation_gizmo(state.camera, center_3d_rect, g_orig, gizmo_len, mx, my);
+                // Alt + Left-Drag smoothly rotates the selected photo or 3D guide in Yaw + Pitch with the mouse
+                if (ev.button.button == SDL_BUTTON_LEFT && alt_held && (editing_photo || editing_guide)) {
+                    state.alt_rotate_dragging = true;
+                    continue;
+                }
+
+                if (ev.button.button == SDL_BUTTON_LEFT && !shift_held && (editing_photo || editing_guide)) {
+                    int hit_axis = -1;
+                    float hit_angle = 0.0f;
+                    if (effective_gizmo_mode == GizmoMode::Rotate) {
+                        hit_axis = hit_test_rotation_gizmo(
+                            state.camera, center_3d_rect, active_gizmo_origin, gizmo_len * 0.92f, mx, my, &hit_angle);
+                    } else {
+                        hit_axis = hit_test_translation_gizmo(
+                            state.camera, center_3d_rect, active_gizmo_origin, gizmo_len, mx, my);
+                    }
+
                     if (hit_axis >= 0) {
                         const glm::vec3 dirs[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
                         const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
                         state.gizmo_active_axis = hit_axis;
                         state.gizmo_hovered_axis = hit_axis;
-                        state.gizmo_drag_start_pos = cur_sel_photo->prior_pose->position;
-                        state.gizmo_drag_start_t = ray_closest_axis_param(ray, g_orig, dirs[hit_axis]);
+                        state.gizmo_drag_start_t = ray_closest_axis_param(ray, active_gizmo_origin, dirs[hit_axis]);
+                        state.gizmo_drag_start_angle = hit_angle;
+                        if (editing_guide) {
+                            state.gizmo_drag_start_pos = cur_sel_guide->transform.position;
+                            state.gizmo_drag_start_rot = cur_sel_guide->transform.rotation;
+                            state.gizmo_drag_start_scale = cur_sel_guide->transform.scale;
+                        } else {
+                            state.gizmo_drag_start_pos = cur_sel_photo->prior_pose->position;
+                            state.gizmo_drag_start_rot = cur_sel_photo->prior_pose->orientation;
+                        }
                         continue;
                     }
                 }
 
-                if (ev.button.button == SDL_BUTTON_LEFT && !shift_held && resolved_opt) {
+                if (ev.button.button == SDL_BUTTON_LEFT && !shift_held && !alt_held && resolved_opt) {
                     const int picked = pick_camera_in_viewport(state.camera, center_3d_rect, *resolved_opt, mx, my);
                     if (picked >= 0) {
                         state.selected_camera_idx = static_cast<std::size_t>(picked);
+                        state.selection_kind = SelectionKind::PhotoCamera;
                         state.log("Cámara seleccionada en 3D: " + resolved_opt->cameras[picked].photo_name);
                         continue;
+                    }
+                    if (state.show_guides) {
+                        const std::string picked_guide = pick_guide_in_viewport(state.camera, center_3d_rect, *resolved_opt, mx, my);
+                        if (!picked_guide.empty()) {
+                            state.selected_guide_id = picked_guide;
+                            state.selection_kind = SelectionKind::GuideObject;
+                            state.focus_guide_inspector_tab = true;
+                            if (const ProxyGuideObject* pg = find_guide_in_project(state.project, picked_guide)) {
+                                state.log("Guía 3D seleccionada: " + pg->name + " (#" + pg->instance_id + ")");
+                            }
+                            continue;
+                        }
                     }
                 }
 
@@ -781,11 +999,14 @@ int main(int argc, char* argv[]) {
                 }
             } else if (ev.type == SDL_MOUSEBUTTONUP) {
                 if (ev.button.button == SDL_BUTTON_LEFT) {
-                    if (state.gizmo_active_axis >= 0 && cur_sel_photo) {
+                    if ((state.gizmo_active_axis >= 0 || state.alt_rotate_dragging) && editing_photo && cur_sel_photo) {
                         state.project.mark_chunks_dirty_for_photo(cur_sel_grp, cur_sel_photo->id);
                         state.project.mark_dependents_dirty(cur_sel_grp);
+                    } else if ((state.gizmo_active_axis >= 0 || state.alt_rotate_dragging) && editing_guide && !cur_guide_grp.empty()) {
+                        state.project.mark_dependents_dirty(cur_guide_grp);
                     }
                     state.gizmo_active_axis = -1;
+                    state.alt_rotate_dragging = false;
                 }
                 if (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT) vp_orbit_dragging = false;
                 if (ev.button.button == SDL_BUTTON_MIDDLE || ev.button.button == SDL_BUTTON_LEFT) vp_pan_dragging = false;
@@ -793,20 +1014,65 @@ int main(int argc, char* argv[]) {
                 const float mx = static_cast<float>(ev.motion.x);
                 const float my = static_cast<float>(ev.motion.y);
 
-                if (state.gizmo_active_axis >= 0 && cur_sel_photo && cur_sel_photo->prior_pose.has_value()) {
+                if (state.alt_rotate_dragging && (editing_photo || editing_guide)) {
+                    const float dx = static_cast<float>(ev.motion.xrel);
+                    const float dy = static_cast<float>(ev.motion.yrel);
+                    if (editing_guide) {
+                        apply_free_mouse_rotation(cur_sel_guide->transform.rotation, dx, dy);
+                        cur_sel_guide->provenance = Provenance::Manual;
+                    } else {
+                        apply_free_mouse_rotation(cur_sel_photo->prior_pose->orientation, dx, dy);
+                        cur_sel_photo->prior_pose->provenance = Provenance::Manual;
+                    }
+                } else if (state.gizmo_active_axis >= 0 && (editing_photo || editing_guide)) {
                     const glm::vec3 dirs[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-                    const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
-                    const float cur_t = ray_closest_axis_param(ray, glm::vec3(state.gizmo_drag_start_pos), dirs[state.gizmo_active_axis]);
-                    const double delta = static_cast<double>(cur_t - state.gizmo_drag_start_t);
-                    cur_sel_photo->prior_pose->position = state.gizmo_drag_start_pos + glm::dvec3(dirs[state.gizmo_active_axis]) * delta;
-                    cur_sel_photo->prior_pose->provenance = Provenance::Manual;
+                    if (effective_gizmo_mode == GizmoMode::Rotate) {
+                        const float cur_angle = compute_rotation_ring_angle(
+                            state.camera, center_3d_rect, glm::vec3(state.gizmo_drag_start_pos),
+                            state.gizmo_active_axis, mx, my, state.gizmo_drag_start_angle);
+                        const double delta_rad = static_cast<double>(cur_angle - state.gizmo_drag_start_angle);
+                        const glm::dquat dq = glm::angleAxis(delta_rad, glm::dvec3(dirs[state.gizmo_active_axis]));
+                        const glm::dquat new_rot = glm::normalize(dq * state.gizmo_drag_start_rot);
+                        if (editing_guide) {
+                            cur_sel_guide->transform.rotation = new_rot;
+                            cur_sel_guide->provenance = Provenance::Manual;
+                        } else {
+                            cur_sel_photo->prior_pose->orientation = new_rot;
+                            cur_sel_photo->prior_pose->provenance = Provenance::Manual;
+                        }
+                    } else if (effective_gizmo_mode == GizmoMode::Scale && editing_guide) {
+                        const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
+                        const float cur_t = ray_closest_axis_param(ray, glm::vec3(state.gizmo_drag_start_pos), dirs[state.gizmo_active_axis]);
+                        const double delta = static_cast<double>(cur_t - state.gizmo_drag_start_t);
+                        glm::dvec3 new_scale = state.gizmo_drag_start_scale;
+                        new_scale[state.gizmo_active_axis] = std::max(0.05, state.gizmo_drag_start_scale[state.gizmo_active_axis] + delta);
+                        cur_sel_guide->transform.scale = new_scale;
+                        cur_sel_guide->provenance = Provenance::Manual;
+                    } else {
+                        const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
+                        const float cur_t = ray_closest_axis_param(ray, glm::vec3(state.gizmo_drag_start_pos), dirs[state.gizmo_active_axis]);
+                        const double delta = static_cast<double>(cur_t - state.gizmo_drag_start_t);
+                        const glm::dvec3 new_pos = state.gizmo_drag_start_pos + glm::dvec3(dirs[state.gizmo_active_axis]) * delta;
+                        if (editing_guide) {
+                            cur_sel_guide->transform.position = new_pos;
+                            cur_sel_guide->provenance = Provenance::Manual;
+                        } else {
+                            cur_sel_photo->prior_pose->position = new_pos;
+                            cur_sel_photo->prior_pose->provenance = Provenance::Manual;
+                        }
+                    }
                 } else if (vp_pan_dragging) {
                     state.camera.pan(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
                 } else if (vp_orbit_dragging) {
                     state.camera.orbit(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
-                } else if (in_3d_rect && cur_sel_photo && cur_sel_photo->prior_pose.has_value() && state.show_priors) {
-                    state.gizmo_hovered_axis = hit_test_translation_gizmo(
-                        state.camera, center_3d_rect, glm::vec3(cur_sel_photo->prior_pose->position), gizmo_len, mx, my);
+                } else if (in_3d_rect && (editing_photo || editing_guide)) {
+                    if (effective_gizmo_mode == GizmoMode::Rotate) {
+                        state.gizmo_hovered_axis = hit_test_rotation_gizmo(
+                            state.camera, center_3d_rect, active_gizmo_origin, gizmo_len * 0.92f, mx, my);
+                    } else {
+                        state.gizmo_hovered_axis = hit_test_translation_gizmo(
+                            state.camera, center_3d_rect, active_gizmo_origin, gizmo_len, mx, my);
+                    }
                 } else {
                     state.gizmo_hovered_axis = -1;
                 }
@@ -826,15 +1092,23 @@ int main(int argc, char* argv[]) {
                     refresh_resolved_scene();
                 } else if (ctrl && key == SDLK_n) {
                     state.open_new_project_modal = true;
-                } else if (key == SDLK_r && state.center_mode == CenterViewMode::Model3D) {
+                } else if (key == SDLK_1 && state.center_mode == CenterViewMode::Model3D) {
+                    state.gizmo_mode = GizmoMode::Translate;
+                } else if (key == SDLK_2 && state.center_mode == CenterViewMode::Model3D) {
+                    state.gizmo_mode = GizmoMode::Rotate;
+                } else if (key == SDLK_3 && state.center_mode == CenterViewMode::Model3D) {
+                    state.gizmo_mode = GizmoMode::Scale;
+                } else if ((key == SDLK_r || key == SDLK_HOME) && state.center_mode == CenterViewMode::Model3D) {
                     state.camera.reset();
                 } else if (key == SDLK_m) {
                     state.model_only_filter = !state.model_only_filter;
                 } else if (key == SDLK_LEFTBRACKET && resolved_opt && !resolved_opt->cameras.empty()) {
                     state.selected_camera_idx = (state.selected_camera_idx + resolved_opt->cameras.size() - 1) %
                                                 resolved_opt->cameras.size();
+                    state.selection_kind = SelectionKind::PhotoCamera;
                 } else if (key == SDLK_RIGHTBRACKET && resolved_opt && !resolved_opt->cameras.empty()) {
                     state.selected_camera_idx = (state.selected_camera_idx + 1) % resolved_opt->cameras.size();
+                    state.selection_kind = SelectionKind::PhotoCamera;
                 } else if (state.center_mode == CenterViewMode::Model3D && resolved_opt) {
                     if (key == SDLK_w) move_selected_prior(state, *resolved_opt, {0.0, 0.0, -step}, 0.0, 0.0);
                     else if (key == SDLK_s) move_selected_prior(state, *resolved_opt, {0.0, 0.0, step}, 0.0, 0.0);
@@ -901,8 +1175,11 @@ int main(int argc, char* argv[]) {
                     state.current_project_path.clear();
                     state.active_group_idx = 0;
                     state.selected_camera_idx = 0;
+                    state.selection_kind = SelectionKind::PhotoCamera;
+                    state.selected_guide_id.clear();
                     state.gizmo_active_axis = -1;
                     state.gizmo_hovered_axis = -1;
+                    state.alt_rotate_dragging = false;
                     state.layer_editor.cached_photo_id.clear();
                     state.layer_editor.draft_polygon_uv.clear();
                     state.tex_cache.clear();
@@ -951,7 +1228,7 @@ int main(int argc, char* argv[]) {
             ImGui::Separator();
             ImGui::TextDisabled("%s", state.project.name.c_str());
 
-            const float quick_w = 420.0f;
+            const float quick_w = 505.0f;
             if (ImGui::GetContentRegionAvail().x > quick_w) {
                 ImGui::SetCursorPosX(ImGui::GetWindowWidth() - quick_w);
                 if (ImGui::SmallButton("+ Nuevo")) state.open_new_project_modal = true;
@@ -959,6 +1236,8 @@ int main(int argc, char* argv[]) {
                 if (ImGui::SmallButton("+ Carpeta")) action_add_photo_folder(state);
                 ImGui::SameLine();
                 if (ImGui::SmallButton("+ Fotos")) action_add_photos(state);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+ Guía 3D")) state.open_new_guide_modal = true;
                 ImGui::SameLine();
                 if (ImGui::SmallButton("+ Modelo 3D")) action_import_model(state);
                 ImGui::SameLine();
@@ -998,7 +1277,7 @@ int main(int argc, char* argv[]) {
             if (ImGui::SmallButton("+ Grupo")) state.open_new_group_modal = true;
             ImGui::Separator();
 
-            const float groups_h = std::max(120.0f, main_h * 0.40f);
+            const float groups_h = std::max(84.0f, main_h * 0.20f);
             if (ImGui::BeginChild("##GroupsList", ImVec2(0.0f, groups_h), false)) {
                 for (std::size_t i = 0; i < state.project.groups.size(); ++i) {
                     const auto& g = state.project.groups[i];
@@ -1013,8 +1292,46 @@ int main(int argc, char* argv[]) {
                     if (ImGui::Selectable(g.name.c_str(), selected)) {
                         state.active_group_idx = i;
                         state.selected_camera_idx = 0;
+                        state.selection_kind = SelectionKind::PhotoCamera;
                     }
                     ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.24f, 1.0f), "GUÍAS 3D CON ID (%zu)",
+                               resolved_opt ? resolved_opt->guides.size() : 0);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+ Guía")) state.open_new_guide_modal = true;
+            ImGui::Separator();
+
+            const float guides_h = std::max(76.0f, main_h * 0.18f);
+            if (ImGui::BeginChild("##GuidesList", ImVec2(0.0f, guides_h), false)) {
+                if (resolved_opt && !resolved_opt->guides.empty()) {
+                    for (std::size_t gi = 0; gi < resolved_opt->guides.size(); ++gi) {
+                        const auto& rg = resolved_opt->guides[gi];
+                        const bool is_sel = (state.selection_kind == SelectionKind::GuideObject &&
+                                             state.selected_guide_id == rg.guide.id);
+                        ImGui::PushID(static_cast<int>(1000 + gi));
+                        ImGui::ColorButton("##gdcol",
+                                           ImVec4(rg.guide.color.r, rg.guide.color.g, rg.guide.color.b, 1.0f),
+                                           ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker,
+                                           ImVec2(11.0f, 11.0f));
+                        ImGui::SameLine();
+                        std::string label = rg.guide.name;
+                        if (!rg.guide.instance_id.empty()) label += " (#" + rg.guide.instance_id + ")";
+                        if (!rg.guide.visible) label = "[oculto] " + label;
+                        if (ImGui::Selectable(label.c_str(), is_sel)) {
+                            state.selected_guide_id = rg.guide.id;
+                            state.selection_kind = SelectionKind::GuideObject;
+                            state.focus_guide_inspector_tab = true;
+                            state.center_mode = CenterViewMode::Model3D;
+                        }
+                        ImGui::PopID();
+                    }
+                } else {
+                    ImGui::TextDisabled("Sin guías 3D. Pulsa '+ Guía' para crear bloques de referencia con ID.");
                 }
             }
             ImGui::EndChild();
@@ -1032,7 +1349,8 @@ int main(int argc, char* argv[]) {
                 if (resolved_opt) {
                     for (std::size_t i = 0; i < resolved_opt->cameras.size(); ++i) {
                         const auto& cam = resolved_opt->cameras[i];
-                        const bool is_sel = (i == state.selected_camera_idx);
+                        const bool is_sel = (state.selection_kind == SelectionKind::PhotoCamera &&
+                                             i == state.selected_camera_idx);
                         const Photo* lph = state.project.find_photo(cam.photo_id);
                         ImGui::PushID(static_cast<int>(i));
                         std::string row;
@@ -1042,6 +1360,7 @@ int main(int argc, char* argv[]) {
                         row += cam.photo_name;
                         if (ImGui::Selectable(row.c_str(), is_sel, ImGuiSelectableFlags_AllowDoubleClick)) {
                             state.selected_camera_idx = i;
+                            state.selection_kind = SelectionKind::PhotoCamera;
                             selected_photo = state.project.find_photo(cam.photo_id);
                             selected_photo_group_id = cam.source_group_id;
                             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
@@ -1061,7 +1380,7 @@ int main(int argc, char* argv[]) {
         refresh_resolved_scene();
 
         // ==================== 2. CENTER FIXED PANE: MODELO 3D <-> CAPAS DE FOTO 2D ====================
-        const float center_header_h = 68.0f;
+        const float center_header_h = 94.0f;
         ImGui::SetNextWindowPos(ImVec2(center_x, main_y));
         ImGui::SetNextWindowSize(ImVec2(center_w,
             state.center_mode == CenterViewMode::Model3D ? center_header_h : main_h));
@@ -1085,10 +1404,29 @@ int main(int argc, char* argv[]) {
             ImGui::TextDisabled("|  Grupo: %s", state.project.groups.empty() ? "-" : state.project.groups[state.active_group_idx].name.c_str());
 
             if (is_3d) {
-                // Quick 3D display toggles inside the header strip (never overlapping the 3D scene!)
+                // Row 2: Interactive 3D Gizmo controls (Translate / Rotate / Scale + free Alt+Drag rotation)
+                ImGui::TextDisabled("Gizmo:"); ImGui::SameLine();
+                auto gizmo_btn = [&](const char* lbl, GizmoMode mode) {
+                    const bool active = (state.gizmo_mode == mode);
+                    ImGui::PushStyleColor(ImGuiCol_Button, active ? ImVec4(0.86f, 0.54f, 0.16f, 1.0f) : ImVec4(0.20f, 0.22f, 0.26f, 1.0f));
+                    if (ImGui::SmallButton(lbl)) {
+                        state.gizmo_mode = mode;
+                    }
+                    ImGui::PopStyleColor();
+                };
+                gizmo_btn("Mover (1)", GizmoMode::Translate); ImGui::SameLine();
+                gizmo_btn("Rotar (2)", GizmoMode::Rotate); ImGui::SameLine();
+                gizmo_btn("Escala (3)", GizmoMode::Scale); ImGui::SameLine();
+                ImGui::TextDisabled("| Alt+Arrastrar Izq: girar libre |"); ImGui::SameLine();
+                if (ImGui::SmallButton("Reset Vista")) {
+                    state.camera.reset();
+                }
+
+                // Row 3: Quick 3D display toggles inside the header strip (never overlapping the 3D scene!)
                 ImGui::Checkbox("Priors", &state.show_priors); ImGui::SameLine();
                 ImGui::Checkbox("Calculadas", &state.show_computed); ImGui::SameLine();
                 ImGui::Checkbox("Miniaturas 3D", &state.show_camera_thumbnails); ImGui::SameLine();
+                ImGui::Checkbox("Guías 3D", &state.show_guides); ImGui::SameLine();
                 ImGui::Checkbox("Puntos", &state.show_point_cloud); ImGui::SameLine();
                 ImGui::Checkbox("Sólido", &state.show_models_solid); ImGui::SameLine();
                 ImGui::Checkbox("Malla", &state.show_models_wireframe); ImGui::SameLine();
@@ -1162,18 +1500,44 @@ int main(int argc, char* argv[]) {
                         ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "Pose Previa (Prior opcional)");
                         if (!selected_photo->prior_pose.has_value()) {
                             ImGui::TextDisabled("Sin pose previa (SfM la calculará automáticamente).");
-                            if (ImGui::Button("+ Colocar Prior aquí (arrastrable en 3D)")) {
+                            if (ImGui::Button("+ Colocar desde mi vista 3D")) {
+                                const glm::dvec3 eye(state.camera.position());
+                                const glm::dvec3 target(state.camera.target);
+                                selected_photo->set_prior_pose_safe(
+                                    CameraPose::look_at(eye, target, Provenance::Manual, 0.85));
+                                state.selection_kind = SelectionKind::PhotoCamera;
+                                state.project.mark_chunks_dirty_for_photo(selected_photo_group_id, selected_photo->id);
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                                state.log("Prior colocado desde vista 3D para " + selected_photo->name);
+                            }
+                            if (ImGui::Button("+ Colocar en el centro (3m)")) {
                                 const glm::dvec3 target(state.camera.target);
                                 const glm::dvec3 eye = target + glm::normalize(glm::dvec3(state.camera.position()) - target) * 3.0;
                                 selected_photo->set_prior_pose_safe(
                                     CameraPose::look_at(eye, target, Provenance::Manual, 0.8));
+                                state.selection_kind = SelectionKind::PhotoCamera;
                                 state.project.mark_chunks_dirty_for_photo(selected_photo_group_id, selected_photo->id);
                                 state.project.mark_dependents_dirty(selected_photo_group_id);
-                                state.log("Prior manual colocado para " + selected_photo->name + " (arrastra las flechas X/Y/Z en 3D).");
+                                state.log("Prior manual colocado para " + selected_photo->name + " (arrastra flechas o aros en 3D).");
                             }
                         } else {
                             auto& p = *selected_photo->prior_pose;
-                            ImGui::TextDisabled("Origen: %s  |  Arrastra las flechas RGB en 3D", std::string(to_string(p.provenance)).c_str());
+                            ImGui::TextDisabled("Origen: %s  |  Mover (1) / Rotar (2)", std::string(to_string(p.provenance)).c_str());
+
+                            if (ImGui::SmallButton("Mover a mi vista 3D")) {
+                                p = CameraPose::look_at(glm::dvec3(state.camera.position()),
+                                                        glm::dvec3(state.camera.target),
+                                                        Provenance::Manual,
+                                                        p.confidence);
+                                state.selection_kind = SelectionKind::PhotoCamera;
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Girar con ratón")) {
+                                state.selection_kind = SelectionKind::PhotoCamera;
+                                state.gizmo_mode = GizmoMode::Rotate;
+                                state.center_mode = CenterViewMode::Model3D;
+                            }
 
                             float pos[3] = {static_cast<float>(p.position.x),
                                             static_cast<float>(p.position.y),
@@ -1196,10 +1560,23 @@ int main(int argc, char* argv[]) {
                                 state.project.mark_dependents_dirty(selected_photo_group_id);
                             }
                             ImGui::SameLine();
+                            if (ImGui::SmallButton("Pitch -10°")) {
+                                p.orientation = glm::normalize(glm::angleAxis(glm::radians(-10.0), p.right()) * p.orientation);
+                                p.provenance = Provenance::Manual;
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Pitch +10°")) {
+                                p.orientation = glm::normalize(glm::angleAxis(glm::radians(10.0), p.right()) * p.orientation);
+                                p.provenance = Provenance::Manual;
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+
                             if (ImGui::SmallButton("Mirar centro")) {
                                 p = CameraPose::look_at(p.position, glm::dvec3(state.camera.target), Provenance::Manual, p.confidence);
                                 state.project.mark_dependents_dirty(selected_photo_group_id);
                             }
+                            ImGui::SameLine();
                             if (ImGui::SmallButton("Quitar Prior")) {
                                 selected_photo->prior_pose.reset();
                                 state.project.mark_dependents_dirty(selected_photo_group_id);
@@ -1213,7 +1590,8 @@ int main(int argc, char* argv[]) {
                             if (ImGui::SliderFloat("Confianza", &conf, 0.0f, 1.0f)) {
                                 p.confidence = conf;
                             }
-                            ImGui::TextDisabled("Atajos 3D: W/A/S/D/Q/E mover, J/L/I/K rotar");
+                            ImGui::TextDisabled("Ratón: aros en Rotar (2) o Alt+Arrastrar Izq");
+                            ImGui::TextDisabled("Teclas 3D: W/A/S/D/Q/E mover, J/L/I/K rotar");
                         }
 
                         ImGui::Separator();
@@ -1237,7 +1615,114 @@ int main(int argc, char* argv[]) {
                     ImGui::EndTabItem();
                 }
 
-                // ---- Tab 2: Photo Semantic Regions & InstanceId Catalog ----
+                // ---- Tab 2: 3D Semantic Guide Objects (ProxyGuide) ----
+                const ImGuiTabItemFlags guide_tab_flags = state.focus_guide_inspector_tab ? ImGuiTabItemFlags_SetSelected : 0;
+                state.focus_guide_inspector_tab = false;
+                if (ImGui::BeginTabItem("Guías 3D", nullptr, guide_tab_flags)) {
+                    if (ImGui::Button("+ Crear Guía 3D con ID")) {
+                        state.open_new_guide_modal = true;
+                    }
+                    ImGui::TextDisabled("Solo guía espacial/escala (no entra en la malla final).");
+                    ImGui::Separator();
+
+                    if (selected_guide) {
+                        ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.24f, 1.0f), "Guía seleccionada: %s", selected_guide->name.c_str());
+
+                        char name_buf[64]{};
+                        std::snprintf(name_buf, sizeof(name_buf), "%s", selected_guide->name.c_str());
+                        if (ImGui::InputText("Nombre", name_buf, sizeof(name_buf))) {
+                            selected_guide->name = name_buf;
+                        }
+
+                        char id_buf[64]{};
+                        std::snprintf(id_buf, sizeof(id_buf), "%s", selected_guide->instance_id.c_str());
+                        if (ImGui::InputText("InstanceId (#)", id_buf, sizeof(id_buf))) {
+                            selected_guide->instance_id = id_buf;
+                            register_instance_id_if_missing(state.project, selected_guide->instance_id, selected_guide->name, selected_guide->color);
+                        }
+
+                        int shape_idx = (selected_guide->shape == ProxyGuideShape::Box) ? 0
+                                      : (selected_guide->shape == ProxyGuideShape::Plane) ? 1 : 2;
+                        const char* shape_names[] = {"Caja (Mesa / Monitor / Mueble)", "Plano (Suelo / Pared)", "Cilindro (Columna / Objeto)"};
+                        if (ImGui::Combo("Forma", &shape_idx, shape_names, 3)) {
+                            selected_guide->shape = (shape_idx == 0) ? ProxyGuideShape::Box
+                                                  : (shape_idx == 1) ? ProxyGuideShape::Plane
+                                                                     : ProxyGuideShape::Cylinder;
+                        }
+
+                        float gpos[3] = {static_cast<float>(selected_guide->transform.position.x),
+                                         static_cast<float>(selected_guide->transform.position.y),
+                                         static_cast<float>(selected_guide->transform.position.z)};
+                        if (ImGui::DragFloat3("Posición (m)", gpos, 0.05f)) {
+                            selected_guide->transform.position = {gpos[0], gpos[1], gpos[2]};
+                            selected_guide->provenance = Provenance::Manual;
+                        }
+
+                        float gscale[3] = {static_cast<float>(selected_guide->transform.scale.x),
+                                           static_cast<float>(selected_guide->transform.scale.y),
+                                           static_cast<float>(selected_guide->transform.scale.z)};
+                        if (ImGui::DragFloat3("Tamaño X/Y/Z (m)", gscale, 0.02f, 0.05f, 100.0f, "%.2f")) {
+                            selected_guide->transform.scale = {
+                                std::max(0.05, static_cast<double>(gscale[0])),
+                                std::max(0.05, static_cast<double>(gscale[1])),
+                                std::max(0.05, static_cast<double>(gscale[2]))};
+                            selected_guide->provenance = Provenance::Manual;
+                        }
+
+                        if (ImGui::SmallButton("Mover (1)")) {
+                            state.selection_kind = SelectionKind::GuideObject;
+                            state.gizmo_mode = GizmoMode::Translate;
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Rotar (2)")) {
+                            state.selection_kind = SelectionKind::GuideObject;
+                            state.gizmo_mode = GizmoMode::Rotate;
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Escala (3)")) {
+                            state.selection_kind = SelectionKind::GuideObject;
+                            state.gizmo_mode = GizmoMode::Scale;
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Reset Rot")) {
+                            selected_guide->transform.rotation = {1.0, 0.0, 0.0, 0.0};
+                        }
+
+                        float gcol[3] = {selected_guide->color.r, selected_guide->color.g, selected_guide->color.b};
+                        if (ImGui::ColorEdit3("Color guía", gcol)) {
+                            selected_guide->color = {gcol[0], gcol[1], gcol[2]};
+                        }
+
+                        ImGui::Checkbox("Medida exacta (ancla escala métrica)", &selected_guide->exact_metric_scale);
+                        float tol = static_cast<float>(selected_guide->tolerance_m);
+                        if (ImGui::SliderFloat("Tolerancia blanda (m)", &tol, 0.01f, 1.0f, "%.2f")) {
+                            selected_guide->tolerance_m = tol;
+                        }
+                        ImGui::Checkbox("Visible en 3D", &selected_guide->visible);
+
+                        if (ImGui::SmallButton("Enfocar vista aquí")) {
+                            state.camera.target = glm::vec3(selected_guide->transform.position);
+                            state.camera.distance = std::clamp(static_cast<float>(glm::length(selected_guide->transform.scale)) * 2.2f, 2.0f, 40.0f);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Eliminar guía")) {
+                            if (Group* gg = state.project.find_group(selected_guide_group_id)) {
+                                auto& vec = gg->environment.guide_objects;
+                                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                    [&](const ProxyGuideObject& item) { return item.id == selected_guide->id; }), vec.end());
+                                state.log("Guía 3D eliminada: " + state.selected_guide_id);
+                                state.selected_guide_id.clear();
+                                state.selection_kind = SelectionKind::PhotoCamera;
+                                selected_guide = nullptr;
+                            }
+                        }
+                    } else {
+                        ImGui::TextDisabled("Selecciona una guía en el visor 3D o panel izquierdo, o crea una nueva.");
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                // ---- Tab 3: Photo Semantic Regions & InstanceId Catalog ----
                 if (ImGui::BeginTabItem("Capas")) {
                     if (ImGui::Button("Abrir Editor 2D de Capas")) {
                         state.center_mode = CenterViewMode::PhotoLayers2D;
@@ -1474,15 +1959,18 @@ int main(int argc, char* argv[]) {
                                                            static_cast<ImTextureID>(static_cast<uintptr_t>(tex->gl_id)),
                                                            ImVec2(card_w - 22.0f, thumb_h - 6.0f))) {
                                         state.selected_camera_idx = i;
+                                        state.selection_kind = SelectionKind::PhotoCamera;
                                     }
                                     if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                                         state.selected_camera_idx = i;
+                                        state.selection_kind = SelectionKind::PhotoCamera;
                                         state.center_mode = CenterViewMode::PhotoLayers2D;
                                         state.log("Abriendo Capas 2D desde tira: " + cam.photo_name);
                                     }
                                 } else {
                                     if (ImGui::Button("Cargando...", ImVec2(card_w - 16.0f, thumb_h))) {
                                         state.selected_camera_idx = i;
+                                        state.selection_kind = SelectionKind::PhotoCamera;
                                     }
                                 }
                                 ImGui::TextUnformatted(cam.photo_name.c_str());
@@ -1547,8 +2035,11 @@ int main(int argc, char* argv[]) {
                 }
                 state.current_project_path.clear();
                 state.selected_camera_idx = 0;
+                state.selection_kind = SelectionKind::PhotoCamera;
+                state.selected_guide_id.clear();
                 state.gizmo_active_axis = -1;
                 state.gizmo_hovered_axis = -1;
+                state.alt_rotate_dragging = false;
                 state.layer_editor.cached_photo_id.clear();
                 state.layer_editor.draft_polygon_uv.clear();
                 state.tex_cache.clear();
@@ -1589,7 +2080,61 @@ int main(int argc, char* argv[]) {
             ImGui::EndPopup();
         }
 
-        // Refresh after modals (New Project / New Group) before 3D viewport render pass
+        if (state.open_new_guide_modal) {
+            ImGui::OpenPopup("Crear Guía 3D con ID");
+            state.open_new_guide_modal = false;
+        }
+        if (ImGui::BeginPopupModal("Crear Guía 3D con ID", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextDisabled("Crea una referencia 3D semántica (no entra en la malla final).");
+            ImGui::Separator();
+            ImGui::InputText("Nombre", state.new_guide_name, sizeof(state.new_guide_name));
+            ImGui::InputText("InstanceId (#)", state.new_guide_instance_id, sizeof(state.new_guide_instance_id));
+            const char* shape_opts[] = {"Caja (Mesa / Monitor / Mueble)", "Plano (Suelo / Pared)", "Cilindro (Columna / Objeto)"};
+            ImGui::Combo("Forma", &state.new_guide_shape, shape_opts, 3);
+            ImGui::DragFloat3("Dimensiones X/Y/Z (m)", state.new_guide_size, 0.05f, 0.05f, 50.0f, "%.2f");
+            ImGui::Checkbox("Medida exacta (fija escala métrica)", &state.new_guide_exact_scale);
+            ImGui::Separator();
+            if (ImGui::Button("Crear Guía 3D", ImVec2(130.0f, 0.0f))) {
+                if (Group* tg = resolve_editable_atomic_group(state)) {
+                    ProxyGuideObject gd;
+                    gd.id = "guide-" + std::to_string(tg->environment.guide_objects.size() + 1) + "-" + std::to_string(frame_counter);
+                    gd.name = std::strlen(state.new_guide_name) > 0 ? state.new_guide_name : "Guía 3D";
+                    gd.instance_id = std::strlen(state.new_guide_instance_id) > 0 ? state.new_guide_instance_id : gd.id;
+                    gd.shape = (state.new_guide_shape == 0) ? ProxyGuideShape::Box
+                             : (state.new_guide_shape == 1) ? ProxyGuideShape::Plane
+                                                            : ProxyGuideShape::Cylinder;
+                    const double y_pos = (gd.shape == ProxyGuideShape::Plane)
+                        ? 0.0
+                        : std::max(0.0, static_cast<double>(state.new_guide_size[1]) * 0.5);
+                    gd.transform.position = glm::dvec3(state.camera.target.x, y_pos, state.camera.target.z);
+                    gd.transform.scale = {
+                        std::max(0.05, static_cast<double>(state.new_guide_size[0])),
+                        std::max(0.05, static_cast<double>(state.new_guide_size[1])),
+                        std::max(0.05, static_cast<double>(state.new_guide_size[2]))};
+                    gd.exact_metric_scale = state.new_guide_exact_scale;
+                    gd.color = default_color_for(SemanticClass::Identified);
+
+                    register_instance_id_if_missing(state.project, gd.instance_id, gd.name, gd.color);
+                    const std::string created_id = gd.id;
+                    const std::string created_label = gd.name + " (#" + gd.instance_id + ")";
+                    tg->environment.guide_objects.push_back(std::move(gd));
+                    state.selected_guide_id = created_id;
+                    state.selection_kind = SelectionKind::GuideObject;
+                    state.focus_guide_inspector_tab = true;
+                    state.show_guides = true;
+                    state.center_mode = CenterViewMode::Model3D;
+                    state.log("Guía 3D creada: " + created_label);
+                }
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancelar", ImVec2(110.0f, 0.0f))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        // Refresh after modals (New Project / New Group / New Guide) before 3D viewport render pass
         refresh_resolved_scene();
 
         // ==================== RENDER FRAME ====================
@@ -1644,10 +2189,42 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
+                if (state.show_guides) {
+                    const MeshPreview box_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
+                    const MeshPreview plane_mesh = build_proxy_guide_mesh(ProxyGuideShape::Plane);
+                    const MeshPreview cyl_mesh = build_proxy_guide_mesh(ProxyGuideShape::Cylinder);
+
+                    for (const auto& rg : scene.guides) {
+                        if (!rg.guide.visible) continue;
+                        const MeshPreview& gm = (rg.guide.shape == ProxyGuideShape::Box) ? box_mesh
+                                              : (rg.guide.shape == ProxyGuideShape::Plane) ? plane_mesh
+                                                                                           : cyl_mesh;
+                        const glm::mat4 world_m = glm::mat4(rg.world_transform.to_matrix());
+                        const bool is_sel = (state.selection_kind == SelectionKind::GuideObject &&
+                                             state.selected_guide_id == rg.guide.id);
+                        const glm::vec3 col = is_sel ? glm::vec3(1.0f, 0.90f, 0.25f) : rg.guide.color;
+                        renderer.draw_mesh_shaded(gm.vertices, gm.indices, world_m, col, is_sel ? 0.28f : 0.16f);
+                        renderer.draw_mesh_wireframe(gm.vertices, gm.indices, world_m, col);
+
+                        if (is_sel) {
+                            const float gizmo_len = std::clamp(state.camera.distance * 0.14f, 0.55f, 3.0f);
+                            const glm::vec3 origin = glm::vec3(rg.world_transform.position);
+                            if (state.gizmo_mode == GizmoMode::Rotate) {
+                                renderer.draw_rotation_gizmo(origin, gizmo_len * 0.92f, state.gizmo_hovered_axis, state.gizmo_active_axis);
+                            } else if (state.gizmo_mode == GizmoMode::Scale) {
+                                renderer.draw_scale_gizmo(origin, gizmo_len, state.gizmo_hovered_axis, state.gizmo_active_axis);
+                            } else {
+                                renderer.draw_translation_gizmo(origin, gizmo_len, state.gizmo_hovered_axis, state.gizmo_active_axis);
+                            }
+                        }
+                    }
+                }
+
                 std::vector<RenderLineVertex> links;
                 for (std::size_t i = 0; i < scene.cameras.size(); ++i) {
                     const auto& cam = scene.cameras[i];
-                    const bool is_sel = (i == state.selected_camera_idx);
+                    const bool is_sel = (state.selection_kind == SelectionKind::PhotoCamera &&
+                                         i == state.selected_camera_idx);
 
                     std::uint32_t thumb_tex_id = 0;
                     if (state.show_camera_thumbnails &&
@@ -1674,10 +2251,12 @@ int main(int argc, char* argv[]) {
                                                      thumb_tex_id);
                         if (is_sel) {
                             const float gizmo_len = std::clamp(state.camera.distance * 0.14f, 0.55f, 3.0f);
-                            renderer.draw_translation_gizmo(glm::vec3(cam.world_prior_pose->position),
-                                                            gizmo_len,
-                                                            state.gizmo_hovered_axis,
-                                                            state.gizmo_active_axis);
+                            const glm::vec3 origin = glm::vec3(cam.world_prior_pose->position);
+                            if (state.gizmo_mode == GizmoMode::Rotate) {
+                                renderer.draw_rotation_gizmo(origin, gizmo_len * 0.92f, state.gizmo_hovered_axis, state.gizmo_active_axis);
+                            } else {
+                                renderer.draw_translation_gizmo(origin, gizmo_len, state.gizmo_hovered_axis, state.gizmo_active_axis);
+                            }
                         }
                     }
                     if (state.show_computed && cam.world_computed_pose.has_value()) {

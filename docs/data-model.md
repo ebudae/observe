@@ -94,6 +94,7 @@ Cada clase de `SemanticPolicyMatrix` declara:
 - `requires_prior_gating`: `bool` (true por defecto para `Repetitive`)
 - `supports_instance_id`: `bool`
 - `isolate_submesh_by_id`: `bool` (true por defecto para `Identified`)
+- `compensate_reflections`: `bool` (true por defecto para `Reflective`)
 
 ### 2.6 `Group`
 - `id`, `name`, `folder_path`
@@ -107,6 +108,13 @@ Cada clase de `SemanticPolicyMatrix` declara:
   - `chunk_size_m`: tamaño espacial de bloque en metros
   - `chunks`: vector de `SpatialChunk` (`id`, `grid_coord`, `bbox_min`, `bbox_max`, `voxel_size_m`, `state`: `Clean | DirtyGeometry | DirtyTexture | Locked`, `coverage_confidence`, `contributing_photo_ids`)
   - `points`: nube de puntos de geometría (`position`, `color`, `semantic_class`, `instance_id`, `confidence`)
+  - `guide_objects`: vector de `ProxyGuideObject` (primitivas guía 3D no destructivas vinculadas a `InstanceId` que **no** entran en la malla final):
+    - `id`, `name`, `instance_id`
+    - `shape`: `Box | Plane | Cylinder`
+    - `transform`: `Transform3D` (`position`, `rotation`, `scale` = dimensiones reales en metros)
+    - `exact_metric_scale`: `bool` (si es `true`, fija ancla de escala métrica; si es `false`, guía blanda)
+    - `tolerance_m`: `double` (tolerancia blanda en metros, p. ej. `0.15`)
+    - `color`, `provenance`, `visible`
   - `has_ground_plane`, `ground_plane_normal`, `ground_plane_height`
   - `sky_zenith_color`, `sky_horizon_color`, `sky_env_map_path`
 - `models`: vector de `ModelAsset` (`id`, `name`, `layer`: `StaticMain | Foliage | InstanceSubmesh`, `instance_id`, `mesh_file_path`, vértices/índices opcionales de vista previa)

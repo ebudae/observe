@@ -112,4 +112,24 @@ float ray_distance_to_point(const Ray3D& ray,
     return glm::length(point - closest);
 }
 
+bool ray_intersect_plane(const Ray3D& ray,
+                         const glm::vec3& plane_origin,
+                         const glm::vec3& plane_normal,
+                         glm::vec3& out_hit,
+                         float* out_ray_t) noexcept {
+    const glm::vec3 rd = glm::normalize(ray.direction);
+    const glm::vec3 pn = glm::normalize(plane_normal);
+    const float denom = glm::dot(rd, pn);
+    if (std::abs(denom) < 1e-5f) {
+        return false;
+    }
+    const float t = glm::dot(plane_origin - ray.origin, pn) / denom;
+    if (t < 0.0f) {
+        return false;
+    }
+    out_hit = ray.origin + rd * t;
+    if (out_ray_t) *out_ray_t = t;
+    return true;
+}
+
 } // namespace observe::render

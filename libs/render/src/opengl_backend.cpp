@@ -140,6 +140,94 @@ void OpenGLRenderBackend::draw_translation_gizmo(const glm::vec3& origin,
     glEnable(GL_DEPTH_TEST);
 }
 
+void OpenGLRenderBackend::draw_rotation_gizmo(const glm::vec3& origin,
+                                              float radius,
+                                              int hovered_axis,
+                                              int active_axis) {
+    glDisable(GL_DEPTH_TEST);
+
+    const glm::vec3 basis_a[3] = {
+        {0.0f, 1.0f, 0.0f}, // X-axis ring lies in YZ plane
+        {1.0f, 0.0f, 0.0f}, // Y-axis ring lies in XZ plane
+        {1.0f, 0.0f, 0.0f}  // Z-axis ring lies in XY plane
+    };
+    const glm::vec3 basis_b[3] = {
+        {0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 1.0f},
+        {0.0f, 1.0f, 0.0f}
+    };
+    const glm::vec3 base_cols[3] = {
+        {0.96f, 0.28f, 0.28f}, // X = Red (Pitch)
+        {0.28f, 0.94f, 0.40f}, // Y = Green (Yaw)
+        {0.32f, 0.60f, 0.98f}  // Z = Blue (Roll)
+    };
+
+    constexpr int kSegs = 48;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+
+    for (int a = 0; a < 3; ++a) {
+        const bool hot = (a == hovered_axis || a == active_axis);
+        const glm::vec3 col = hot ? glm::vec3(1.0f, 0.92f, 0.26f) : base_cols[a];
+        std::vector<RenderLineVertex> ring;
+        ring.reserve(static_cast<std::size_t>(kSegs) * 2u);
+        for (int i = 0; i < kSegs; ++i) {
+            const float t0 = (kTwoPi * static_cast<float>(i)) / static_cast<float>(kSegs);
+            const float t1 = (kTwoPi * static_cast<float>(i + 1)) / static_cast<float>(kSegs);
+            const glm::vec3 p0 = origin + (basis_a[a] * std::cos(t0) + basis_b[a] * std::sin(t0)) * radius;
+            const glm::vec3 p1 = origin + (basis_a[a] * std::cos(t1) + basis_b[a] * std::sin(t1)) * radius;
+            ring.push_back({p0, col});
+            ring.push_back({p1, col});
+        }
+        draw_lines(ring, hot ? 4.2f : 2.4f);
+    }
+
+    glEnable(GL_DEPTH_TEST);
+}
+
+void OpenGLRenderBackend::draw_scale_gizmo(const glm::vec3& origin,
+                                           float length,
+                                           int hovered_axis,
+                                           int active_axis) {
+    glDisable(GL_DEPTH_TEST);
+
+    const glm::vec3 dirs[3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+    const glm::vec3 base_cols[3] = {
+        {0.96f, 0.28f, 0.28f},
+        {0.28f, 0.94f, 0.40f},
+        {0.32f, 0.60f, 0.98f}
+    };
+    const float h = length * 0.09f;
+
+    for (int a = 0; a < 3; ++a) {
+        const bool hot = (a == hovered_axis || a == active_axis);
+        const glm::vec3 col = hot ? glm::vec3(1.0f, 0.92f, 0.26f) : base_cols[a];
+        const glm::vec3 tip = origin + dirs[a] * length;
+        draw_lines({{origin, col}, {tip, col}}, hot ? 4.2f : 2.8f);
+
+        // Little cube handle at the end of the scale shaft
+        const glm::vec3 p000 = tip + glm::vec3(-h, -h, -h);
+        const glm::vec3 p100 = tip + glm::vec3( h, -h, -h);
+        const glm::vec3 p110 = tip + glm::vec3( h,  h, -h);
+        const glm::vec3 p010 = tip + glm::vec3(-h,  h, -h);
+        const glm::vec3 p001 = tip + glm::vec3(-h, -h,  h);
+        const glm::vec3 p101 = tip + glm::vec3( h, -h,  h);
+        const glm::vec3 p111 = tip + glm::vec3( h,  h,  h);
+        const glm::vec3 p011 = tip + glm::vec3(-h,  h,  h);
+
+        glColor4f(col.r, col.g, col.b, 0.95f);
+        glBegin(GL_QUADS);
+        glVertex3fv(glm::value_ptr(p001)); glVertex3fv(glm::value_ptr(p101)); glVertex3fv(glm::value_ptr(p111)); glVertex3fv(glm::value_ptr(p011));
+        glVertex3fv(glm::value_ptr(p000)); glVertex3fv(glm::value_ptr(p010)); glVertex3fv(glm::value_ptr(p110)); glVertex3fv(glm::value_ptr(p100));
+        glVertex3fv(glm::value_ptr(p010)); glVertex3fv(glm::value_ptr(p011)); glVertex3fv(glm::value_ptr(p111)); glVertex3fv(glm::value_ptr(p110));
+        glVertex3fv(glm::value_ptr(p000)); glVertex3fv(glm::value_ptr(p100)); glVertex3fv(glm::value_ptr(p101)); glVertex3fv(glm::value_ptr(p001));
+        glVertex3fv(glm::value_ptr(p100)); glVertex3fv(glm::value_ptr(p110)); glVertex3fv(glm::value_ptr(p111)); glVertex3fv(glm::value_ptr(p101));
+        glVertex3fv(glm::value_ptr(p000)); glVertex3fv(glm::value_ptr(p001)); glVertex3fv(glm::value_ptr(p011)); glVertex3fv(glm::value_ptr(p010));
+        glEnd();
+    }
+
+    glEnable(GL_DEPTH_TEST);
+}
+
 void OpenGLRenderBackend::draw_point_cloud(const std::vector<RenderPoint>& points, float point_size) {
     if (points.empty()) return;
 

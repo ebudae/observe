@@ -42,6 +42,8 @@ public:
     virtual void draw_grid(float half_extent, float step, const glm::vec3& color) = 0;
     virtual void draw_axes(const glm::mat4& world_transform, float axis_length) = 0;
     virtual void draw_translation_gizmo(const glm::vec3& origin, float length, int hovered_axis, int active_axis) = 0;
+    virtual void draw_rotation_gizmo(const glm::vec3& origin, float radius, int hovered_axis, int active_axis) = 0;
+    virtual void draw_scale_gizmo(const glm::vec3& origin, float length, int hovered_axis, int active_axis) = 0;
     virtual void draw_point_cloud(const std::vector<RenderPoint>& points, float point_size) = 0;
     virtual void draw_lines(const std::vector<RenderLineVertex>& line_vertices, float line_width) = 0;
     virtual void draw_camera_frustum(const glm::mat4& camera_to_world,

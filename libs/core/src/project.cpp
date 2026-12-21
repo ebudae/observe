@@ -56,6 +56,74 @@ void Photo::ensure_bitmap_mask(int max_dim) {
     }
 }
 
+std::string_view to_string(ProxyGuideShape s) noexcept {
+    switch (s) {
+        case ProxyGuideShape::Box: return "Box";
+        case ProxyGuideShape::Plane: return "Plane";
+        case ProxyGuideShape::Cylinder: return "Cylinder";
+    }
+    return "Box";
+}
+
+std::optional<ProxyGuideShape> proxy_guide_shape_from_string(std::string_view s) noexcept {
+    if (s == "Box") return ProxyGuideShape::Box;
+    if (s == "Plane") return ProxyGuideShape::Plane;
+    if (s == "Cylinder") return ProxyGuideShape::Cylinder;
+    return std::nullopt;
+}
+
+MeshPreview build_proxy_guide_mesh(ProxyGuideShape shape) {
+    MeshPreview mesh;
+    if (shape == ProxyGuideShape::Box) {
+        mesh.vertices = {
+            {-0.5f, -0.5f, -0.5f}, { 0.5f, -0.5f, -0.5f}, { 0.5f,  0.5f, -0.5f}, {-0.5f,  0.5f, -0.5f},
+            {-0.5f, -0.5f,  0.5f}, { 0.5f, -0.5f,  0.5f}, { 0.5f,  0.5f,  0.5f}, {-0.5f,  0.5f,  0.5f}
+        };
+        mesh.indices = {
+            0, 2, 1, 0, 3, 2, // back
+            4, 5, 6, 4, 6, 7, // front
+            0, 1, 5, 0, 5, 4, // bottom
+            3, 7, 6, 3, 6, 2, // top
+            0, 4, 7, 0, 7, 3, // left
+            1, 2, 6, 1, 6, 5  // right
+        };
+    } else if (shape == ProxyGuideShape::Plane) {
+        mesh.vertices = {
+            {-0.5f, 0.0f, -0.5f}, { 0.5f, 0.0f, -0.5f},
+            { 0.5f, 0.0f,  0.5f}, {-0.5f, 0.0f,  0.5f}
+        };
+        mesh.indices = {0, 1, 2, 0, 2, 3};
+    } else {
+        // 16-sided unit cylinder (radius 0.5, height 1.0 centered at origin)
+        constexpr int kSegs = 16;
+        constexpr float kPi = 3.14159265358979323846f;
+        mesh.vertices.reserve(static_cast<std::size_t>(kSegs * 2 + 2));
+        for (int i = 0; i < kSegs; ++i) {
+            const float a = (2.0f * kPi * static_cast<float>(i)) / static_cast<float>(kSegs);
+            const float x = 0.5f * std::cos(a);
+            const float z = 0.5f * std::sin(a);
+            mesh.vertices.emplace_back(x, -0.5f, z);
+            mesh.vertices.emplace_back(x,  0.5f, z);
+        }
+        const auto bot_center = static_cast<std::uint32_t>(mesh.vertices.size());
+        mesh.vertices.emplace_back(0.0f, -0.5f, 0.0f);
+        const auto top_center = static_cast<std::uint32_t>(mesh.vertices.size());
+        mesh.vertices.emplace_back(0.0f,  0.5f, 0.0f);
+
+        for (int i = 0; i < kSegs; ++i) {
+            const auto next = (i + 1) % kSegs;
+            const auto b0 = static_cast<std::uint32_t>(i * 2);
+            const auto t0 = static_cast<std::uint32_t>(i * 2 + 1);
+            const auto b1 = static_cast<std::uint32_t>(next * 2);
+            const auto t1 = static_cast<std::uint32_t>(next * 2 + 1);
+            mesh.indices.insert(mesh.indices.end(), {b0, b1, t1, b0, t1, t0});
+            mesh.indices.insert(mesh.indices.end(), {bot_center, b1, b0});
+            mesh.indices.insert(mesh.indices.end(), {top_center, t0, t1});
+        }
+    }
+    return mesh;
+}
+
 std::string_view to_string(GroupKind k) noexcept {
     switch (k) {
         case GroupKind::Atomic: return "Atomic";
@@ -225,6 +293,11 @@ void collect_instance_ids_recursive(const Project& project,
                 out_ids.insert(pt.instance_id);
             }
         }
+        for (const auto& gd : g->environment.guide_objects) {
+            if (!gd.instance_id.empty()) {
+                out_ids.insert(gd.instance_id);
+            }
+        }
     } else {
         for (const auto& child : g->merged_children) {
             collect_instance_ids_recursive(project, child.child_group_id, visited_groups, out_ids);
@@ -304,6 +377,17 @@ bool resolve_recursive(const Project& project,
             inst.source_group_id = g->id;
             inst.source_group_color = g->accent_color;
             out_scene.models.push_back(std::move(inst));
+        }
+
+        for (const auto& guide : g->environment.guide_objects) {
+            ResolvedGuideObject rg;
+            rg.guide = guide;
+            rg.world_transform = Transform3D::compose(world_xform, guide.transform);
+            rg.source_group_id = g->id;
+            if (!guide.instance_id.empty()) {
+                instance_to_groups[guide.instance_id].insert(g->id);
+            }
+            out_scene.guides.push_back(std::move(rg));
         }
     } else {
         for (const auto& child : g->merged_children) {

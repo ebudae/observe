@@ -17,6 +17,8 @@ public:
     void draw_grid(float half_extent, float step, const glm::vec3& color) override;
     void draw_axes(const glm::mat4& world_transform, float axis_length) override;
     void draw_translation_gizmo(const glm::vec3& origin, float length, int hovered_axis, int active_axis) override;
+    void draw_rotation_gizmo(const glm::vec3& origin, float radius, int hovered_axis, int active_axis) override;
+    void draw_scale_gizmo(const glm::vec3& origin, float length, int hovered_axis, int active_axis) override;
     void draw_point_cloud(const std::vector<RenderPoint>& points, float point_size) override;
     void draw_lines(const std::vector<RenderLineVertex>& line_vertices, float line_width) override;
     void draw_camera_frustum(const glm::mat4& camera_to_world,

@@ -38,11 +38,42 @@ struct SpatialChunk {
     std::vector<std::string> contributing_photo_ids;
 };
 
+struct MeshPreview {
+    std::vector<glm::vec3> vertices;
+    std::vector<std::uint32_t> indices; // Triangle indices
+};
+
+// Non-destructive 3D semantic guide primitive (Blockout / Proxy) linked to an InstanceId.
+// Used as a soft spatial/scale prior before SfM; never exported as part of the reconstructed mesh.
+enum class ProxyGuideShape {
+    Box,
+    Plane,
+    Cylinder
+};
+
+[[nodiscard]] std::string_view to_string(ProxyGuideShape s) noexcept;
+[[nodiscard]] std::optional<ProxyGuideShape> proxy_guide_shape_from_string(std::string_view s) noexcept;
+[[nodiscard]] MeshPreview build_proxy_guide_mesh(ProxyGuideShape shape);
+
+struct ProxyGuideObject {
+    std::string id;
+    std::string name;
+    std::string instance_id; // Links this 3D guide to Project::instances and 2D masks
+    ProxyGuideShape shape = ProxyGuideShape::Box;
+    Transform3D transform;   // position (m), rotation, scale = dimensions X/Y/Z (m)
+    glm::vec3 color{0.98f, 0.80f, 0.24f};
+    bool exact_metric_scale = false; // If true, dimensions act as metric scale anchor
+    double tolerance_m = 0.15;       // Soft prior tolerance in meters
+    Provenance provenance = Provenance::Manual;
+    bool visible = true;
+};
+
 struct Environment {
     ScalePreset scale_preset = ScalePreset::RoomOrBuilding;
     double chunk_size_m = 2.0;
     std::vector<SpatialChunk> chunks;
     std::vector<EnvironmentPoint> points;
+    std::vector<ProxyGuideObject> guide_objects; // Non-destructive 3D semantic proxy guides
     bool has_ground_plane = true;
     glm::dvec3 ground_plane_normal{0.0, 1.0, 0.0};
     double ground_plane_height = 0.0;
@@ -59,11 +90,6 @@ enum class ModelLayer {
 
 [[nodiscard]] std::string_view to_string(ModelLayer layer) noexcept;
 [[nodiscard]] std::optional<ModelLayer> model_layer_from_string(std::string_view s) noexcept;
-
-struct MeshPreview {
-    std::vector<glm::vec3> vertices;
-    std::vector<std::uint32_t> indices; // Triangle indices
-};
 
 struct ModelAsset {
     std::string id;

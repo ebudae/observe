@@ -398,6 +398,23 @@ std::string serialize_project_to_json(const Project& project) {
             w.EndObject();
         }
         w.EndArray();
+        w.Key("guide_objects");
+        w.StartArray();
+        for (const auto& gd : g.environment.guide_objects) {
+            w.StartObject();
+            w.Key("id"); write_str(w, gd.id);
+            w.Key("name"); write_str(w, gd.name);
+            w.Key("instance_id"); write_str(w, gd.instance_id);
+            w.Key("shape"); write_str(w, to_string(gd.shape));
+            w.Key("transform"); write_transform(w, gd.transform);
+            w.Key("color"); write_vec3f(w, gd.color);
+            w.Key("exact_metric_scale"); w.Bool(gd.exact_metric_scale);
+            w.Key("tolerance_m"); w.Double(gd.tolerance_m);
+            w.Key("provenance"); write_str(w, to_string(gd.provenance));
+            w.Key("visible"); w.Bool(gd.visible);
+            w.EndObject();
+        }
+        w.EndArray();
         w.EndObject();
 
         // Models
@@ -715,6 +732,30 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                         pt.instance_id = read_str(ptv, "instance_id");
                         pt.confidence = static_cast<float>(read_double(ptv, "confidence", 1.0));
                         g.environment.points.push_back(std::move(pt));
+                    }
+                }
+
+                if (env.HasMember("guide_objects") && env["guide_objects"].IsArray()) {
+                    for (const auto& gdv : env["guide_objects"].GetArray()) {
+                        if (!gdv.IsObject()) continue;
+                        ProxyGuideObject gd;
+                        gd.id = read_str(gdv, "id");
+                        gd.name = read_str(gdv, "name");
+                        gd.instance_id = read_str(gdv, "instance_id");
+                        if (auto sh = proxy_guide_shape_from_string(read_str(gdv, "shape", "Box"))) {
+                            gd.shape = *sh;
+                        }
+                        if (gdv.HasMember("transform")) {
+                            gd.transform = read_transform(gdv["transform"]);
+                        }
+                        gd.color = read_vec3f(gdv, "color", {0.98f, 0.80f, 0.24f});
+                        gd.exact_metric_scale = read_bool(gdv, "exact_metric_scale", false);
+                        gd.tolerance_m = read_double(gdv, "tolerance_m", 0.15);
+                        if (auto prov = provenance_from_string(read_str(gdv, "provenance", "Manual"))) {
+                            gd.provenance = *prov;
+                        }
+                        gd.visible = read_bool(gdv, "visible", true);
+                        g.environment.guide_objects.push_back(std::move(gd));
                     }
                 }
             }

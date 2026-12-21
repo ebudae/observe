@@ -565,6 +565,46 @@ void test_structural_constraints_and_exif() {
     CHECK(sharp_var > 5000.0);
 }
 
+void test_proxy_guide_objects_and_roundtrip() {
+    Project proj = create_demo_project();
+    Group* north = proj.find_group("grp-north");
+    CHECK(north != nullptr);
+
+    ProxyGuideObject desk;
+    desk.id = "guide-01";
+    desk.name = "Mesa PC (guia)";
+    desk.instance_id = "mesa-pc";
+    desk.shape = ProxyGuideShape::Box;
+    desk.transform.position = {1.2, 0.38, -0.5};
+    desk.transform.scale = {1.6, 0.76, 0.8};
+    desk.exact_metric_scale = true;
+    desk.tolerance_m = 0.05;
+    north->environment.guide_objects.push_back(desk);
+
+    const auto box_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
+    const auto plane_mesh = build_proxy_guide_mesh(ProxyGuideShape::Plane);
+    const auto cyl_mesh = build_proxy_guide_mesh(ProxyGuideShape::Cylinder);
+    CHECK(box_mesh.vertices.size() == 8 && box_mesh.indices.size() == 36);
+    CHECK(plane_mesh.vertices.size() == 4 && plane_mesh.indices.size() == 6);
+    CHECK(cyl_mesh.vertices.size() > 16 && cyl_mesh.indices.size() > 48);
+
+    const auto scene = proj.resolve_group_scene("grp-north");
+    CHECK(scene.has_value());
+    CHECK(scene->guides.size() == 1);
+    CHECK(scene->guides[0].guide.instance_id == "mesa-pc");
+    CHECK(approx(scene->guides[0].world_transform.scale.x, 1.6));
+
+    const std::string json = serialize_project_to_json(proj);
+    const auto parsed = deserialize_project_from_json(json);
+    CHECK(parsed.has_value());
+    const Group* parsed_north = parsed->find_group("grp-north");
+    CHECK(parsed_north != nullptr);
+    CHECK(parsed_north->environment.guide_objects.size() == 1);
+    CHECK(parsed_north->environment.guide_objects[0].instance_id == "mesa-pc");
+    CHECK(parsed_north->environment.guide_objects[0].exact_metric_scale);
+    CHECK(approx(parsed_north->environment.guide_objects[0].tolerance_m, 0.05));
+}
+
 } // namespace
 
 int main() {
@@ -578,6 +618,7 @@ int main() {
     test_additive_chunks_and_camera_profiles();
     test_panoptic_bitmap_mask();
     test_structural_constraints_and_exif();
+    test_proxy_guide_objects_and_roundtrip();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All Observe core tests passed!\n";

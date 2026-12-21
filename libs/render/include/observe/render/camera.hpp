@@ -43,4 +43,11 @@ public:
                                           const glm::vec3& point,
                                           float* out_ray_t = nullptr) noexcept;
 
+// Intersects ray with a 3D plane (plane_origin, plane_normal). Returns true if hit in front of ray origin.
+[[nodiscard]] bool ray_intersect_plane(const Ray3D& ray,
+                                       const glm::vec3& plane_origin,
+                                       const glm::vec3& plane_normal,
+                                       glm::vec3& out_hit,
+                                       float* out_ray_t = nullptr) noexcept;
+
 } // namespace observe::render

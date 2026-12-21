@@ -124,6 +124,12 @@ struct ResolvedModelInstance {
     glm::vec3 source_group_color{0.35f, 0.72f, 0.95f};
 };
 
+struct ResolvedGuideObject {
+    ProxyGuideObject guide;
+    Transform3D world_transform;
+    std::string source_group_id;
+};
+
 struct ResolvedGroupScene {
     std::string group_id;
     std::string group_name;
@@ -131,6 +137,7 @@ struct ResolvedGroupScene {
     std::vector<ResolvedCamera> cameras;
     std::vector<EnvironmentPoint> environment_points;
     std::vector<ResolvedModelInstance> models;
+    std::vector<ResolvedGuideObject> guides;
     std::vector<std::string> participating_group_ids;
     std::vector<std::string> shared_instance_ids;
 };
