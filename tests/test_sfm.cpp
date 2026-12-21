@@ -773,6 +773,110 @@ void test_end_to_end_multiview_sfm_and_additive() {
               ps1.groups[0].environment.islands.size() == 2,
               "1-#InstanceId centroid snap aligns object and keeps island ready for Gizmo spin");
     }
+
+    // Test 1: Empirical-spacing SOR preserves >= 90% of valid coarse-spaced surface points (regression check for swiss-cheese holes!)
+    {
+        std::vector<EnvironmentPoint> coarse_wall;
+        // 30x20 grid spaced at 0.05m (600 clean points) + 8 floating outliers far away
+        for (int iy = 0; iy < 20; ++iy) {
+            for (int ix = 0; ix < 30; ++ix) {
+                EnvironmentPoint ep;
+                ep.position = {ix * 0.05, iy * 0.05, 0.0};
+                ep.color = {0.2f + 0.02f * ix, 0.6f, 0.8f};
+                ep.normal = {0.0f, 0.0f, 1.0f};
+                ep.has_normal = true;
+                coarse_wall.push_back(ep);
+            }
+        }
+        for (int k = 0; k < 8; ++k) {
+            EnvironmentPoint out_pt;
+            out_pt.position = {0.2 * k, 0.2 * k, 0.9 + 0.1 * k};
+            out_pt.color = {1.0f, 0.0f, 0.0f};
+            out_pt.normal = {0.0f, 0.0f, 1.0f};
+            out_pt.has_normal = true;
+            coarse_wall.push_back(out_pt);
+        }
+        MeshReconstructOptions mopts;
+        mopts.grid_resolution = 160; // Finer voxel_size (0.009m) than 0.05m point spacing!
+        mopts.filter_outliers = true;
+        const MeshReconstructResult mres = MeshReconstructor::reconstruct_from_points(
+            coarse_wall, {{0.75, 0.5, 2.0}}, mopts);
+        check(mres.success && mres.input_points_used >= 560 && mres.triangle_count >= 500,
+              "Empirical-spacing SOR preserves valid coarse surfaces at high TSDF resolution (kept=" +
+              std::to_string(mres.input_points_used) + "/600, -noise=" + std::to_string(mres.outliers_removed) +
+              ", tris=" + std::to_string(mres.triangle_count) + ")");
+    }
+
+    // Test 2: Colored Trimmed Sim(3) ICP island alignment (partial overlap + scale + yaw + translation!)
+    {
+        Project picp;
+        picp.id = "icp-test";
+        Group gicp;
+        gicp.id = "g1";
+        gicp.kind = GroupKind::Atomic;
+
+        SfmIsland ia; ia.id = "island-1"; ia.name = "Isla 1"; ia.photo_ids = {"pa"};
+        SfmIsland ib; ib.id = "island-2"; ib.name = "Isla 2"; ib.photo_ids = {"pb"};
+        Photo pa; pa.id = "pa"; pa.computed_pose = CameraPose::look_at({0.0, 1.0, 2.5}, {0.0, 0.5, 0.0}, Provenance::Computed);
+
+        // True transform from Island B -> Island A: scale=1.25, yaw=+60deg, shift=(-4.5, -0.2, +0.4)
+        const double s_b_to_a = 1.25;
+        const glm::dmat3 R_b_to_a = so3_exp(glm::dvec3(0.0, glm::radians(60.0), 0.0));
+        const glm::dvec3 t_b_to_a(-4.5, -0.2, 0.4);
+        const glm::dmat3 R_a_to_b = glm::transpose(R_b_to_a);
+        const double s_a_to_b = 1.0 / s_b_to_a;
+
+        Photo pb; pb.id = "pb";
+        pb.computed_pose = CameraPose::look_at(
+            s_a_to_b * (R_a_to_b * (glm::dvec3(0.4, 1.0, 2.5) - t_b_to_a)),
+            s_a_to_b * (R_a_to_b * (glm::dvec3(0.4, 0.5, 0.0) - t_b_to_a)),
+            Provenance::Computed);
+        picp.photos = {pa, pb};
+        gicp.photo_ids = {"pa", "pb"};
+
+        // Build colored L-shaped desk + wall in Island A (200 pts), and overlapping sub-region (120 pts) transformed into Island B!
+        for (int ix = -10; ix <= 10; ++ix) {
+            for (int iz = -6; iz <= 6; ++iz) {
+                EnvironmentPoint p;
+                const bool wall = (iz <= -4);
+                p.position = wall ? glm::dvec3(ix * 0.12, (iz + 6) * 0.15 + 0.1, -0.6)
+                                  : glm::dvec3(ix * 0.12, 0.1, iz * 0.12);
+                p.color = wall ? glm::vec3(0.85f, 0.84f, 0.80f)
+                               : (ix < 0 ? glm::vec3(0.20f, 0.78f, 0.35f) : glm::vec3(0.18f, 0.55f, 0.90f));
+                p.normal = wall ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+                p.has_normal = true;
+                p.island_id = "island-1";
+                gicp.environment.points.push_back(p);
+
+                // Island B covers the right/back overlap region (ix >= -2)
+                if (ix >= -2) {
+                    EnvironmentPoint qb = p;
+                    qb.position = s_a_to_b * (R_a_to_b * (p.position - t_b_to_a));
+                    qb.normal = glm::vec3(R_a_to_b * glm::dvec3(p.normal));
+                    qb.island_id = "island-2";
+                    gicp.environment.points.push_back(qb);
+                }
+            }
+        }
+        gicp.environment.islands = {ia, ib};
+        picp.groups.push_back(gicp);
+
+        IslandIcpOptions iopts;
+        iopts.island_a_id = "island-1";
+        iopts.island_b_id = "island-2";
+        iopts.use_current_position = false;
+        iopts.allow_scale = true;
+        iopts.merge_after = true;
+
+        const IslandStitchResult ires = align_sfm_islands_icp(picp, "g1", iopts);
+        const double scale_err = std::abs(ires.scale - s_b_to_a);
+        const double cam_err = glm::length(picp.find_photo("pb")->computed_pose->position - glm::dvec3(0.4, 1.0, 2.5));
+        std::cout << "    [Info Colored ICP] " << ires.summary << " (cam_err=" << cam_err << "m)\n";
+        check(ires.success && ires.merged && picp.groups[0].environment.islands.size() == 1 &&
+              scale_err < 0.08 && cam_err < 0.12,
+              "Global Multi-Yaw Colored Trimmed Sim(3) ICP aligns partial-overlap island (cam_err=" +
+              std::to_string(cam_err) + "m, scale=" + std::to_string(ires.scale) + ")");
+    }
 }
 
 } // namespace

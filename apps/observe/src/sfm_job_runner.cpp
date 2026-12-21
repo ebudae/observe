@@ -37,6 +37,7 @@ bool SfmJobRunner::start(observe::core::Project project_snapshot,
         result_.reset();
         mvs_result_.reset();
         mesh_result_.reset();
+        stitch_result_.reset();
         progress_.running = true;
         progress_.job_kind = ComputeJobKind::Sfm;
         progress_.fraction = 0.0f;
@@ -92,6 +93,7 @@ bool SfmJobRunner::start_dense_mvs(observe::core::Project project_snapshot,
         result_.reset();
         mvs_result_.reset();
         mesh_result_.reset();
+        stitch_result_.reset();
         progress_.running = true;
         progress_.job_kind = ComputeJobKind::DenseMvs;
         progress_.fraction = 0.0f;
@@ -146,6 +148,7 @@ bool SfmJobRunner::start_mesh_reconstruct(observe::core::Project project_snapsho
         result_.reset();
         mvs_result_.reset();
         mesh_result_.reset();
+        stitch_result_.reset();
         progress_.running = true;
         progress_.job_kind = ComputeJobKind::MeshReconstruct;
         progress_.fraction = 0.0f;
@@ -182,6 +185,64 @@ bool SfmJobRunner::start_mesh_reconstruct(observe::core::Project project_snapsho
     return true;
 }
 
+bool SfmJobRunner::start_visual_island_stitch(observe::core::Project project_snapshot,
+                                              std::string group_id,
+                                              std::filesystem::path project_root,
+                                              std::string island_a_id,
+                                              std::string island_b_id) {
+    if (running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    cancel_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
+        stitch_result_.reset();
+        progress_.running = true;
+        progress_.job_kind = ComputeJobKind::IslandStitchVisual;
+        progress_.fraction = 0.0f;
+        progress_.stage = "Auto-Unir Islas";
+        progress_.detail = "Comparando rasgos RootSIFT entre islas...";
+        progress_.group_id = group_id;
+    }
+    running_.store(true, std::memory_order_release);
+
+    worker_ = std::thread([this,
+                           proj = std::move(project_snapshot),
+                           gid = std::move(group_id),
+                           root = std::move(project_root),
+                           ia = std::move(island_a_id),
+                           ib = std::move(island_b_id)]() mutable {
+        auto cb = [this](const observe::sfm::SfmProgress& p) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            progress_.fraction = p.fraction;
+            progress_.stage = p.stage;
+            progress_.detail = p.detail;
+        };
+
+        observe::sfm::IslandStitchResult sres = observe::sfm::auto_stitch_sfm_islands_visual(
+            proj, gid, root, ia, ib, &cancel_, cb);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stitch_result_ = VisualStitchJobResult{gid, ia, ib, std::move(sres)};
+            progress_.running = false;
+            progress_.fraction = 1.0f;
+        }
+        running_.store(false, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::IslandStitchVisual), std::memory_order_release);
+    });
+
+    return true;
+}
+
 void SfmJobRunner::request_cancel() noexcept {
     cancel_.store(true, std::memory_order_release);
 }
@@ -197,6 +258,7 @@ void SfmJobRunner::cancel_and_join() {
     result_.reset();
     mvs_result_.reset();
     mesh_result_.reset();
+    stitch_result_.reset();
     progress_.running = false;
     progress_.job_kind = ComputeJobKind::None;
 }
@@ -240,6 +302,20 @@ std::optional<observe::sfm::MeshReconstructResult> SfmJobRunner::take_finished_m
     std::lock_guard<std::mutex> lk(mtx_);
     auto out = std::move(mesh_result_);
     mesh_result_.reset();
+    return out;
+}
+
+std::optional<VisualStitchJobResult> SfmJobRunner::take_finished_stitch_result() {
+    if (finished_kind_.load(std::memory_order_acquire) != static_cast<int>(ComputeJobKind::IslandStitchVisual)) {
+        return std::nullopt;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto out = std::move(stitch_result_);
+    stitch_result_.reset();
     return out;
 }
 

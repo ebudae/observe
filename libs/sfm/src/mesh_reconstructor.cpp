@@ -120,23 +120,59 @@ glm::vec3 smallest_eigenvector_sym3(const double cov[6]) noexcept {
     return (len > 1e-6f) ? (n / len) : glm::vec3(0.0f, 1.0f, 0.0f);
 }
 
-// Joint k-NN outlier filter + local PCA coherent normal estimation + gentle MLS tangent projection.
-// Eliminates noisy PatchMatch patch-normal jitter (which causes crumpled-paper TSDF flaps).
+// Estimates empirical median 6th-nearest-neighbor surface spacing (invariant to TSDF voxel resolution).
+float estimate_median_6nn_spacing(const std::vector<WorkingPoint>& pts) {
+    const std::size_t n = pts.size();
+    if (n < 8) return 0.05f;
+    const std::size_t samples = std::min<std::size_t>(n, 220);
+    const std::size_t stride = std::max<std::size_t>(1, n / samples);
+    const std::size_t k_target = std::min<std::size_t>(6, n - 1);
+
+    std::vector<float> d6_vals;
+    d6_vals.reserve(samples);
+    std::array<float, 7> best{};
+
+    for (std::size_t s = 0; s < n && d6_vals.size() < samples; s += stride) {
+        const glm::vec3 p = pts[s].pos;
+        best.fill(1e30f);
+        for (std::size_t j = 0; j < n; ++j) {
+            if (j == s) continue;
+            const glm::vec3 d = pts[j].pos - p;
+            const float d2 = glm::dot(d, d);
+            if (d2 >= best[k_target]) continue;
+            std::size_t pos = k_target;
+            while (pos > 0 && d2 < best[pos - 1]) {
+                best[pos] = best[pos - 1];
+                --pos;
+            }
+            best[pos] = d2;
+        }
+        if (best[k_target] < 1e20f) {
+            d6_vals.push_back(std::sqrt(best[k_target]));
+        }
+    }
+    if (d6_vals.empty()) return 0.05f;
+    const std::size_t mid = d6_vals.size() / 2;
+    std::nth_element(d6_vals.begin(), d6_vals.begin() + static_cast<std::ptrdiff_t>(mid), d6_vals.end());
+    return std::max(1e-4f, d6_vals[mid]);
+}
+
+// Joint Statistical Outlier Removal (SOR) + local PCA coherent normal estimation + gentle MLS projection.
+// Uses empirical cloud spacing so valid surfaces are never over-filtered when TSDF resolution increases.
 std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
                                          const std::vector<glm::vec3>& cams,
                                          float voxel_size,
+                                         float med_d6,
                                          bool filter_outliers,
                                          bool reestimate_coherent,
                                          bool estimate_missing,
                                          const std::atomic<bool>* cancel_flag) {
     if (pts.size() < 16) return 0;
 
-    const bool dense_cloud = (pts.size() >= 4000);
-    const float search_r = dense_cloud ? (voxel_size * 2.85f) : (voxel_size * 4.2f);
+    const float search_r = std::max(voxel_size * 2.6f, med_d6 * 1.75f);
     const float cell = std::max(search_r * 0.72f, 1e-3f);
     const float inv_cell = 1.0f / cell;
     const float r2_max = search_r * search_r;
-    const std::size_t min_nbrs = dense_cloud ? 5u : 2u;
 
     std::unordered_map<std::uint64_t, std::vector<std::size_t>, CellKeyHash> grid;
     grid.reserve(pts.size());
@@ -151,13 +187,12 @@ std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
     for (const auto& p : pts) centroid += p.pos;
     centroid /= static_cast<float>(pts.size());
 
-    std::vector<WorkingPoint> cleaned;
-    cleaned.reserve(pts.size());
-    std::vector<WorkingPoint> fallback_all;
-    fallback_all.reserve(pts.size());
+    std::vector<WorkingPoint> oriented(pts.size());
+    std::vector<float> mean_nbr_dist(pts.size(), -1.0f);
+    std::vector<std::size_t> nbr_counts(pts.size(), 0);
 
-    std::vector<std::size_t> nbr_ids;
-    nbr_ids.reserve(40);
+    std::vector<std::pair<float, std::size_t>> nbr_pairs;
+    nbr_pairs.reserve(48);
 
     for (std::size_t i = 0; i < pts.size(); ++i) {
         if ((i & 4095u) == 0u && is_cancelled(cancel_flag)) {
@@ -170,7 +205,7 @@ std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
         const int gy = static_cast<int>(std::floor(src.pos.y * inv_cell));
         const int gz = static_cast<int>(std::floor(src.pos.z * inv_cell));
 
-        nbr_ids.clear();
+        nbr_pairs.clear();
         for (int dz = -1; dz <= 1; ++dz) {
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
@@ -178,16 +213,35 @@ std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
                     if (it == grid.end()) continue;
                     for (std::size_t j : it->second) {
                         const glm::vec3 d = pts[j].pos - src.pos;
-                        if (glm::dot(d, d) <= r2_max) {
-                            nbr_ids.push_back(j);
-                            if (nbr_ids.size() >= 36) break;
+                        const float d2 = glm::dot(d, d);
+                        if (d2 <= r2_max) {
+                            nbr_pairs.emplace_back(d2, j);
+                            if (nbr_pairs.size() >= 48) break;
                         }
                     }
-                    if (nbr_ids.size() >= 36) break;
+                    if (nbr_pairs.size() >= 48) break;
                 }
-                if (nbr_ids.size() >= 36) break;
+                if (nbr_pairs.size() >= 48) break;
             }
-            if (nbr_ids.size() >= 36) break;
+            if (nbr_pairs.size() >= 48) break;
+        }
+
+        if (nbr_pairs.size() > 28) {
+            std::nth_element(nbr_pairs.begin(), nbr_pairs.begin() + 28, nbr_pairs.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+            nbr_pairs.resize(28);
+        }
+
+        nbr_counts[i] = nbr_pairs.size();
+        if (nbr_pairs.size() >= 3) {
+            float dsum = 0.0f;
+            int dcnt = 0;
+            for (const auto& [d2, j] : nbr_pairs) {
+                if (j == i) continue;
+                dsum += std::sqrt(d2);
+                ++dcnt;
+            }
+            if (dcnt > 0) mean_nbr_dist[i] = dsum / static_cast<float>(dcnt);
         }
 
         // Compute outward reference direction from nearest observing camera
@@ -213,13 +267,13 @@ std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
         }
 
         const bool need_pca = reestimate_coherent || (!src.has_normal && estimate_missing);
-        if (need_pca && nbr_ids.size() >= 6) {
+        if (need_pca && nbr_pairs.size() >= 6) {
             glm::dvec3 mean(0.0);
             glm::vec3 col_sum(0.0f);
             glm::vec3 mvs_n_sum(0.0f);
             float mvs_n_w = 0.0f;
 
-            for (std::size_t j : nbr_ids) {
+            for (const auto& [_, j] : nbr_pairs) {
                 const auto& q = pts[j];
                 mean += glm::dvec3(q.pos);
                 col_sum += q.color;
@@ -228,11 +282,11 @@ std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
                     mvs_n_w += q.weight;
                 }
             }
-            const double inv_n = 1.0 / static_cast<double>(nbr_ids.size());
+            const double inv_n = 1.0 / static_cast<double>(nbr_pairs.size());
             mean *= inv_n;
 
             double cov[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-            for (std::size_t j : nbr_ids) {
+            for (const auto& [_, j] : nbr_pairs) {
                 const glm::dvec3 d = glm::dvec3(pts[j].pos) - mean;
                 cov[0] += d.x * d.x;
                 cov[1] += d.x * d.y;
@@ -243,7 +297,6 @@ std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
             }
             glm::vec3 n_pca = smallest_eigenvector_sym3(cov);
 
-            // Disambiguate outward sign using averaged neighborhood MVS normals + observing camera vector
             glm::vec3 orient_ref = view_dir * 0.70f;
             if (mvs_n_w > 1e-4f) {
                 const float ml = glm::length(mvs_n_sum);
@@ -257,33 +310,61 @@ std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
             dst.normal = n_pca;
             dst.has_normal = true;
 
-            // Gentle MLS projection toward local tangent plane collapses depth-map roughness before TSDF
-            if (reestimate_coherent && nbr_ids.size() >= 8) {
+            if (reestimate_coherent && nbr_pairs.size() >= 8) {
                 const glm::vec3 mean_f(mean);
                 const float signed_off = glm::dot(mean_f - dst.pos, n_pca);
-                const float clamped_off = std::clamp(signed_off, -voxel_size * 0.9f, voxel_size * 0.9f);
-                dst.pos += 0.42f * clamped_off * n_pca;
+                const float max_shift = std::max(voxel_size * 0.85f, med_d6 * 0.55f);
+                const float clamped_off = std::clamp(signed_off, -max_shift, max_shift);
+                dst.pos += 0.40f * clamped_off * n_pca;
 
                 const glm::vec3 avg_col = col_sum * static_cast<float>(inv_n);
-                dst.color = glm::mix(dst.color, avg_col, 0.18f);
+                dst.color = glm::mix(dst.color, avg_col, 0.16f);
             }
         } else if (!src.has_normal && estimate_missing) {
             dst.normal = view_dir;
             dst.has_normal = true;
         }
 
-        fallback_all.push_back(dst);
-        if (!filter_outliers || nbr_ids.size() >= min_nbrs) {
-            cleaned.push_back(dst);
-        }
+        oriented[i] = dst;
     }
 
-    if (filter_outliers && cleaned.size() >= std::max<std::size_t>(16, pts.size() / 4)) {
+    if (!filter_outliers) {
+        pts.swap(oriented);
+        return 0;
+    }
+
+    // Statistical Outlier Removal (SOR): only discard truly isolated points or > mu + 2.2 * sigma
+    double sum_d = 0.0;
+    double sum_d2 = 0.0;
+    std::size_t valid_d = 0;
+    for (float md : mean_nbr_dist) {
+        if (md > 0.0f) {
+            sum_d += static_cast<double>(md);
+            sum_d2 += static_cast<double>(md) * static_cast<double>(md);
+            ++valid_d;
+        }
+    }
+    float max_allowed_d = search_r;
+    if (valid_d >= 16) {
+        const double mu = sum_d / static_cast<double>(valid_d);
+        const double var = std::max(0.0, (sum_d2 / static_cast<double>(valid_d)) - mu * mu);
+        max_allowed_d = static_cast<float>(mu + 2.2 * std::sqrt(var));
+    }
+
+    std::vector<WorkingPoint> cleaned;
+    cleaned.reserve(pts.size());
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+        if (nbr_counts[i] <= 2) continue; // Isolated 1-2 pt floating speck
+        if (mean_nbr_dist[i] > 0.0f && mean_nbr_dist[i] > max_allowed_d) continue;
+        cleaned.push_back(oriented[i]);
+    }
+
+    if (cleaned.size() >= std::max<std::size_t>(16, pts.size() / 2)) {
         const std::size_t removed = pts.size() - cleaned.size();
         pts.swap(cleaned);
         return removed;
     }
-    pts.swap(fallback_all);
+    pts.swap(oriented);
     return 0;
 }
 
@@ -602,15 +683,19 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
         return out;
     }
 
-    // Step 1: Outlier removal + Coherent local-PCA normals + MLS tangent smoothing
+    // Measure empirical surface point spacing (fast 220-sample 6-NN) so SOR & TSDF splat never punch holes!
+    const float med_d6 = estimate_median_6nn_spacing(pts);
+    const float surf_spacing = std::max(voxel_size * 0.85f, med_d6 / 1.45f);
+
+    // Step 1: Statistical Outlier Removal + Coherent local-PCA normals + MLS tangent smoothing
     if (opts.filter_outliers || opts.reestimate_coherent_normals || opts.estimate_missing_normals) {
         report_prog(progress, 0.14f, "Malla 3D (Normales PCA)",
-                    "Filtrando ruido y suavizando normales coherentes (" + std::to_string(pts.size()) + " pts)...");
+                    "Filtrando ruido SOR y suavizando normales (" + std::to_string(pts.size()) + " pts)...");
         std::vector<glm::vec3> cams_f;
         cams_f.reserve(camera_centers.size());
         for (const auto& c : camera_centers) cams_f.emplace_back(c);
         out.outliers_removed = clean_and_orient_point_cloud(
-            pts, cams_f, voxel_size,
+            pts, cams_f, voxel_size, med_d6,
             opts.filter_outliers, opts.reestimate_coherent_normals, opts.estimate_missing_normals,
             cancel_flag);
     }
@@ -622,7 +707,7 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
         return out;
     }
 
-    // Step 2: Splat oriented points into TSDF voxel volume
+    // Step 2: Splat oriented points into TSDF voxel volume (spacing-adaptive support prevents swiss-cheese holes!)
     report_prog(progress, 0.30f, "Malla 3D (TSDF)",
                 "Integrando " + std::to_string(pts.size()) + " pts en rejilla " +
                 std::to_string(nx) + "x" + std::to_string(ny) + "x" + std::to_string(nz) + "...");
@@ -634,13 +719,13 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
     };
 
     const bool sparse_input = (pts.size() < 10000);
-    const float trunc_vox = std::max(1.6f, sparse_input ? std::max(opts.trunc_voxels, 3.0f) : opts.trunc_voxels);
-    const float tang_vox = std::max(1.2f, sparse_input ? std::max(opts.tangential_voxels, 2.35f) : opts.tangential_voxels);
-    const float trunc_m = trunc_vox * voxel_size;
-    const float rad_perp = tang_vox * voxel_size;
+    const float trunc_vox = std::max(1.8f, sparse_input ? std::max(opts.trunc_voxels, 3.0f) : opts.trunc_voxels);
+    const float tang_vox = std::max(1.3f, sparse_input ? std::max(opts.tangential_voxels, 2.35f) : opts.tangential_voxels);
+    const float trunc_m = std::min(voxel_size * 5.5f, std::max(trunc_vox * voxel_size, surf_spacing * 1.95f));
+    const float rad_perp = std::min(voxel_size * 5.0f, std::max(tang_vox * voxel_size, surf_spacing * 1.65f));
     const float rad_perp2 = rad_perp * rad_perp;
-    const float inv_2sigma2 = 0.5f / (rad_perp * rad_perp * 0.36f);
-    const int reach = static_cast<int>(std::ceil(std::max(trunc_vox, tang_vox)));
+    const float inv_2sigma2 = 0.5f / (rad_perp * rad_perp * 0.40f);
+    const int reach = std::min(6, static_cast<int>(std::ceil(std::max(trunc_m, rad_perp) / voxel_size)));
     const float inv_vs = 1.0f / voxel_size;
 
     for (std::size_t pi = 0; pi < pts.size(); ++pi) {
@@ -710,7 +795,7 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
     // Step 3: 1-pass 3x3x3 weighted Gaussian TSDF scalar pre-smoothing over occupied voxels
     // Eliminates voxel staircase jitter BEFORE Dual Surface Nets extraction!
     report_prog(progress, 0.48f, "Malla 3D (Volumen)", "Suavizando campo volumétrico TSDF...");
-    const float min_corner_w = (pts.size() >= 8000) ? 0.28f : 0.03f;
+    const float min_corner_w = (pts.size() >= 8000) ? 0.08f : 0.025f;
     {
         std::vector<float> smooth_tsdf(total_voxels, 0.0f);
         const float active_w = min_corner_w * 0.4f;

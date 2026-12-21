@@ -183,4 +183,30 @@ bool merge_sfm_islands_in_place(observe::core::Project& project,
     std::string_view group_id,
     const IslandStitchOptions& opts);
 
+// Automatically aligns & merges island_b onto island_a using pooled cross-island RootSIFT 2D-3D PnP + 3D-3D Sim(3) RANSAC.
+[[nodiscard]] IslandStitchResult auto_stitch_sfm_islands_visual(
+    observe::core::Project& project,
+    std::string_view group_id,
+    const std::filesystem::path& project_root,
+    std::string_view island_a_id,
+    std::string_view island_b_id,
+    const std::atomic<bool>* cancel_flag = nullptr,
+    const SfmProgressCallback& progress = nullptr);
+
+struct IslandIcpOptions {
+    std::string island_a_id;           // Anchor island (stays fixed)
+    std::string island_b_id;           // Moving island (transformed onto A)
+    bool use_current_position = false; // false = auto global multi-yaw + scale search; true = refine from Gizmo position
+    bool allow_scale = true;           // Optimize uniform Sim(3) scale in addition to rotation & translation
+    bool merge_after = true;           // Merge island_b into island_a after alignment
+    int max_iterations = 28;
+};
+
+// Aligns (and optionally merges) island_b onto island_a using Trimmed Colored Sim(3) ICP
+// (geometry + RGB color + normal consistency, with global upright multi-yaw initializer for partial overlaps).
+[[nodiscard]] IslandStitchResult align_sfm_islands_icp(
+    observe::core::Project& project,
+    std::string_view group_id,
+    const IslandIcpOptions& opts);
+
 } // namespace observe::sfm

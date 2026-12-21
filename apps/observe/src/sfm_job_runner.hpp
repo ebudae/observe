@@ -18,7 +18,15 @@ enum class ComputeJobKind {
     None = 0,
     Sfm = 1,
     DenseMvs = 2,
-    MeshReconstruct = 3
+    MeshReconstruct = 3,
+    IslandStitchVisual = 4
+};
+
+struct VisualStitchJobResult {
+    std::string group_id;
+    std::string island_a_id;
+    std::string island_b_id;
+    observe::sfm::IslandStitchResult stitch;
 };
 
 struct SfmProgressSnapshot {
@@ -60,6 +68,13 @@ public:
                                 std::string group_id,
                                 observe::sfm::MeshReconstructOptions options = {});
 
+    // Launches an async cross-island RootSIFT visual stitch job.
+    bool start_visual_island_stitch(observe::core::Project project_snapshot,
+                                    std::string group_id,
+                                    std::filesystem::path project_root,
+                                    std::string island_a_id,
+                                    std::string island_b_id);
+
     void request_cancel() noexcept;
     void cancel_and_join();
 
@@ -67,6 +82,7 @@ public:
     [[nodiscard]] std::optional<observe::sfm::SfmResult> take_finished_result();
     [[nodiscard]] std::optional<observe::sfm::MvsDenseResult> take_finished_mvs_result();
     [[nodiscard]] std::optional<observe::sfm::MeshReconstructResult> take_finished_mesh_result();
+    [[nodiscard]] std::optional<VisualStitchJobResult> take_finished_stitch_result();
 
 private:
     mutable std::mutex mtx_;
@@ -79,6 +95,7 @@ private:
     std::optional<observe::sfm::SfmResult> result_;
     std::optional<observe::sfm::MvsDenseResult> mvs_result_;
     std::optional<observe::sfm::MeshReconstructResult> mesh_result_;
+    std::optional<VisualStitchJobResult> stitch_result_;
 };
 
 } // namespace observe::app

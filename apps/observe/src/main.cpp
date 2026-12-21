@@ -116,6 +116,10 @@ struct AppState {
     int mesh_taubin_iterations = 8;
     bool mesh_clean_normals_and_shards = true;
 
+    // Island ICP controls (Inspector -> Islas)
+    bool icp_use_current_pos = false;
+    bool icp_allow_scale = true;
+
     // Photo triage filter & workflow options
     PhotoFilter photo_filter = PhotoFilter::All;
     bool auto_advance_on_exclude = true;
@@ -1286,6 +1290,23 @@ int main(int argc, char* argv[]) {
                     state.log(mesh_res->summary.empty() ? "Generación de malla cancelada por el usuario." : mesh_res->summary);
                 } else {
                     state.log("[Malla ERROR] " + mesh_res->error);
+                    state.bottom_tab = 1;
+                }
+            }
+            state.sfm_job_project_id.clear();
+        }
+        if (auto stitch_res = state.sfm_runner.take_finished_stitch_result()) {
+            if (!state.sfm_job_project_id.empty() && state.sfm_job_project_id == state.project.id) {
+                if (stitch_res->stitch.success) {
+                    observe::sfm::transform_sfm_island(state.project, stitch_res->group_id, stitch_res->island_b_id,
+                                                       stitch_res->stitch.scale, stitch_res->stitch.R, stitch_res->stitch.t);
+                    (void)observe::sfm::merge_sfm_islands_in_place(state.project, stitch_res->group_id,
+                                                                   stitch_res->island_a_id, stitch_res->island_b_id);
+                    state.selected_island_id = stitch_res->island_a_id;
+                    state.show_point_cloud = true;
+                    state.log("[Islas] " + stitch_res->stitch.summary + " Pulsa 'Malla 3D' para unir la superficie.");
+                } else {
+                    state.log("[Islas] " + stitch_res->stitch.error);
                     state.bottom_tab = 1;
                 }
             }
@@ -2835,8 +2856,71 @@ int main(int argc, char* argv[]) {
                         }
 
                         if (islands.size() >= 2) {
-                            ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.24f, 1.0f), "UNIR ISLAS POR OBJETOS (#ID)");
-                            ImGui::TextWrapped("Marca el mismo #InstanceId (ej. #mesa, #monitor, #panda) en fotos de ambas islas en 'Capas 2D' y pulsa Unir:");
+                            ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.24f, 1.0f), "AUTO-UNIR ISLAS (1 CLIC)");
+                            const bool busy_isl = state.sfm_runner.is_running();
+                            ImGui::BeginDisabled(busy_isl);
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.60f, 0.36f, 1.0f));
+                            if (ImGui::Button("Auto-Unir Visual (RootSIFT)", ImVec2(-1.0f, 0.0f))) {
+                                state.sfm_job_project_id = state.project.id;
+                                if (state.sfm_runner.start_visual_island_stitch(
+                                        state.project, active_grp->id, path_from_utf8(state.project.root_directory),
+                                        state.stitch_island_a_id, state.stitch_island_b_id)) {
+                                    state.log("[Islas] Buscando correspondencias visuales RootSIFT entre " +
+                                              state.stitch_island_b_id + " y " + state.stitch_island_a_id + "...");
+                                }
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Compara fotos de Isla B contra los puntos 3D de Isla A por RootSIFT + PnP Sim(3) y las fusiona.");
+                            }
+                            ImGui::PopStyleColor();
+                            ImGui::EndDisabled();
+
+                            ImGui::Checkbox("ICP desde posición actual (Gizmo)", &state.icp_use_current_pos);
+                            ImGui::Checkbox("Ajustar escala en ICP (Sim3)", &state.icp_allow_scale);
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.54f, 0.72f, 1.0f));
+                            if (ImGui::Button("Encajar ICP (ver)")) {
+                                observe::sfm::IslandIcpOptions iopts;
+                                iopts.island_a_id = state.stitch_island_a_id;
+                                iopts.island_b_id = state.stitch_island_b_id;
+                                iopts.use_current_position = state.icp_use_current_pos;
+                                iopts.allow_scale = state.icp_allow_scale;
+                                iopts.merge_after = false;
+                                const auto ires = observe::sfm::align_sfm_islands_icp(state.project, active_grp->id, iopts);
+                                if (ires.success) {
+                                    state.selected_island_id = iopts.island_b_id;
+                                    state.selection_kind = SelectionKind::Island;
+                                    state.show_point_cloud = true;
+                                    state.center_mode = CenterViewMode::Model3D;
+                                    state.log("[Islas] " + ires.summary + " Revisa o ajusta con Gizmo y pulsa 'Fusionar'.");
+                                } else {
+                                    state.log("[Islas ERROR] " + ires.error);
+                                }
+                            }
+                            ImGui::PopStyleColor();
+                            ImGui::SameLine();
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.62f, 0.56f, 1.0f));
+                            if (ImGui::Button("Encajar ICP y Unir")) {
+                                observe::sfm::IslandIcpOptions iopts;
+                                iopts.island_a_id = state.stitch_island_a_id;
+                                iopts.island_b_id = state.stitch_island_b_id;
+                                iopts.use_current_position = state.icp_use_current_pos;
+                                iopts.allow_scale = state.icp_allow_scale;
+                                iopts.merge_after = true;
+                                const auto ires = observe::sfm::align_sfm_islands_icp(state.project, active_grp->id, iopts);
+                                if (ires.success) {
+                                    state.selected_island_id = iopts.island_a_id;
+                                    state.show_point_cloud = true;
+                                    state.center_mode = CenterViewMode::Model3D;
+                                    state.log("[Islas] " + ires.summary);
+                                } else {
+                                    state.log("[Islas ERROR] " + ires.error);
+                                }
+                            }
+                            ImGui::PopStyleColor();
+
+                            ImGui::Separator();
+                            ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.24f, 1.0f), "O UNIR POR OBJETOS (#ID)");
+                            ImGui::TextWrapped("Marca el mismo #InstanceId (ej. #mesa, #monitor) en fotos de ambas islas en 'Capas 2D':");
 
                             auto island_exists = [&](const std::string& id) {
                                 for (const auto& x : islands) if (x.id == id) return true;
@@ -3048,10 +3132,14 @@ int main(int argc, char* argv[]) {
                     ? ImVec4(0.18f, 0.72f, 0.86f, 1.0f)
                     : (sfm_prog.job_kind == ComputeJobKind::MeshReconstruct)
                         ? ImVec4(0.64f, 0.42f, 0.88f, 1.0f)
-                        : ImVec4(0.24f, 0.78f, 0.44f, 1.0f);
+                        : (sfm_prog.job_kind == ComputeJobKind::IslandStitchVisual)
+                            ? ImVec4(0.95f, 0.74f, 0.22f, 1.0f)
+                            : ImVec4(0.24f, 0.78f, 0.44f, 1.0f);
                 const char* job_tag = (sfm_prog.job_kind == ComputeJobKind::DenseMvs)
                     ? "MVS"
-                    : (sfm_prog.job_kind == ComputeJobKind::MeshReconstruct) ? "Malla" : "SfM";
+                    : (sfm_prog.job_kind == ComputeJobKind::MeshReconstruct)
+                        ? "Malla"
+                        : (sfm_prog.job_kind == ComputeJobKind::IslandStitchVisual) ? "Islas" : "SfM";
                 ImGui::PushStyleColor(ImGuiCol_PlotHistogram, bar_col);
                 char pbuf[64];
                 std::snprintf(pbuf, sizeof(pbuf), "%s %.0f%%", job_tag, sfm_prog.fraction * 100.0f);

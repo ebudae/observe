@@ -1284,6 +1284,12 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
     double global_err_sum = 0.0;
     std::size_t global_err_cnt = 0;
 
+    struct PrimaryTrackRef {
+        glm::dvec3 xyz{0.0};
+        std::array<std::uint8_t, 128> desc{};
+    };
+    std::vector<PrimaryTrackRef> primary_track_refs;
+
     for (std::size_t ord_idx = 0; ord_idx < comp_order.size() && static_cast<int>(result.islands.size()) < max_islands; ++ord_idx) {
         if (is_cancelled(cancel_flag)) {
             result.cancelled = true;
@@ -1694,7 +1700,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
         // Direct 3D-Track Guided RootSIFT PnP Rescue (can even absorb neighboring disconnected islands into Island 1!)
         if (registered_count < N) {
             std::size_t rescued_total = run_incremental_pass(true);
-            const int max_rounds = (island_num == 1) ? 2 : 1;
+            const int max_rounds = (island_num == 1) ? 3 : 1;
             for (int round = 0; round < max_rounds && !is_cancelled(cancel_flag); ++round) {
                 struct TrackDesc {
                     int tid = -1;
@@ -1732,8 +1738,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 };
                 std::vector<RescueCand> rescues(unreg.size());
                 std::vector<bool> rescue_ok(unreg.size(), false);
-                constexpr int kMaxSiftSq = 330 * 330;
-                constexpr double kRatioSq = 0.80 * 0.80;
+                constexpr int kMaxSiftSq = 365 * 365;
+                constexpr double kRatioSq = 0.84 * 0.84;
 
                 parallel_for_index(unreg.size(), opts.max_threads, cancel_flag, [&](std::size_t idx) {
                     const std::size_t u = unreg[idx];
@@ -1767,7 +1773,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                         }
                     }
 
-                    if (best_kp_for_track.size() < 8) return;
+                    if (best_kp_for_track.size() < 7) return;
 
                     std::vector<glm::dvec3> wpts;
                     std::vector<glm::dvec2> pxs;
@@ -1786,8 +1792,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
 
                     const auto pnp = estimate_pnp_ransac(
                         wpts, pxs, wts, Ks[u], PosePriorTerm{},
-                        opts.reproj_thresh_px * 1.5, 600, 9001u + static_cast<std::uint32_t>(u * 31 + round * 997));
-                    if (pnp.ok && pnp.inliers.size() >= 8 &&
+                        opts.reproj_thresh_px * 1.5, 650, 9001u + static_cast<std::uint32_t>(u * 31 + round * 997));
+                    if (pnp.ok && pnp.inliers.size() >= 7 &&
                         pnp.mean_error_px <= opts.reproj_thresh_px * 1.25 &&
                         is_finite_mat3(pnp.pose.R) && is_finite_vec3(pnp.pose.t)) {
                         rescues[idx].u = u;
@@ -1861,10 +1867,95 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
 
         if (registered_count < 2) continue;
 
-        // ==================== Alignment & Side-by-Side Layout for This Island ====================
+        // ==================== Alignment, Auto-Merge & Side-by-Side Layout for This Island ====================
+        bool merged_into_primary = false;
         if (!used_additive_seed) {
-            bool aligned_to_priors = false;
-            if (island_num == 1) {
+            // Try automatic 3D-to-3D RootSIFT Sim(3) RANSAC merge against Island 1 before placing side-by-side!
+            if (island_num > 1 && !primary_track_refs.empty() && !result.islands.empty()) {
+                std::vector<std::pair<glm::dvec3, glm::dvec3>> corrs_b_to_a;
+                std::vector<std::pair<int, std::uint32_t>> corr_obs_b;
+                constexpr int kMaxD2 = 360 * 360;
+                constexpr double kRat2 = 0.85 * 0.85;
+
+                for (const auto& tr : tracks) {
+                    if (!tr.valid || tr.obs.size() < 2 || !is_finite_vec3(tr.xyz)) continue;
+                    const auto [pi, kpi] = tr.obs[0];
+                    if (!registered[static_cast<std::size_t>(pi)]) continue;
+                    const auto& db = features[static_cast<std::size_t>(pi)].keypoints[kpi].sift_desc;
+                    int d1 = 0x3FFFFFFF, d2 = 0x3FFFFFFF;
+                    int best_a = -1;
+                    for (std::size_t ai = 0; ai < primary_track_refs.size(); ++ai) {
+                        const int d = sift_l2_sq_dist(db, primary_track_refs[ai].desc);
+                        if (d < d1) { d2 = d1; d1 = d; best_a = static_cast<int>(ai); }
+                        else if (d < d2) { d2 = d; }
+                    }
+                    if (best_a >= 0 && d1 <= kMaxD2 && static_cast<double>(d1) <= kRat2 * static_cast<double>(d2)) {
+                        corrs_b_to_a.emplace_back(tr.xyz, primary_track_refs[static_cast<std::size_t>(best_a)].xyz);
+                        corr_obs_b.emplace_back(pi, kpi);
+                    }
+                }
+
+                if (corrs_b_to_a.size() >= 8) {
+                    std::uint32_t rng = 0x9E3779B9u ^ static_cast<std::uint32_t>(island_num * 1337u);
+                    auto next_idx = [&](std::size_t lim) -> std::size_t {
+                        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                        return static_cast<std::size_t>(rng) % lim;
+                    };
+                    Sim3Alignment best_sim;
+                    std::vector<std::size_t> best_inliers;
+                    for (int it = 0; it < 500; ++it) {
+                        const std::size_t i0 = next_idx(corrs_b_to_a.size());
+                        const std::size_t i1 = next_idx(corrs_b_to_a.size());
+                        const std::size_t i2 = next_idx(corrs_b_to_a.size());
+                        if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                        const std::vector<glm::dvec3> sb = {corrs_b_to_a[i0].first, corrs_b_to_a[i1].first, corrs_b_to_a[i2].first};
+                        const std::vector<glm::dvec3> sa = {corrs_b_to_a[i0].second, corrs_b_to_a[i1].second, corrs_b_to_a[i2].second};
+                        const Sim3Alignment sim = estimate_sim3_umeyama(sb, sa);
+                        if (!sim.ok || !std::isfinite(sim.scale) || sim.scale < 0.05 || sim.scale > 20.0) continue;
+
+                        const glm::dmat3 RT = glm::transpose(sim.R);
+                        std::vector<std::size_t> inl;
+                        for (std::size_t k = 0; k < corrs_b_to_a.size(); ++k) {
+                            const auto [pi, kpi] = corr_obs_b[k];
+                            const std::size_t p = static_cast<std::size_t>(pi);
+                            Extrinsics cam_a;
+                            cam_a.R = cams[p].R * RT;
+                            const glm::dvec3 c_a = sim.scale * (sim.R * cams[p].camera_center()) + sim.t;
+                            cam_a.t = -(cam_a.R * c_a);
+                            const glm::dvec3 Xa = corrs_b_to_a[k].second;
+                            const glm::dvec3 Xc = cam_a.world_to_cam(Xa);
+                            if (Xc.z >= -1e-4) continue;
+                            if (reprojection_error_px(cam_a, Ks[p], Xa, features[p].keypoints[kpi].px) <= 6.5) {
+                                inl.push_back(k);
+                            }
+                        }
+                        if (inl.size() > best_inliers.size()) {
+                            best_inliers = std::move(inl);
+                            best_sim = sim;
+                        }
+                    }
+
+                    if (best_inliers.size() >= 8) {
+                        std::vector<glm::dvec3> sb, sa;
+                        sb.reserve(best_inliers.size());
+                        sa.reserve(best_inliers.size());
+                        for (std::size_t k : best_inliers) {
+                            sb.push_back(corrs_b_to_a[k].first);
+                            sa.push_back(corrs_b_to_a[k].second);
+                        }
+                        const Sim3Alignment refined = estimate_sim3_umeyama(sb, sa);
+                        const Sim3Alignment& use_sim = (refined.ok && refined.scale >= 0.05 && refined.scale <= 20.0) ? refined : best_sim;
+                        apply_sim3_to_reconstruction(cams, tracks, registered, use_sim.scale, use_sim.R, use_sim.t);
+                        merged_into_primary = true;
+                        result.logs.push_back("Isla secundaria auto-fusionada con Isla 1 por RootSIFT 3D Sim(3) (" +
+                                              std::to_string(best_inliers.size()) + " inliers, escala " +
+                                              std::to_string(use_sim.scale) + ").");
+                    }
+                }
+            }
+
+            bool aligned_to_priors = merged_into_primary;
+            if (!merged_into_primary && island_num == 1) {
                 std::vector<glm::dvec3> src_prior_c, dst_prior_c;
                 for (std::size_t i = 0; i < N; ++i) {
                     if (!registered[i] || !photos[i]->prior_pose.has_value()) continue;
@@ -1948,28 +2039,30 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 apply_sim3_to_reconstruction(cams, tracks, registered, scale, glm::dmat3(1.0), shift);
             }
 
-            // Place Island 2, 3, ... cleanly side-by-side along +X without overlapping previous islands!
-            glm::dvec3 ib_min(1e9), ib_max(-1e9);
-            for (std::size_t i = 0; i < N; ++i) {
-                if (!registered[i]) continue;
-                ib_min = glm::min(ib_min, cams[i].camera_center());
-                ib_max = glm::max(ib_max, cams[i].camera_center());
-            }
-            for (const auto& tr : tracks) {
-                if (!tr.valid || !is_finite_vec3(tr.xyz)) continue;
-                if (glm::length(tr.xyz - 0.5 * (ib_min + ib_max)) < 15.0) {
-                    ib_min = glm::min(ib_min, tr.xyz);
-                    ib_max = glm::max(ib_max, tr.xyz);
+            if (!merged_into_primary) {
+                // Place Island 2, 3, ... cleanly side-by-side along +X without overlapping previous islands!
+                glm::dvec3 ib_min(1e9), ib_max(-1e9);
+                for (std::size_t i = 0; i < N; ++i) {
+                    if (!registered[i]) continue;
+                    ib_min = glm::min(ib_min, cams[i].camera_center());
+                    ib_max = glm::max(ib_max, cams[i].camera_center());
                 }
-            }
-            if (island_num > 1 && std::isfinite(ib_min.x)) {
-                const double shift_x = next_island_x_min - ib_min.x;
-                apply_sim3_to_reconstruction(cams, tracks, registered, 1.0, glm::dmat3(1.0), glm::dvec3(shift_x, 0.0, 0.0));
-                ib_min.x += shift_x;
-                ib_max.x += shift_x;
-            }
-            if (std::isfinite(ib_max.x)) {
-                next_island_x_min = std::max(next_island_x_min + 2.5, ib_max.x + 2.2);
+                for (const auto& tr : tracks) {
+                    if (!tr.valid || !is_finite_vec3(tr.xyz)) continue;
+                    if (glm::length(tr.xyz - 0.5 * (ib_min + ib_max)) < 15.0) {
+                        ib_min = glm::min(ib_min, tr.xyz);
+                        ib_max = glm::max(ib_max, tr.xyz);
+                    }
+                }
+                if (island_num > 1 && std::isfinite(ib_min.x)) {
+                    const double shift_x = next_island_x_min - ib_min.x;
+                    apply_sim3_to_reconstruction(cams, tracks, registered, 1.0, glm::dmat3(1.0), glm::dvec3(shift_x, 0.0, 0.0));
+                    ib_min.x += shift_x;
+                    ib_max.x += shift_x;
+                }
+                if (std::isfinite(ib_max.x)) {
+                    next_island_x_min = std::max(next_island_x_min + 2.5, ib_max.x + 2.2);
+                }
             }
         }
 
@@ -1995,8 +2088,9 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
         global_err_sum += isl_err_sum;
         global_err_cnt += isl_err_cnt;
 
+        const std::string emit_island_id = (merged_into_primary && !result.islands.empty()) ? result.islands[0].id : island_id;
         SfmIsland isl;
-        isl.id = island_id;
+        isl.id = emit_island_id;
         isl.accent_color = kIslandPalette[(island_num - 1) % kIslandPalette.size()];
         isl.bbox_min = glm::dvec3(1e9);
         isl.bbox_max = glm::dvec3(-1e9);
@@ -2061,7 +2155,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             ep.color = color_sum / static_cast<float>(valid_obs);
             ep.confidence = std::clamp(static_cast<float>(valid_obs) / 5.0f, 0.35f, 1.0f);
             ep.source_group_id = result.group_id;
-            ep.island_id = island_id;
+            ep.island_id = emit_island_id;
 
             SemanticClass best_cls = SemanticClass::Static;
             int best_vote = -1;
@@ -2090,10 +2184,30 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
 
         isl.point_count = isl_pts;
         isl.mean_reprojection_error_px = isl_err_cnt > 0 ? (isl_err_sum / static_cast<double>(isl_err_cnt)) : 0.0;
-        isl.name = "Isla " + std::to_string(island_num) + " (" + std::to_string(isl.photo_ids.size()) + " fotos)";
-        result.logs.push_back(isl.name + ": " + std::to_string(isl.point_count) + " puntos 3D, error " +
-                              std::to_string(static_cast<int>(std::round(isl.mean_reprojection_error_px * 100.0)) / 100.0) + " px.");
-        result.islands.push_back(std::move(isl));
+        if (merged_into_primary && !result.islands.empty()) {
+            auto& p_isl = result.islands[0];
+            p_isl.photo_ids.insert(p_isl.photo_ids.end(), isl.photo_ids.begin(), isl.photo_ids.end());
+            p_isl.point_count += isl.point_count;
+            p_isl.bbox_min = glm::min(p_isl.bbox_min, isl.bbox_min);
+            p_isl.bbox_max = glm::max(p_isl.bbox_max, isl.bbox_max);
+            p_isl.name = "Isla 1 (" + std::to_string(p_isl.photo_ids.size()) + " fotos)";
+        } else {
+            isl.name = "Isla " + std::to_string(island_num) + " (" + std::to_string(isl.photo_ids.size()) + " fotos)";
+            result.logs.push_back(isl.name + ": " + std::to_string(isl.point_count) + " puntos 3D, error " +
+                                  std::to_string(static_cast<int>(std::round(isl.mean_reprojection_error_px * 100.0)) / 100.0) + " px.");
+            result.islands.push_back(std::move(isl));
+        }
+
+        // Save Island 1 track descriptors so subsequent islands can auto-merge visually!
+        if (island_num == 1 && primary_track_refs.empty()) {
+            primary_track_refs.reserve(tracks.size());
+            for (const auto& tr : tracks) {
+                if (!tr.valid || tr.obs.size() < 2 || !is_finite_vec3(tr.xyz)) continue;
+                const auto [pi, kpi] = tr.obs[0];
+                if (!registered[static_cast<std::size_t>(pi)]) continue;
+                primary_track_refs.push_back({tr.xyz, features[static_cast<std::size_t>(pi)].keypoints[kpi].sift_desc});
+            }
+        }
         result.registered_photos = result.computed_poses.size();
     }
 
@@ -2454,6 +2568,633 @@ IslandStitchResult stitch_sfm_islands_by_instance_ids(Project& project,
     res.R = R;
     res.t = t;
     res.success = true;
+    res.logs.push_back(res.summary);
+    return res;
+}
+
+IslandStitchResult auto_stitch_sfm_islands_visual(Project& project,
+                                                  std::string_view group_id,
+                                                  const std::filesystem::path& project_root,
+                                                  std::string_view island_a_id,
+                                                  std::string_view island_b_id,
+                                                  const std::atomic<bool>* cancel_flag,
+                                                  const SfmProgressCallback& progress) {
+    IslandStitchResult res;
+    Group* grp = project.find_group(group_id);
+    if (!grp) {
+        res.error = "Grupo no encontrado.";
+        return res;
+    }
+    if (island_a_id.empty() || island_b_id.empty() || island_a_id == island_b_id) {
+        res.error = "Selecciona dos islas distintas para auto-unir.";
+        return res;
+    }
+
+    const SfmIsland* isl_a = nullptr;
+    const SfmIsland* isl_b = nullptr;
+    for (const auto& cand : grp->environment.islands) {
+        if (cand.id == island_a_id) isl_a = &cand;
+        if (cand.id == island_b_id) isl_b = &cand;
+    }
+    if (!isl_a || !isl_b) {
+        res.error = "Una de las islas seleccionadas no existe.";
+        return res;
+    }
+
+    report_progress(progress, 0.05f, "Auto-Unir Visual", "Seleccionando fotos representativas de ambas islas...");
+
+    std::vector<const Photo*> photos_b;
+    for (const auto& pid : isl_b->photo_ids) {
+        if (const Photo* ph = project.find_photo(pid)) {
+            if (!ph->excluded_blurry && ph->computed_pose.has_value() && !ph->file_path.empty()) {
+                photos_b.push_back(ph);
+            }
+        }
+    }
+    std::vector<const Photo*> all_photos_a;
+    for (const auto& pid : isl_a->photo_ids) {
+        if (const Photo* ph = project.find_photo(pid)) {
+            if (!ph->excluded_blurry && ph->computed_pose.has_value() && !ph->file_path.empty()) {
+                all_photos_a.push_back(ph);
+            }
+        }
+    }
+    if (photos_b.empty() || all_photos_a.empty()) {
+        res.error = "Ambas islas necesitan fotos calculadas legibles para auto-unir visualmente.";
+        return res;
+    }
+
+    // Evenly subsample Island A up to 24 well-spread photos to keep visual matching fast (~2s)
+    std::vector<const Photo*> photos_a;
+    const std::size_t max_a = 24;
+    if (all_photos_a.size() <= max_a) {
+        photos_a = all_photos_a;
+    } else {
+        const double step = static_cast<double>(all_photos_a.size()) / static_cast<double>(max_a);
+        for (std::size_t i = 0; i < max_a; ++i) {
+            photos_a.push_back(all_photos_a[static_cast<std::size_t>(static_cast<double>(i) * step)]);
+        }
+    }
+
+    std::vector<const Photo*> to_extract;
+    to_extract.reserve(photos_a.size() + photos_b.size());
+    for (const Photo* p : photos_a) to_extract.push_back(p);
+    for (const Photo* p : photos_b) to_extract.push_back(p);
+
+    FeatureExtractOptions fopts;
+    fopts.max_image_dim = 1024;
+    fopts.max_keypoints = 1600;
+    std::vector<ImageFeatures> feats(to_extract.size());
+    std::atomic<std::size_t> done_cnt{0};
+    std::mutex pmtx;
+
+    parallel_for_index(to_extract.size(), 0, cancel_flag, [&](std::size_t i) {
+        feats[i] = extract_features_from_file(project, *to_extract[i], group_id, project_root, fopts);
+        const std::size_t c = done_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (progress && (c == to_extract.size() || (c % 2 == 0))) {
+            std::lock_guard<std::mutex> lk(pmtx);
+            report_progress(progress, 0.05f + 0.45f * static_cast<float>(c) / static_cast<float>(to_extract.size()),
+                            "Extrayendo RootSIFT", std::to_string(c) + " / " + std::to_string(to_extract.size()) + " fotos");
+        }
+    });
+
+    if (is_cancelled(cancel_flag)) {
+        res.error = "Auto-unión visual cancelada.";
+        return res;
+    }
+
+    // Collect existing 3D points for Island A and Island B
+    std::vector<glm::dvec3> pts_a_3d, pts_b_3d;
+    for (const auto& pt : grp->environment.points) {
+        if (pt.island_id == island_a_id) pts_a_3d.push_back(pt.position);
+        else if (pt.island_id == island_b_id) pts_b_3d.push_back(pt.position);
+    }
+
+    auto associate_3d_descs = [&](std::size_t start_idx,
+                                  std::size_t count,
+                                  const std::vector<glm::dvec3>& cloud) {
+        struct Pt3DDesc {
+            glm::dvec3 xyz{0.0};
+            std::array<std::uint8_t, 128> desc{};
+            std::size_t cam_local = 0;
+            std::uint32_t kp_idx = 0;
+        };
+        std::vector<Pt3DDesc> out;
+        // Subsample huge dense clouds to ~8000 points for instant projection
+        std::vector<glm::dvec3> sub;
+        const std::size_t stride = std::max<std::size_t>(1, cloud.size() / 8000);
+        sub.reserve(std::min<std::size_t>(cloud.size(), 8500));
+        for (std::size_t i = 0; i < cloud.size(); i += stride) sub.push_back(cloud[i]);
+
+        for (std::size_t ci = 0; ci < count; ++ci) {
+            const Photo* ph = to_extract[start_idx + ci];
+            const ImageFeatures& ft = feats[start_idx + ci];
+            if (ft.keypoints.empty() || !ph->computed_pose.has_value()) continue;
+            const Extrinsics ext = camera_pose_to_extrinsics(*ph->computed_pose);
+            const IntrinsicsMatrix K = resolve_photo_intrinsics(project, *ph, ft.orig_width, ft.orig_height);
+
+            // Spatial bucket keypoints by 16px cells for fast O(1) projection lookup
+            const int cell_sz = 16;
+            std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> kp_grid;
+            kp_grid.reserve(ft.keypoints.size());
+            for (std::uint32_t k = 0; k < static_cast<std::uint32_t>(ft.keypoints.size()); ++k) {
+                const int gx = static_cast<int>(ft.keypoints[k].px.x) / cell_sz;
+                const int gy = static_cast<int>(ft.keypoints[k].px.y) / cell_sz;
+                kp_grid[(static_cast<std::uint64_t>(gx + 4096) << 16) | static_cast<std::uint64_t>(gy + 4096)].push_back(k);
+            }
+
+            std::vector<bool> kp_used(ft.keypoints.size(), false);
+            for (const auto& Xw : sub) {
+                const glm::dvec3 Xc = ext.world_to_cam(Xw);
+                if (Xc.z >= -1e-3) continue;
+                const glm::dvec2 px = K.project_cam(Xc);
+                if (px.x < 0.0 || px.y < 0.0 || px.x >= ft.orig_width || px.y >= ft.orig_height) continue;
+                const int gx = static_cast<int>(px.x) / cell_sz;
+                const int gy = static_cast<int>(px.y) / cell_sz;
+                int best_k = -1;
+                double best_d2 = 6.0 * 6.0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        auto it = kp_grid.find((static_cast<std::uint64_t>(gx + dx + 4096) << 16) |
+                                               static_cast<std::uint64_t>(gy + dy + 4096));
+                        if (it == kp_grid.end()) continue;
+                        for (std::uint32_t k : it->second) {
+                            if (kp_used[k]) continue;
+                            const glm::dvec2 dp = ft.keypoints[k].px - px;
+                            const double d2 = dp.x * dp.x + dp.y * dp.y;
+                            if (d2 < best_d2) {
+                                best_d2 = d2;
+                                best_k = static_cast<int>(k);
+                            }
+                        }
+                    }
+                }
+                if (best_k >= 0) {
+                    kp_used[static_cast<std::size_t>(best_k)] = true;
+                    out.push_back({Xw, ft.keypoints[static_cast<std::size_t>(best_k)].sift_desc, ci, static_cast<std::uint32_t>(best_k)});
+                }
+            }
+        }
+        return out;
+    };
+
+    report_progress(progress, 0.55f, "Auto-Unir Visual", "Asociando rasgos RootSIFT con puntos 3D de Isla A...");
+    const auto descs_a = associate_3d_descs(0, photos_a.size(), pts_a_3d);
+    if (descs_a.size() < 20) {
+        res.error = "Isla A tiene muy pocos puntos 3D proyectados para matching visual; prueba 'Alinear por Forma+Color (ICP 3D)'.";
+        return res;
+    }
+
+    // Match each Island B photo against pooled Island A 3D descriptors -> PnP RANSAC in Island A's frame!
+    report_progress(progress, 0.70f, "Auto-Unir Visual", "Calculando PnP cruzado de Isla B sobre Isla A...");
+    struct RegCamB {
+        std::size_t local_b = 0;
+        Extrinsics pose_in_a;
+        Extrinsics pose_in_b;
+        std::size_t inliers = 0;
+        double mean_inlier_depth_a = 1.0;
+    };
+    std::vector<RegCamB> reg_b_cams;
+    constexpr int kMaxD2 = 365 * 365;
+    constexpr double kRat2 = 0.85 * 0.85;
+
+    for (std::size_t bi = 0; bi < photos_b.size(); ++bi) {
+        if (is_cancelled(cancel_flag)) {
+            res.error = "Auto-unión visual cancelada.";
+            return res;
+        }
+        const Photo* pb = photos_b[bi];
+        const ImageFeatures& fb = feats[photos_a.size() + bi];
+        if (fb.keypoints.size() < 15) continue;
+
+        std::vector<glm::dvec3> wpts;
+        std::vector<glm::dvec2> pxs;
+        std::vector<double> wts;
+        for (std::size_t ki = 0; ki < fb.keypoints.size(); ++ki) {
+            const auto& db = fb.keypoints[ki].sift_desc;
+            int d1 = 0x3FFFFFFF, d2 = 0x3FFFFFFF;
+            int best_a = -1;
+            for (std::size_t ai = 0; ai < descs_a.size(); ++ai) {
+                const int d = sift_l2_sq_dist(db, descs_a[ai].desc);
+                if (d < d1) { d2 = d1; d1 = d; best_a = static_cast<int>(ai); }
+                else if (d < d2) { d2 = d; }
+            }
+            if (best_a >= 0 && d1 <= kMaxD2 && static_cast<double>(d1) <= kRat2 * static_cast<double>(d2)) {
+                wpts.push_back(descs_a[static_cast<std::size_t>(best_a)].xyz);
+                pxs.push_back(fb.keypoints[ki].px);
+                wts.push_back(1.0);
+            }
+        }
+        if (wpts.size() < 7) continue;
+
+        const IntrinsicsMatrix Kb = resolve_photo_intrinsics(project, *pb, fb.orig_width, fb.orig_height);
+        const auto pnp = estimate_pnp_ransac(wpts, pxs, wts, Kb, PosePriorTerm{}, 8.0, 750, 7771u + static_cast<std::uint32_t>(bi * 97));
+        if (pnp.ok && pnp.inliers.size() >= 7 && pnp.mean_error_px <= 7.0 &&
+            is_finite_mat3(pnp.pose.R) && is_finite_vec3(pnp.pose.t)) {
+            double depth_sum = 0.0;
+            for (std::size_t ii : pnp.inliers) {
+                depth_sum += std::max(0.05, -pnp.pose.world_to_cam(wpts[ii]).z);
+            }
+            reg_b_cams.push_back({
+                bi, pnp.pose, camera_pose_to_extrinsics(*pb->computed_pose),
+                pnp.inliers.size(), depth_sum / static_cast<double>(pnp.inliers.size())
+            });
+        }
+    }
+
+    if (reg_b_cams.empty()) {
+        res.error = "No hubo suficientes puntos RootSIFT compartidos entre Isla B e Isla A (cambio de ángulo fuerte). "
+                    "Usa 'Alinear por Forma+Color (ICP 3D)' justo abajo.";
+        return res;
+    }
+
+    // Estimate Sim(3) mapping Island B -> Island A from the registered cross-island camera poses!
+    std::sort(reg_b_cams.begin(), reg_b_cams.end(), [](const RegCamB& x, const RegCamB& y) { return x.inliers > y.inliers; });
+    const RegCamB& best = reg_b_cams[0];
+    const glm::dmat3 R_rel = glm::transpose(best.pose_in_a.R) * best.pose_in_b.R;
+
+    double scale = 1.0;
+    if (reg_b_cams.size() >= 2) {
+        std::vector<double> ratios;
+        for (std::size_t i = 0; i < reg_b_cams.size(); ++i) {
+            for (std::size_t j = i + 1; j < reg_b_cams.size(); ++j) {
+                const double da = glm::length(reg_b_cams[i].pose_in_a.camera_center() - reg_b_cams[j].pose_in_a.camera_center());
+                const double db = glm::length(reg_b_cams[i].pose_in_b.camera_center() - reg_b_cams[j].pose_in_b.camera_center());
+                if (db > 1e-4 && da > 1e-4) ratios.push_back(da / db);
+            }
+        }
+        if (!ratios.empty()) {
+            std::nth_element(ratios.begin(), ratios.begin() + ratios.size() / 2, ratios.end());
+            scale = std::clamp(ratios[ratios.size() / 2], 0.1, 10.0);
+        }
+    } else if (!pts_b_3d.empty()) {
+        std::vector<double> db_vals;
+        db_vals.reserve(pts_b_3d.size());
+        const glm::dvec3 cb = best.pose_in_b.camera_center();
+        for (const auto& p : pts_b_3d) {
+            const double d = glm::length(p - cb);
+            if (d > 0.05 && d < 50.0) db_vals.push_back(d);
+        }
+        if (!db_vals.empty()) {
+            std::nth_element(db_vals.begin(), db_vals.begin() + db_vals.size() / 2, db_vals.end());
+            scale = std::clamp(best.mean_inlier_depth_a / db_vals[db_vals.size() / 2], 0.15, 6.0);
+        }
+    }
+
+    glm::dvec3 t_sum(0.0);
+    for (const auto& rc : reg_b_cams) {
+        t_sum += rc.pose_in_a.camera_center() - scale * (R_rel * rc.pose_in_b.camera_center());
+    }
+    const glm::dvec3 t_rel = t_sum / static_cast<double>(reg_b_cams.size());
+
+    transform_sfm_island(project, group_id, island_b_id, scale, R_rel, t_rel);
+    (void)merge_sfm_islands_in_place(project, group_id, island_a_id, island_b_id);
+
+    res.success = true;
+    res.merged = true;
+    res.method = "visual_rootsift_pnp";
+    res.scale = scale;
+    res.R = R_rel;
+    res.t = t_rel;
+    res.summary = "Auto-unión visual RootSIFT completada (" + std::to_string(reg_b_cams.size()) +
+                  " cámara(s) enlazadas, " + std::to_string(best.inliers) + " inliers, escala " +
+                  std::to_string(static_cast<int>(std::round(scale * 100.0)) / 100.0) + "x).";
+    res.logs.push_back(res.summary);
+    report_progress(progress, 1.0f, "Auto-Unir Visual completado", res.summary);
+    return res;
+}
+
+IslandStitchResult align_sfm_islands_icp(Project& project,
+                                         std::string_view group_id,
+                                         const IslandIcpOptions& opts) {
+    IslandStitchResult res;
+    Group* grp = project.find_group(group_id);
+    if (!grp) {
+        res.error = "Grupo no encontrado.";
+        return res;
+    }
+    if (opts.island_a_id.empty() || opts.island_b_id.empty() || opts.island_a_id == opts.island_b_id) {
+        res.error = "Selecciona dos islas distintas para alinear por ICP.";
+        return res;
+    }
+
+    const SfmIsland* isl_a = nullptr;
+    const SfmIsland* isl_b = nullptr;
+    for (const auto& cand : grp->environment.islands) {
+        if (cand.id == opts.island_a_id) isl_a = &cand;
+        if (cand.id == opts.island_b_id) isl_b = &cand;
+    }
+    if (!isl_a || !isl_b) {
+        res.error = "Una de las islas seleccionadas no existe.";
+        return res;
+    }
+
+    struct IcpPt {
+        glm::dvec3 p{0.0};
+        glm::vec3 c{0.5f};
+        glm::vec3 n{0.0f, 1.0f, 0.0f};
+        bool has_n = false;
+    };
+
+    std::vector<IcpPt> raw_a, raw_b;
+    for (const auto& pt : grp->environment.points) {
+        if (!is_finite_vec3(pt.position)) continue;
+        if (pt.island_id == opts.island_a_id) {
+            raw_a.push_back({pt.position, pt.color, pt.normal, pt.has_normal});
+        } else if (pt.island_id == opts.island_b_id) {
+            raw_b.push_back({pt.position, pt.color, pt.normal, pt.has_normal});
+        }
+    }
+    if (raw_a.size() < 12 || raw_b.size() < 12) {
+        res.error = "Ambas islas necesitan al menos 12 puntos 3D para alineación ICP.";
+        return res;
+    }
+
+    auto subsample = [](const std::vector<IcpPt>& src, std::size_t max_n) {
+        if (src.size() <= max_n) return src;
+        std::vector<IcpPt> out;
+        out.reserve(max_n);
+        const double step = static_cast<double>(src.size()) / static_cast<double>(max_n);
+        for (std::size_t i = 0; i < max_n; ++i) {
+            out.push_back(src[static_cast<std::size_t>(static_cast<double>(i) * step)]);
+        }
+        return out;
+    };
+
+    const std::vector<IcpPt> pts_a = subsample(raw_a, 4200);
+    const std::vector<IcpPt> pts_b = subsample(raw_b, 1600);
+    const std::vector<IcpPt> pts_b_coarse = subsample(pts_b, 260);
+
+    auto robust_stats = [](const std::vector<IcpPt>& pts, glm::dvec3& center, double& med_r) {
+        std::vector<double> xs, ys, zs;
+        xs.reserve(pts.size()); ys.reserve(pts.size()); zs.reserve(pts.size());
+        for (const auto& q : pts) { xs.push_back(q.p.x); ys.push_back(q.p.y); zs.push_back(q.p.z); }
+        const std::size_t m = pts.size() / 2;
+        std::nth_element(xs.begin(), xs.begin() + static_cast<std::ptrdiff_t>(m), xs.end());
+        std::nth_element(ys.begin(), ys.begin() + static_cast<std::ptrdiff_t>(m), ys.end());
+        std::nth_element(zs.begin(), zs.begin() + static_cast<std::ptrdiff_t>(m), zs.end());
+        center = {xs[m], ys[m], zs[m]};
+        std::vector<double> rs;
+        rs.reserve(pts.size());
+        for (const auto& q : pts) rs.push_back(glm::length(q.p - center));
+        std::nth_element(rs.begin(), rs.begin() + static_cast<std::ptrdiff_t>(m), rs.end());
+        med_r = std::max(0.25, rs[m]);
+    };
+
+    glm::dvec3 center_a(0.0), center_b(0.0);
+    double rad_a = 1.0, rad_b = 1.0;
+    robust_stats(pts_a, center_a, rad_a);
+    robust_stats(pts_b, center_b, rad_b);
+
+    // Estimate true physical scale ratio via camera-to-point median depth (works even for partial overlaps!)
+    auto median_cam_depth = [&](const SfmIsland& isl, const std::vector<IcpPt>& pts) -> double {
+        std::vector<glm::dvec3> cs;
+        for (const auto& pid : isl.photo_ids) {
+            if (const Photo* ph = project.find_photo(pid)) {
+                if (ph->computed_pose.has_value()) cs.push_back(ph->computed_pose->position);
+            }
+        }
+        if (cs.empty()) return 0.0;
+        glm::dvec3 cmean(0.0);
+        for (const auto& c : cs) cmean += c;
+        cmean /= static_cast<double>(cs.size());
+        std::vector<double> ds;
+        ds.reserve(pts.size());
+        for (const auto& q : pts) ds.push_back(glm::length(q.p - cmean));
+        std::nth_element(ds.begin(), ds.begin() + static_cast<std::ptrdiff_t>(ds.size() / 2), ds.end());
+        return ds[ds.size() / 2];
+    };
+    const double depth_a = median_cam_depth(*isl_a, pts_a);
+    const double depth_b = median_cam_depth(*isl_b, pts_b);
+    const double init_scale_ratio = (opts.allow_scale && depth_a > 0.05 && depth_b > 0.05)
+        ? std::clamp(depth_a / depth_b, 0.25, 4.0)
+        : (opts.allow_scale ? std::clamp(rad_a / rad_b, 0.25, 4.0) : 1.0);
+
+    // Build spatial hash over Island A for fast nearest colored-neighbor queries
+    const double cell_sz = std::max(0.05, rad_a * 0.14);
+    const double inv_cell = 1.0 / cell_sz;
+    auto pack_cell = [](int x, int y, int z) noexcept -> std::uint64_t {
+        const std::uint64_t ux = static_cast<std::uint64_t>(x + 524288) & 0xFFFFFULL;
+        const std::uint64_t uy = static_cast<std::uint64_t>(y + 524288) & 0xFFFFFULL;
+        const std::uint64_t uz = static_cast<std::uint64_t>(z + 524288) & 0xFFFFFULL;
+        return (ux << 40) | (uy << 20) | uz;
+    };
+    std::unordered_map<std::uint64_t, std::vector<std::size_t>> hash_a;
+    hash_a.reserve(pts_a.size());
+    for (std::size_t i = 0; i < pts_a.size(); ++i) {
+        const int gx = static_cast<int>(std::floor(pts_a[i].p.x * inv_cell));
+        const int gy = static_cast<int>(std::floor(pts_a[i].p.y * inv_cell));
+        const int gz = static_cast<int>(std::floor(pts_a[i].p.z * inv_cell));
+        hash_a[pack_cell(gx, gy, gz)].push_back(i);
+    }
+
+    const double color_w2 = (0.32 * rad_a) * (0.32 * rad_a);
+
+    auto find_best_match = [&](const glm::dvec3& q,
+                               const glm::vec3& qc,
+                               const glm::vec3& qn,
+                               bool q_has_n,
+                               double max_d2,
+                               double& out_geom_d2,
+                               double& out_score2) -> int {
+        const int gx = static_cast<int>(std::floor(q.x * inv_cell));
+        const int gy = static_cast<int>(std::floor(q.y * inv_cell));
+        const int gz = static_cast<int>(std::floor(q.z * inv_cell));
+        int best_i = -1;
+        double best_sc = 1e30;
+        double best_gd2 = max_d2;
+        const int rad_cells = (max_d2 > cell_sz * cell_sz * 3.0) ? 2 : 1;
+
+        for (int dz = -rad_cells; dz <= rad_cells; ++dz) {
+            for (int dy = -rad_cells; dy <= rad_cells; ++dy) {
+                for (int dx = -rad_cells; dx <= rad_cells; ++dx) {
+                    auto it = hash_a.find(pack_cell(gx + dx, gy + dy, gz + dz));
+                    if (it == hash_a.end()) continue;
+                    for (std::size_t ai : it->second) {
+                        const glm::dvec3 dp = pts_a[ai].p - q;
+                        const double gd2 = glm::dot(dp, dp);
+                        if (gd2 > max_d2) continue;
+                        const glm::vec3 dc = pts_a[ai].c - qc;
+                        double sc = gd2 + color_w2 * static_cast<double>(glm::dot(dc, dc));
+                        if (q_has_n && pts_a[ai].has_n && glm::dot(qn, pts_a[ai].n) < 0.0f) {
+                            sc += color_w2 * 0.6;
+                        }
+                        if (sc < best_sc) {
+                            best_sc = sc;
+                            best_gd2 = gd2;
+                            best_i = static_cast<int>(ai);
+                        }
+                    }
+                }
+            }
+        }
+        out_geom_d2 = best_gd2;
+        out_score2 = best_sc;
+        return best_i;
+    };
+
+    struct SimState {
+        double s = 1.0;
+        glm::dmat3 R{1.0};
+        glm::dvec3 t{0.0};
+        double score = 1e30;
+    };
+
+    // Truncated robust color+geometry Chamfer score over 100% of Island B:
+    // Rewards BOTH tight alignment AND maximum color-consistent overlap (prevents sliding off color seams!)
+    auto eval_trimmed_score = [&](const SimState& st, const std::vector<IcpPt>& probe, double max_d) -> double {
+        const double max_d2 = max_d * max_d;
+        const double cap_sc = max_d2 + color_w2 * 0.5;
+        const glm::mat3 Rf(st.R);
+        double sum = 0.0;
+        for (const auto& pb : probe) {
+            const glm::dvec3 q = st.s * (st.R * pb.p) + st.t;
+            const glm::vec3 qn = pb.has_n ? (Rf * pb.n) : pb.n;
+            double gd2 = 0.0, sc2 = 0.0;
+            if (find_best_match(q, pb.c, qn, pb.has_n, max_d2, gd2, sc2) >= 0) {
+                sum += std::min(sc2, cap_sc);
+            } else {
+                sum += cap_sc;
+            }
+        }
+        return probe.empty() ? 1e30 : (sum / static_cast<double>(probe.size()));
+    };
+
+    auto run_icp_refine = [&](SimState st, int iters, const std::vector<IcpPt>& cloud_b) -> SimState {
+        const double start_d = std::max(0.25, rad_a * 0.65);
+        const double end_d = std::max(0.08, rad_a * 0.16);
+        for (int it = 0; it < iters; ++it) {
+            const double alpha = (iters > 1) ? (static_cast<double>(it) / static_cast<double>(iters - 1)) : 1.0;
+            const double max_d = start_d * (1.0 - alpha) + end_d * alpha;
+            const double max_d2 = max_d * max_d;
+            const glm::mat3 Rf(st.R);
+
+            struct Pair { double sc2; std::size_t bi; std::size_t ai; };
+            std::vector<Pair> pairs;
+            pairs.reserve(cloud_b.size());
+            for (std::size_t bi = 0; bi < cloud_b.size(); ++bi) {
+                const auto& pb = cloud_b[bi];
+                const glm::dvec3 q = st.s * (st.R * pb.p) + st.t;
+                const glm::vec3 qn = pb.has_n ? (Rf * pb.n) : pb.n;
+                double gd2 = 0.0, sc2 = 0.0;
+                const int ai = find_best_match(q, pb.c, qn, pb.has_n, max_d2, gd2, sc2);
+                if (ai >= 0) pairs.push_back({sc2, bi, static_cast<std::size_t>(ai)});
+            }
+            if (pairs.size() < 8) break;
+
+            // Keep best 95% of in-range pairs so overhangs (> max_d) are ignored while color seams stay locked
+            const std::size_t keep = std::max<std::size_t>(8, (pairs.size() * 95) / 100);
+            if (keep < pairs.size()) {
+                std::nth_element(pairs.begin(), pairs.begin() + static_cast<std::ptrdiff_t>(keep), pairs.end(),
+                                 [](const Pair& x, const Pair& y) { return x.sc2 < y.sc2; });
+                pairs.resize(keep);
+            }
+
+            std::vector<glm::dvec3> sb, sa;
+            sb.reserve(pairs.size());
+            sa.reserve(pairs.size());
+            for (const auto& pr : pairs) {
+                sb.push_back(cloud_b[pr.bi].p);
+                sa.push_back(pts_a[pr.ai].p);
+            }
+
+            const Sim3Alignment sim = estimate_sim3_umeyama(sb, sa);
+            if (!sim.ok || !std::isfinite(sim.scale)) break;
+            double new_s = opts.allow_scale ? std::clamp(sim.scale, 0.25, 4.0) : 1.0;
+            glm::dvec3 new_t = sim.t;
+            if (!opts.allow_scale) {
+                glm::dvec3 mb(0.0), ma(0.0);
+                for (std::size_t k = 0; k < sb.size(); ++k) { mb += sb[k]; ma += sa[k]; }
+                mb /= static_cast<double>(sb.size());
+                ma /= static_cast<double>(sa.size());
+                new_t = ma - sim.R * mb;
+            }
+
+            const double step_dt = glm::length(new_t - st.t) + std::abs(new_s - st.s);
+            st.s = new_s;
+            st.R = sim.R;
+            st.t = new_t;
+            if (step_dt < 1e-4 && it >= 6) break;
+        }
+        st.score = eval_trimmed_score(st, cloud_b, std::max(0.12, rad_a * 0.25));
+        return st;
+    };
+
+    SimState best_st;
+    if (opts.use_current_position) {
+        best_st = run_icp_refine(SimState{1.0, glm::dmat3(1.0), glm::dvec3(0.0), 1e30},
+                                 std::clamp(opts.max_iterations, 6, 50), pts_b);
+    } else {
+        // Global multi-yaw + 9-anchor (center + 4 cardinal + 4 diagonal) search (gravity-aligned +Y up)
+        std::vector<glm::dvec3> anchors = {
+            center_a,
+            center_a + glm::dvec3( 0.45 * rad_a, 0.0,  0.0),
+            center_a + glm::dvec3(-0.45 * rad_a, 0.0,  0.0),
+            center_a + glm::dvec3( 0.0,          0.0,  0.45 * rad_a),
+            center_a + glm::dvec3( 0.0,          0.0, -0.45 * rad_a),
+            center_a + glm::dvec3( 0.42 * rad_a, 0.0,  0.42 * rad_a),
+            center_a + glm::dvec3(-0.42 * rad_a, 0.0,  0.42 * rad_a),
+            center_a + glm::dvec3( 0.42 * rad_a, 0.0, -0.42 * rad_a),
+            center_a + glm::dvec3(-0.42 * rad_a, 0.0, -0.42 * rad_a)
+        };
+        std::vector<SimState> cands;
+        cands.reserve(112);
+        const double eval_d = std::max(0.25, rad_a * 0.55);
+
+        // Candidate 0: current position as-is
+        {
+            SimState cur{1.0, glm::dmat3(1.0), glm::dvec3(0.0), 1e30};
+            cur.score = eval_trimmed_score(cur, pts_b_coarse, eval_d);
+            cands.push_back(cur);
+        }
+        for (const auto& anc : anchors) {
+            for (int yi = 0; yi < 12; ++yi) {
+                const double yaw = glm::radians(static_cast<double>(yi) * 30.0);
+                const glm::dmat3 Ry = so3_exp(glm::dvec3(0.0, yaw, 0.0));
+                SimState cand;
+                cand.s = init_scale_ratio;
+                cand.R = Ry;
+                cand.t = anc - cand.s * (Ry * center_b);
+                cand.score = eval_trimmed_score(cand, pts_b_coarse, eval_d);
+                cands.push_back(cand);
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const SimState& x, const SimState& y) { return x.score < y.score; });
+
+        // Refine top 5 distinct candidates and pick global winner!
+        best_st.score = 1e30;
+        const std::size_t top_k = std::min<std::size_t>(5, cands.size());
+        for (std::size_t k = 0; k < top_k; ++k) {
+            SimState ref = run_icp_refine(cands[k], 12, pts_b_coarse);
+            if (ref.score < best_st.score) best_st = ref;
+        }
+        best_st = run_icp_refine(best_st, std::clamp(opts.max_iterations, 10, 50), pts_b);
+    }
+
+    if (!std::isfinite(best_st.s) || !is_finite_mat3(best_st.R) || !is_finite_vec3(best_st.t)) {
+        res.error = "No se pudo converger la alineación ICP entre las islas.";
+        return res;
+    }
+
+    transform_sfm_island(project, group_id, opts.island_b_id, best_st.s, best_st.R, best_st.t);
+    if (opts.merge_after) {
+        (void)merge_sfm_islands_in_place(project, group_id, opts.island_a_id, opts.island_b_id);
+        res.merged = true;
+    }
+
+    const double rms_est = std::sqrt(std::max(0.0, best_st.score));
+    res.success = true;
+    res.method = opts.use_current_position ? "colored_icp_local" : "colored_icp_global";
+    res.scale = best_st.s;
+    res.R = best_st.R;
+    res.t = best_st.t;
+    char sbuf[256];
+    std::snprintf(sbuf, sizeof(sbuf),
+                  "ICP 3D (Forma+Color) %s: escala %.2fx, ajuste %.3fm%s.",
+                  opts.use_current_position ? "fino" : "global",
+                  best_st.s, rms_est,
+                  res.merged ? " — islas fusionadas (pulsa 'Malla 3D' para unir la superficie)" : "");
+    res.summary = sbuf;
     res.logs.push_back(res.summary);
     return res;
 }
