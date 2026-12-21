@@ -39,9 +39,9 @@ enum class CenterViewMode {
 
 struct LayoutMetrics {
     float left_width = 270.0f;
-    float right_width = 335.0f;
-    float bottom_height = 166.0f;
-    float splitter_thickness = 5.0f;
+    float right_width = 340.0f;
+    float bottom_height = 172.0f;
+    float splitter_thickness = 4.0f;
 };
 
 struct AppState {
@@ -122,6 +122,7 @@ void apply_ableton_studio_theme() {
     s.ChildBorderSize = 1.0f;
     s.FrameBorderSize = 0.0f;
     s.ScrollbarSize = 11.0f;
+    s.WindowMinSize = ImVec2(4.0f, 4.0f); // Allow crisp 4px Ableton-style splitters without 32px clamping
 
     ImVec4* c = s.Colors;
     c[ImGuiCol_Text]                 = ImVec4(0.92f, 0.94f, 0.96f, 1.00f);
@@ -381,16 +382,20 @@ void draw_vertical_splitter(const char* id, float x, float y, float h, float thi
     ImGui::SetNextWindowPos(ImVec2(x, y));
     ImGui::SetNextWindowSize(ImVec2(thickness, h));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.12f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.09f, 0.11f, 1.0f));
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
                                    ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
     if (ImGui::Begin(id, nullptr, flags)) {
         ImGui::InvisibleButton("##vsplit", ImVec2(thickness, h));
-        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+        const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (hot) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                ImVec2(x, y), ImVec2(x + thickness, y + h), IM_COL32(230, 152, 48, 220));
         }
         if (ImGui::IsItemActive()) {
             const float dx = ImGui::GetIO().MouseDelta.x;
@@ -399,23 +404,27 @@ void draw_vertical_splitter(const char* id, float x, float y, float h, float thi
     }
     ImGui::End();
     ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(3);
 }
 
 void draw_horizontal_splitter(const char* id, float x, float y, float w, float thickness, float& bottom_h, float min_v, float max_v) {
     ImGui::SetNextWindowPos(ImVec2(x, y));
     ImGui::SetNextWindowSize(ImVec2(w, thickness));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.12f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.08f, 0.09f, 0.11f, 1.0f));
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
                                    ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
     if (ImGui::Begin(id, nullptr, flags)) {
         ImGui::InvisibleButton("##hsplit", ImVec2(w, thickness));
-        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+        const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (hot) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                ImVec2(x, y), ImVec2(x + w, y + thickness), IM_COL32(230, 152, 48, 220));
         }
         if (ImGui::IsItemActive()) {
             bottom_h = std::clamp(bottom_h - ImGui::GetIO().MouseDelta.y, min_v, max_v);
@@ -423,7 +432,7 @@ void draw_horizontal_splitter(const char* id, float x, float y, float w, float t
     }
     ImGui::End();
     ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(3);
 }
 
 } // namespace
@@ -501,6 +510,7 @@ int main(int argc, char* argv[]) {
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr; // Fixed Ableton-style layout managed programmatically
     apply_ableton_studio_theme();
     load_crisp_windows_fonts();
 
@@ -815,7 +825,7 @@ int main(int argc, char* argv[]) {
         ImGui::End();
 
         // ==================== 2. CENTER FIXED PANE: MODELO 3D <-> CAPAS DE FOTO 2D ====================
-        const float center_header_h = 64.0f;
+        const float center_header_h = 68.0f;
         ImGui::SetNextWindowPos(ImVec2(center_x, main_y));
         ImGui::SetNextWindowSize(ImVec2(center_w,
             state.center_mode == CenterViewMode::Model3D ? center_header_h : main_h));

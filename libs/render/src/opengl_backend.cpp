@@ -174,6 +174,11 @@ void OpenGLRenderBackend::draw_mesh_shaded(const std::vector<glm::vec3>& vertice
 
     const glm::vec3 light_dir = glm::normalize(glm::vec3(0.45f, 0.80f, 0.35f));
 
+    const bool translucent = (alpha < 0.99f);
+    if (translucent) {
+        glDepthMask(GL_FALSE);
+    }
+
     glBegin(GL_TRIANGLES);
     for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
         const auto i0 = indices[i];
@@ -197,6 +202,10 @@ void OpenGLRenderBackend::draw_mesh_shaded(const std::vector<glm::vec3>& vertice
         glVertex3fv(glm::value_ptr(v2));
     }
     glEnd();
+
+    if (translucent) {
+        glDepthMask(GL_TRUE);
+    }
 }
 
 void OpenGLRenderBackend::draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,
