@@ -151,13 +151,23 @@ std::vector<unsigned char> downsample_rgba(const unsigned char* src, int sw, int
     return dst;
 }
 
-// Generates a stylized placeholder photograph for demo scenes when image files are virtual
+// Generates a stylized placeholder photograph with distinct parallax/camera angle per demo photo
 LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
     constexpr int w = 640;
     constexpr int h = 480;
     std::vector<unsigned char> px(static_cast<std::size_t>(w) * h * 4, 255);
 
     const bool is_south = (photo.id.find("s0") != std::string::npos);
+
+    // Derive camera parallax shift from photo pose X coordinate so each demo photo looks visibly distinct
+    float cam_x = 0.0f;
+    if (photo.computed_pose.has_value()) {
+        cam_x = static_cast<float>(photo.computed_pose->position.x);
+    } else if (photo.prior_pose.has_value()) {
+        cam_x = static_cast<float>(photo.prior_pose->position.x);
+    }
+    const float parallax = std::clamp(cam_x * 0.032f, -0.22f, 0.22f);
+    const float warm_tint = is_south ? 0.10f : -0.02f;
 
     for (int y = 0; y < h; ++y) {
         const float v = static_cast<float>(y) / static_cast<float>(h);
@@ -166,48 +176,67 @@ LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
             float r = 0.14f, g = 0.17f, b = 0.22f;
 
             if (v < 0.26f) {
-                // Sky band
+                // Sky gradient with directional sun glow depending on camera angle
                 const float t = v / 0.26f;
-                r = is_south ? (0.28f + 0.22f * t) : (0.16f + 0.18f * t);
-                g = is_south ? (0.34f + 0.18f * t) : (0.32f + 0.20f * t);
-                b = is_south ? (0.48f + 0.14f * t) : (0.56f + 0.16f * t);
+                const float sun_u = is_south ? (0.72f - parallax) : (0.28f - parallax);
+                const float sun_glow = std::max(0.0f, 1.0f - std::abs(u - sun_u) * 3.5f) * 0.18f;
+                r = (is_south ? (0.30f + 0.22f * t) : (0.14f + 0.18f * t)) + sun_glow;
+                g = (is_south ? (0.34f + 0.18f * t) : (0.30f + 0.22f * t)) + sun_glow * 0.85f;
+                b = (is_south ? (0.46f + 0.14f * t) : (0.56f + 0.16f * t)) + sun_glow * 0.4f;
             } else if (v >= 0.72f) {
-                // Perspective stone plaza floor
-                const float checker = (static_cast<int>(u * 14.0f) + static_cast<int>(v * 18.0f)) % 2 == 0 ? 1.0f : 0.88f;
-                r = 0.34f * checker;
+                // Perspective stone plaza tiles shifting with camera X
+                const float depth = 0.25f + (v - 0.72f) * 4.2f;
+                const float tile_x = (u - 0.5f) / depth * 2.2f + cam_x * 0.35f;
+                const float tile_z = 1.0f / depth * 2.2f;
+                const int cx = static_cast<int>(std::floor(tile_x));
+                const int cz = static_cast<int>(std::floor(tile_z));
+                const float checker = ((cx + cz) & 1) == 0 ? 1.0f : 0.84f;
+                r = (0.35f + warm_tint) * checker;
                 g = 0.31f * checker;
                 b = 0.27f * checker;
             } else {
-                // Facade wall & arches
-                r = 0.26f;
+                // Background facade wall & shifted arches
+                r = 0.26f + warm_tint * 0.5f;
                 g = 0.27f;
                 b = 0.30f;
-                if (u > 0.18f && u < 0.82f && v > 0.28f && v < 0.56f) {
-                    const float arch_u = std::fmod((u - 0.18f) * 7.8f, 1.0f);
+                const float fu = u - parallax * 0.7f;
+                if (fu > 0.12f && fu < 0.88f && v > 0.28f && v < 0.58f) {
+                    const float arch_u = std::fmod((fu - 0.12f) * 6.5f + 10.0f, 1.0f);
                     if (arch_u > 0.22f && arch_u < 0.78f && v > 0.34f) {
-                        r = 0.16f;
-                        g = 0.17f;
-                        b = 0.21f;
+                        r = 0.15f;
+                        g = 0.16f;
+                        b = 0.20f;
                     } else {
-                        r = 0.38f;
+                        r = 0.39f + warm_tint * 0.4f;
                         g = 0.37f;
                         b = 0.40f;
                     }
                 }
             }
 
-            // Central statue silhouette
-            if (u > 0.44f && u < 0.56f && v > 0.36f && v < 0.72f) {
-                r = 0.54f;
-                g = 0.48f;
-                b = 0.30f;
+            // Central statue silhouette (subtle parallax in foreground)
+            const float statue_u = 0.50f - parallax * 0.25f;
+            if (std::abs(u - statue_u) < 0.055f && v > 0.36f && v < 0.72f) {
+                const float rim = 0.85f + 0.25f * ((u - statue_u) / 0.055f);
+                r = 0.58f * rim;
+                g = 0.50f * rim;
+                b = 0.26f * rim;
             }
 
-            // Parked van silhouette in north session
-            if (!is_south && u > 0.68f && u < 0.91f && v > 0.56f && v < 0.75f) {
-                r = 0.46f;
-                g = 0.35f;
-                b = 0.26f;
+            // Parked van silhouette in north session (foreground right parallax)
+            const float van_u = 0.79f - parallax * 0.55f;
+            if (!is_south && std::abs(u - van_u) < 0.11f && v > 0.56f && v < 0.75f) {
+                r = 0.52f;
+                g = 0.36f;
+                b = 0.24f;
+            }
+
+            // Trees at left/right flanks
+            const float tree_l = 0.10f - parallax * 0.45f;
+            if (std::abs(u - tree_l) < 0.07f && v > 0.30f && v < 0.72f) {
+                r = 0.18f;
+                g = 0.42f;
+                b = 0.22f;
             }
 
             const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4;
@@ -239,16 +268,17 @@ const LoadedTexture& PhotoTextureCache::get_or_load(const observe::core::Photo& 
         return it->second;
     }
 
+    std::error_code ec;
     std::filesystem::path resolved(photo.file_path);
     if (resolved.is_relative() && !project_root.empty()) {
         const auto candidate = project_root / resolved;
-        if (std::filesystem::exists(candidate)) {
+        if (std::filesystem::exists(candidate, ec) && !ec) {
             resolved = candidate;
         }
     }
 
     LoadedTexture loaded;
-    if (!photo.file_path.empty() && std::filesystem::exists(resolved)) {
+    if (!photo.file_path.empty() && std::filesystem::exists(resolved, ec) && !ec) {
         int sw = 0, sh = 0, comp = 0;
         if (unsigned char* data = stbi_load(resolved.string().c_str(), &sw, &sh, &comp, 4)) {
             int dw = 0, dh = 0;

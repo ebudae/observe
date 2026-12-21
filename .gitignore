@@ -28,3 +28,4 @@ Thumbs.db
 # Runtime scratch / workspace saves
 *.observe.tmp
 observe_workspace.observe.json
+*.log

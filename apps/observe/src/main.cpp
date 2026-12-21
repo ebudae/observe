@@ -1,6 +1,7 @@
 #include "asset_importers.hpp"
 #include "file_dialogs.hpp"
 #include "imgui_sdl2_bridge.hpp"
+#include "logger.hpp"
 #include "photo_layer_editor.hpp"
 
 #include "observe/core/demo_project.hpp"
@@ -87,6 +88,7 @@ struct AppState {
         if (console_logs.size() > 200) {
             console_logs.erase(console_logs.begin());
         }
+        log_message(LogLevel::Info, msg);
     }
 };
 
@@ -159,12 +161,12 @@ void apply_ableton_studio_theme() {
 void load_crisp_windows_fonts() {
     ImGuiIO& io = ImGui::GetIO();
     const char* segoe_path = "C:\\Windows\\Fonts\\segoeui.ttf";
-    if (std::filesystem::exists(segoe_path)) {
+    std::error_code ec;
+    if (std::filesystem::exists(segoe_path, ec) && !ec) {
         ImFontConfig cfg;
         cfg.OversampleH = 3;
         cfg.OversampleV = 2;
         cfg.PixelSnapH = true;
-        // GetGlyphRangesDefault() covers full Latin-1 (0x0020-0x00FF) including Spanish accents & ñ
         io.Fonts->AddFontFromFileTTF(segoe_path, 16.5f, &cfg, io.Fonts->GetGlyphRangesDefault());
     } else {
         io.Fonts->AddFontDefault();
@@ -438,14 +440,27 @@ void draw_horizontal_splitter(const char* id, float x, float y, float w, float t
 } // namespace
 
 int main(int argc, char* argv[]) {
+    std::filesystem::path log_path = "observe.log";
+    if (argc > 0 && argv[0] != nullptr) {
+        std::error_code ec;
+        const auto exe_dir = std::filesystem::weakly_canonical(argv[0], ec).parent_path();
+        if (!ec && !exe_dir.empty()) {
+            log_path = exe_dir / "observe.log";
+        }
+    }
+    init_logging(log_path);
+
     AppState state;
     bool smoke_test = false;
+    bool ui_test = false;
     std::filesystem::path project_to_load;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--smoke-test") {
             smoke_test = true;
+        } else if (arg == "--test-ui") {
+            ui_test = true;
         } else if (arg == "--project" && i + 1 < argc) {
             project_to_load = argv[++i];
         }
@@ -470,7 +485,9 @@ int main(int argc, char* argv[]) {
     }
 
     if (smoke_test) {
-        return run_headless_smoke_test(state.project);
+        const int rc = run_headless_smoke_test(state.project);
+        shutdown_logging();
+        return rc;
     }
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
@@ -529,8 +546,26 @@ int main(int argc, char* argv[]) {
     bool vp_orbit_dragging = false;
     bool vp_pan_dragging = false;
     ViewportRect center_3d_rect{0, 0, 1, 1};
+    int frame_counter = 0;
 
     while (running) {
+        ++frame_counter;
+        if (ui_test) {
+            if (frame_counter == 2) {
+                state.log("[UI-Test] Switching to PhotoLayers2D on photo index 1");
+                state.selected_camera_idx = 1;
+                state.center_mode = CenterViewMode::PhotoLayers2D;
+            } else if (frame_counter == 4) {
+                state.log("[UI-Test] Switching to photo index 2 in PhotoLayers2D");
+                state.selected_camera_idx = 2;
+            } else if (frame_counter == 6) {
+                state.log("[UI-Test] Switching back to Model3D");
+                state.center_mode = CenterViewMode::Model3D;
+            } else if (frame_counter >= 8) {
+                state.log("[UI-Test] Completed 8 frames cleanly.");
+                running = false;
+            }
+        }
         if (!state.project.groups.empty()) {
             state.active_group_idx %= state.project.groups.size();
         }
@@ -812,8 +847,11 @@ int main(int argc, char* argv[]) {
                         std::string row = cam.photo_name + "  (" + std::to_string(cam.region_count) + " capas)";
                         if (ImGui::Selectable(row.c_str(), is_sel, ImGuiSelectableFlags_AllowDoubleClick)) {
                             state.selected_camera_idx = i;
+                            selected_photo = state.project.find_photo(cam.photo_id);
+                            selected_photo_group_id = cam.source_group_id;
                             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                                 state.center_mode = CenterViewMode::PhotoLayers2D;
+                                state.log("Abriendo Capas 2D de " + cam.photo_name);
                             }
                         }
                         ImGui::PopID();
@@ -1155,6 +1193,7 @@ int main(int argc, char* argv[]) {
                                         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                                             state.selected_camera_idx = i;
                                             state.center_mode = CenterViewMode::PhotoLayers2D;
+                                            state.log("Abriendo Capas 2D desde tira: " + cam.photo_name);
                                         }
                                     }
                                 }
@@ -1171,6 +1210,8 @@ int main(int argc, char* argv[]) {
                 ImGui::EndChild();
             } else {
                 if (ImGui::BeginChild("##ConsoleLogs", ImVec2(0.0f, 0.0f), false)) {
+                    ImGui::TextDisabled("Archivo de log: %s", current_log_file_path().string().c_str());
+                    ImGui::Separator();
                     for (const auto& line : state.console_logs) {
                         ImGui::TextUnformatted(line.c_str());
                     }
@@ -1357,5 +1398,6 @@ int main(int argc, char* argv[]) {
     SDL_GL_DeleteContext(gl_ctx);
     SDL_DestroyWindow(window);
     SDL_Quit();
+    shutdown_logging();
     return 0;
 }

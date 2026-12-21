@@ -1,5 +1,6 @@
 add_executable(observe_app
     src/main.cpp
+    src/logger.cpp
     src/file_dialogs.cpp
     src/asset_importers.cpp
     src/imgui_sdl2_bridge.cpp
