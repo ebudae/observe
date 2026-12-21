@@ -27,6 +27,14 @@ struct ImportedModelResult {
 
 [[nodiscard]] bool probe_photo_dimensions(const std::filesystem::path& file_path, int& out_w, int& out_h);
 
+// Saves/loads an indexed 8-bit grayscale PNG where pixel value = class label (0=Unassigned, 1..9=classes).
+bool save_class_mask_png(const observe::core::SemanticBitmapMask& mask,
+                         const std::filesystem::path& output_path,
+                         std::string* error_out = nullptr);
+bool load_class_mask_png(observe::core::SemanticBitmapMask& mask,
+                         const std::filesystem::path& input_path,
+                         std::string* error_out = nullptr);
+
 struct LoadedTexture {
     std::uint32_t gl_id = 0;
     int width = 0;

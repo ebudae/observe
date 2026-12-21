@@ -1,6 +1,7 @@
 #include "observe/core/project.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <set>
 #include <unordered_set>
@@ -35,6 +36,24 @@ double Photo::aspect_ratio() const noexcept {
         return 16.0 / 9.0;
     }
     return static_cast<double>(width) / static_cast<double>(height);
+}
+
+void Photo::ensure_bitmap_mask(int max_dim) {
+    if (!bitmap_mask.empty()) return;
+
+    int mw = width > 0 ? width : 640;
+    int mh = height > 0 ? height : 480;
+    const int cap = std::max(64, max_dim);
+    if (mw > cap || mh > cap) {
+        const double scale = static_cast<double>(cap) / static_cast<double>(std::max(mw, mh));
+        mw = std::max(1, static_cast<int>(std::round(static_cast<double>(mw) * scale)));
+        mh = std::max(1, static_cast<int>(std::round(static_cast<double>(mh) * scale)));
+    }
+
+    bitmap_mask.reset(mw, mh);
+    if (!regions.empty()) {
+        bitmap_mask.rasterize_regions(regions);
+    }
 }
 
 std::string_view to_string(GroupKind k) noexcept {

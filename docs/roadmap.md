@@ -27,8 +27,8 @@ Este roadmap organiza el desarrollo en versiones incrementales y tareas concreta
 
 ## `v0.3` · Editor 2D de Segmentación Semántica e Instancias con ID
 
-- [ ] **T-0301** Construir viewport 2D de fotografía con zoom/pan y superposición de capas semánticas con transparencia y colores por clase.
-- [ ] **T-0302** Implementar herramientas manuales de segmentación: polígono editable, pincel/goma sobre máscara raster y asignación rápida por atajos de teclado.
+- [x] **T-0301** Construir viewport 2D de fotografía con superposición de mapa de bits panóptico (`0 = Sin asignar`, `1..9 = Clases`, escalado `NEAREST`) y opacidad/visibilidad por capa.
+- [x] **T-0302** Implementar herramientas manuales de pintura bitmap: pincel continuo, goma (`0`), líneas, rectángulo, polígono relleno (scanline cóncavo/convexo), cubo de relleno, modo proteger pintado y Undo/Redo.
 - [ ] **T-0303** Implementar catálogo y gestor de `InstanceId` (crear, renombrar, filtrar, resaltar todas las fotos donde aparece un ID y vincular instancias entre grupos).
 - [ ] **T-0304** Añadir editor visual de la matriz de políticas semánticas a nivel de proyecto y sobrescritura por grupo.
 - [ ] **T-0305** Persistir máscaras raster eficientes (PNG indexado / RLE) junto a los polígonos vectoriales en la carpeta del proyecto.

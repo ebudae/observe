@@ -14,6 +14,8 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
 
 #include <algorithm>
 #include <cmath>
@@ -104,6 +106,44 @@ bool probe_photo_dimensions(const std::filesystem::path& file_path, int& out_w, 
         return true;
     }
     return false;
+}
+
+bool save_class_mask_png(const observe::core::SemanticBitmapMask& mask,
+                         const std::filesystem::path& output_path,
+                         std::string* error_out) {
+    if (mask.empty()) {
+        if (error_out) *error_out = "Bitmap mask is empty";
+        return false;
+    }
+    std::error_code ec;
+    if (output_path.has_parent_path()) {
+        std::filesystem::create_directories(output_path.parent_path(), ec);
+    }
+    const int ok = stbi_write_png(output_path.string().c_str(),
+                                  mask.width(),
+                                  mask.height(),
+                                  1,
+                                  mask.class_map().data(),
+                                  mask.width());
+    if (ok == 0) {
+        if (error_out) *error_out = "Failed to write PNG mask: " + output_path.string();
+        return false;
+    }
+    return true;
+}
+
+bool load_class_mask_png(observe::core::SemanticBitmapMask& mask,
+                         const std::filesystem::path& input_path,
+                         std::string* error_out) {
+    int w = 0, h = 0, comp = 0;
+    unsigned char* data = stbi_load(input_path.string().c_str(), &w, &h, &comp, 1);
+    if (!data) {
+        if (error_out) *error_out = "Failed to load PNG mask: " + input_path.string();
+        return false;
+    }
+    const bool ok = mask.load_class_buffer(w, h, data);
+    stbi_image_free(data);
+    return ok;
 }
 
 namespace {

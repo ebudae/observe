@@ -32,21 +32,26 @@ Este documento define las **invariantes no negociables** de **Observe**. Toda de
 - La fusión sigue siendo **no destructiva**: los grupos originales no se borran ni mutan, conservándose archivados para poder restaurarlos si se deshace la fusión.
 - El núcleo **debe rechazar** cualquier fusión que introduzca un ciclo en el grafo de grupos.
 
-## R-05 · Matriz de políticas semánticas obligatoria
+## R-05 · Matriz de políticas semánticas y mapa de bits panóptico
 
-Toda foto soporta segmentación por clases semánticas gobernadas por políticas configurables con los siguientes valores por defecto obligatorios:
+Toda foto soporta segmentación mediante un **mapa de bits panóptico indexado por píxel** (`class_map: uint8_t` + `instance_map: uint16_t` opcional), con `0 = Sin asignar` y `1..9` para las 9 clases semánticas:
+- **Escalado obligatorio `NEAREST`** (vecino más cercano): prohibido usar interpolación lineal sobre mapas de clases o instancias para no mezclar etiquetas.
+- Todas las herramientas manuales (pincel, goma `= 0`, líneas, rectángulos, polígonos, relleno) y las futuras salidas de IA (SAM 2 / segmentación semántica) escriben sobre el mismo mapa de bits (persistido como PNG indexado de 8 bits / RLE).
 
-| Clase | SfM intra-grupo | SfM entre grupos | En modelo 3D | En texturas | Reglas especiales |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `Sky` (Cielo) | No | No | No | No | Contribuye a fondo/entorno del cielo; excluido de geometría |
-| `Static` (Estáticos) | Sí (peso alto) | Sí (peso alto) | Sí (malla principal) | Sí | Base principal del cálculo y reconstrucción |
-| `Intermittent` (A veces sí / a veces no) | Sí (peso medio, misma sesión) | **No** | **No** | **No** | Puede ayudar a estimar poses dentro de una misma sesión, nunca contamina malla, texturas ni fusión entre sesiones |
-| `Dynamic` (En movimiento) | **No** | **No** | **No** | **No** | Excluido completamente de cálculo y reconstrucción |
-| `Person` (Personas) | **No** | **No** | **No** | **No** | Excluido completamente; clase diferenciada para detección IA y privacidad |
-| `Tree` (Árboles) | Bajo / Opcional | Bajo / Opcional | Sí (**capa separada**) | Sí (capa separada) | No debe degradar poses rígidas; reconstruible en malla/capa independiente |
-| `Ground` (Suelo) | Sí (peso alto) | Sí (peso alto) | Sí (malla principal) | Sí | Aporta restricción geométrica de plano base, eje vertical y escala |
-| `Identified` (Con ID) | Sí (ancla fuerte) | Sí (**ancla fuerte por ID**) | Sí (malla principal o **sub-malla aislada por ID**) | Sí | Requiere `InstanceId` para correspondencia inequívoca entre fotos y grupos |
-| `Repetitive` (Repetitivos) | **Restringido por prior/vecinos** | **Restringido por prior/ID** | Sí | Sí | Prohibido emparejar libremente por apariencia; requiere coherencia con prior de cámara o `InstanceId` |
+Valores por defecto obligatorios de la matriz de políticas configurables:
+
+| Valor | Clase | SfM intra-grupo | SfM entre grupos | En modelo 3D | En texturas | Reglas especiales |
+| :---: | :--- | :--- | :--- | :--- | :--- | :--- |
+| `0` | `Unassigned` (Sin asignar) | Configurable (fallback Estático) | Configurable | Configurable | Configurable | Píxel aún no etiquetado; goma de borrar escribe `0` |
+| `1` | `Sky` (Cielo) | No | No | No | No | Contribuye a fondo/entorno del cielo; excluido de geometría |
+| `2` | `Static` (Estáticos) | Sí (peso alto) | Sí (peso alto) | Sí (malla principal) | Sí | Base principal del cálculo y reconstrucción |
+| `3` | `Intermittent` (A veces sí / a veces no) | Sí (peso medio, misma sesión) | **No** | **No** | **No** | Puede ayudar a estimar poses dentro de una misma sesión, nunca contamina malla, texturas ni fusión entre sesiones |
+| `4` | `Dynamic` (En movimiento) | **No** | **No** | **No** | **No** | Excluido completamente de cálculo y reconstrucción |
+| `5` | `Person` (Personas) | **No** | **No** | **No** | **No** | Excluido completamente; clase diferenciada para detección IA y privacidad |
+| `6` | `Tree` (Árboles) | Bajo / Opcional | Bajo / Opcional | Sí (**capa separada**) | Sí (capa separada) | No debe degradar poses rígidas; reconstruible en malla/capa independiente |
+| `7` | `Ground` (Suelo) | Sí (peso alto) | Sí (peso alto) | Sí (malla principal) | Sí | Aporta restricción geométrica de plano base, eje vertical y escala |
+| `8` | `Identified` (Con ID) | Sí (ancla fuerte) | Sí (**ancla fuerte por ID**) | Sí (malla principal o **sub-malla aislada por ID**) | Sí | Requiere `InstanceId` (`instance_map > 0`) para correspondencia inequívoca entre fotos y grupos |
+| `9` | `Repetitive` (Repetitivos) | **Restringido por prior/vecinos** | **Restringido por prior/ID** | Sí | Sí | Prohibido emparejar libremente por apariencia; requiere coherencia con prior de cámara o `InstanceId` |
 
 ## R-06 · Convenciones matemáticas y espaciales
 

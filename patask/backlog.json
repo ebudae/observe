@@ -52,9 +52,9 @@
     },
     {
       "id": "R-05",
-      "title": "Matriz configurable de políticas semánticas",
+      "title": "Mapa de bits panóptico y matriz de políticas semánticas",
       "severity": "hard",
-      "rule": "Soportar Sky, Static, Intermittent, Dynamic, Person, Tree, Ground, Identified y Repetitive con reglas diferenciadas para SfM intra-grupo, SfM inter-grupo, malla, texturas, capas e IDs."
+      "rule": "Segmentación por píxel con class_map uint8 (0=Sin asignar, 1..9=clases) + instance_map uint16 y escalado estricto NEAREST; soporta pincel, goma, formas, polígonos e IA (SAM 2) gobernados por políticas configurables."
     },
     {
       "id": "R-06",

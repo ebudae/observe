@@ -62,13 +62,20 @@ erDiagram
 - `rotation_sigma_deg`: incertidumbre angular en grados
 - `reprojection_error_px`: error medio de reproyección (solo cuando `provenance == Computed`)
 
-### 2.4 `SemanticRegion`
-Representa una sección etiquetada dentro de una fotografía:
+### 2.4 `SemanticBitmapMask` (Mapa de bits panóptico) y `SemanticRegion`
+Cada foto dispone de un **mapa de bits semántico por píxel** (`SemanticBitmapMask`, almacenamiento principal para consulta `O(1)` en fotogrametría e IA) más regiones vectoriales opcionales (`SemanticRegion` que se rasterizan sobre el mapa):
+- `width`, `height`: resolución del mapa de bits (1:1 o proxy escalado siempre con `NEAREST`)
+- `class_map`: `std::vector<uint8_t>` (`width * height`) — `0 = Unassigned`, `1 = Sky`, `2 = Static`, `3 = Intermittent`, `4 = Dynamic`, `5 = Person`, `6 = Tree`, `7 = Ground`, `8 = Identified`, `9 = Repetitive`
+- `instance_map`: `std::vector<uint16_t>` (`width * height`) — `0 = sin ID`, `1..65535 = índice en instance_palette`
+- `instance_palette`: tabla `index -> InstanceId` del catálogo del proyecto
+- `class_mask_file_path`: ruta relativa a PNG indexado de 8 bits en la carpeta de máscaras del proyecto
+
+Regiones vectoriales auxiliares (`SemanticRegion`):
 - `id`: identificador único de la región
 - `semantic_class`: `Sky | Static | Intermittent | Dynamic | Person | Tree | Ground | Identified | Repetitive`
-- `instance_id`: `std::string` opcional (p. ej. `"statue-01"`, `"window-row-a-02"`)
-- `polygon_uv`: polígono cerrado en coordenadas normalizadas `[0..1] x [0..1]` (independiente de la resolución de miniatura/proxy)
-- `mask_file_path`: ruta opcional a máscara raster PNG/RLE de alta precisión (para pinceles o salidas SAM 2)
+- `instance_id`: `std::string` opcional (p. ej. `"statue-01"`, `"arch-north-02"`)
+- `polygon_uv`: polígono cerrado en coordenadas normalizadas `[0..1] x [0..1]`
+- `mask_file_path`: ruta opcional a máscara raster PNG/RLE
 - `provenance`: `Manual | AiSuggested | AiVerified | Computed`
 - `confidence`: `double` `[0.0, 1.0]`
 

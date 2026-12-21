@@ -1,5 +1,6 @@
 #pragma once
 
+#include "observe/core/bitmap_mask.hpp"
 #include "observe/core/environment.hpp"
 #include "observe/core/semantics.hpp"
 #include "observe/core/types.hpp"
@@ -26,6 +27,11 @@ struct Photo {
     std::optional<CameraPose> prior_pose;
     std::optional<CameraPose> computed_pose;
     std::vector<SemanticRegion> regions;
+    std::string class_mask_file_path; // Optional indexed 8-bit PNG label map (0=Unassigned, 1..9=classes)
+    SemanticBitmapMask bitmap_mask;   // In-memory panoptic bitmap mask (lazy initialized on demand)
+
+    // Ensures bitmap_mask is allocated (capped to max_dim preserving aspect) and initialized from regions if empty
+    void ensure_bitmap_mask(int max_dim = 1024);
 
     // Enforces Rule R-03: AI suggestions cannot overwrite Manual or AiVerified poses.
     bool set_prior_pose_safe(const CameraPose& pose);

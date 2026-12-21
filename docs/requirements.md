@@ -94,11 +94,13 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
 - **Vista en planta (mapa 2D superior)** para arrastrar, organizar y orientar rápidamente decenas o cientos de fotos antes de calcular.
 - Ajustar el radio de incertidumbre/confianza del prior (`position_sigma_m`, `rotation_sigma_deg`).
 
-### RF-05 · Editor 2D de segmentación semántica e IDs
-- Abrir cualquier foto en un editor 2D con zoom/pan.
-- Crear y editar regiones mediante polígonos y pinceles/máscaras, asignando una `SemanticClass`.
+### RF-05 · Editor 2D de segmentación por mapa de bits panóptico e IDs
+- Abrir cualquier foto en el panel central (**Capas de la Foto 2D**) con superposición de su mapa de bits semántico (`0 = Sin asignar`, `1..9 = Clases semánticas`) y canal opcional de `InstanceId` (`uint16`).
+- Herramientas manuales sobre el mismo mapa de bits: **Pincel** (tamaño ajustable), **Goma (`0 = Sin asignar`)**, **Líneas con grosor**, **Rectángulo relleno**, **Polígono relleno** (cóncavo/convexo) y **Relleno (cubo de pintura)**.
+- Modo **"Proteger píxeles ya pintados"** para pintar fondos/cielo sin pisar objetos ya segmentados, además de **Deshacer/Rehacer (`Ctrl+Z`/`Ctrl+Y`)** y consulta en tiempo real de la capa e ID bajo el cursor.
 - Crear, buscar y asignar `InstanceId` desde el catálogo del proyecto (con código de color consistente en todas las fotos y en el visor 3D).
 - Editar la matriz de políticas semánticas del proyecto o sobrescribirla por grupo.
+- Persistir el mapa de clases como PNG indexado de 8 bits (y metadatos/instancias junto al proyecto) usando siempre escalado `NEAREST`.
 
 ### RF-06 · Pipeline modular de fotogrametría
 - Arquitectura por etapas desacopladas con contratos explícitos:

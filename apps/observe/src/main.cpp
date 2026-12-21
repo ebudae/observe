@@ -1026,7 +1026,31 @@ int main(int argc, char* argv[]) {
                     ImGui::Separator();
 
                     if (selected_photo) {
-                        ImGui::Text("Regiones en %s (%zu)", selected_photo->name.c_str(), selected_photo->regions.size());
+                        if (!selected_photo->bitmap_mask.empty()) {
+                            const auto counts = selected_photo->bitmap_mask.count_pixels_by_label();
+                            const double total_px = static_cast<double>(selected_photo->bitmap_mask.width()) *
+                                                    static_cast<double>(selected_photo->bitmap_mask.height());
+                            ImGui::Text("Mapa de bits (%dx%d)",
+                                        selected_photo->bitmap_mask.width(), selected_photo->bitmap_mask.height());
+                            if (total_px > 0.0) {
+                                ImGui::TextDisabled("  0: Sin asignar - %.1f%%", (static_cast<double>(counts[0]) * 100.0) / total_px);
+                                for (std::size_t cidx = 0; cidx < kSemanticClassCount; ++cidx) {
+                                    if (counts[cidx + 1] == 0) continue;
+                                    const auto cls = static_cast<SemanticClass>(cidx);
+                                    const glm::vec3 col = default_color_for(cls);
+                                    ImGui::PushID(static_cast<int>(100 + cidx));
+                                    ImGui::ColorButton("##bmcol", ImVec4(col.r, col.g, col.b, 1.0f),
+                                                       ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker, ImVec2(11.0f, 11.0f));
+                                    ImGui::SameLine();
+                                    ImGui::Text("%zu: %s (%.1f%%)", cidx + 1, semantic_label_es(cls),
+                                                (static_cast<double>(counts[cidx + 1]) * 100.0) / total_px);
+                                    ImGui::PopID();
+                                }
+                            }
+                            ImGui::Separator();
+                        }
+
+                        ImGui::Text("Regiones vectoriales (%zu)", selected_photo->regions.size());
                         int erase_idx = -1;
                         for (std::size_t r = 0; r < selected_photo->regions.size(); ++r) {
                             auto& reg = selected_photo->regions[r];
@@ -1391,6 +1415,7 @@ int main(int argc, char* argv[]) {
         SDL_GL_SwapWindow(window);
     }
 
+    state.layer_editor.release_gpu_resources();
     state.tex_cache.clear();
     imgui_bridge.shutdown();
     ImGui::DestroyContext();

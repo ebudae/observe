@@ -385,6 +385,66 @@ void test_additive_chunks_and_camera_profiles() {
     CHECK(north->environment.chunks[1].state == ChunkState::Locked);
 }
 
+void test_panoptic_bitmap_mask() {
+    // 1. Label encoding (0 = Unassigned, 1..9 = Sky..Repetitive)
+    CHECK(!decode_semantic_label(kUnassignedLabel).has_value());
+    CHECK(encode_semantic_label(SemanticClass::Sky) == 1);
+    CHECK(encode_semantic_label(SemanticClass::Repetitive) == 9);
+    CHECK(decode_semantic_label(8) == SemanticClass::Identified);
+
+    SemanticBitmapMask mask(64, 64);
+    CHECK(mask.label_at(10, 10) == kUnassignedLabel);
+
+    // 2. Paint rectangle with Identified + InstanceId
+    const std::uint16_t statue_idx = mask.intern_instance_id("statue-01");
+    CHECK(statue_idx == 1);
+    mask.push_undo_snapshot();
+    mask.paint_rect(10, 10, 25, 25, encode_semantic_label(SemanticClass::Identified), statue_idx, false);
+    CHECK(mask.label_at(15, 15) == encode_semantic_label(SemanticClass::Identified));
+    CHECK(mask.instance_id_for_index(mask.instance_index_at(15, 15)) == "statue-01");
+
+    // 3. Protect already assigned pixels when painting Sky over the same area
+    mask.push_undo_snapshot();
+    mask.paint_rect(0, 0, 30, 30, encode_semantic_label(SemanticClass::Sky), 0, true);
+    CHECK(mask.label_at(5, 5) == encode_semantic_label(SemanticClass::Sky));
+    CHECK(mask.label_at(15, 15) == encode_semantic_label(SemanticClass::Identified)); // Protected!
+
+    // 4. Eraser (label 0) ALWAYS erases even when protect_assigned = true
+    mask.push_undo_snapshot();
+    mask.paint_disc(15.0f, 15.0f, 3.0f, kUnassignedLabel, 0, true);
+    CHECK(mask.label_at(15, 15) == kUnassignedLabel);
+    CHECK(mask.instance_index_at(15, 15) == 0);
+
+    // 5. Undo & Redo
+    CHECK(mask.undo());
+    CHECK(mask.label_at(15, 15) == encode_semantic_label(SemanticClass::Identified));
+    CHECK(mask.redo());
+    CHECK(mask.label_at(15, 15) == kUnassignedLabel);
+
+    // 6. Concave/convex polygon scanline fill + Repetitive with disambiguating InstanceId
+    const std::uint16_t arch_idx = mask.intern_instance_id("arch-north-02");
+    mask.paint_polygon_uv({{0.5f, 0.5f}, {0.9f, 0.5f}, {0.9f, 0.9f}, {0.5f, 0.9f}},
+                          encode_semantic_label(SemanticClass::Repetitive), arch_idx, false);
+    CHECK(mask.class_at_uv(0.7f, 0.7f) == SemanticClass::Repetitive);
+    CHECK(mask.instance_id_at_uv(0.7f, 0.7f) == "arch-north-02");
+
+    // 7. Flood fill on unassigned corner
+    const std::size_t filled = mask.flood_fill(60, 2, encode_semantic_label(SemanticClass::Ground), 0);
+    CHECK(filled > 100);
+    CHECK(mask.label_at(60, 2) == encode_semantic_label(SemanticClass::Ground));
+
+    // 8. Demo photo auto-rasterization into bitmap mask
+    Project proj = create_demo_project();
+    Photo* ph = proj.find_photo("photo-n01");
+    CHECK(ph != nullptr);
+    ph->ensure_bitmap_mask(256);
+    CHECK(!ph->bitmap_mask.empty());
+    CHECK(ph->bitmap_mask.class_at_uv(0.50f, 0.10f) == SemanticClass::Sky);
+    CHECK(ph->bitmap_mask.class_at_uv(0.50f, 0.50f) == SemanticClass::Identified);
+    CHECK(ph->bitmap_mask.instance_id_at_uv(0.50f, 0.50f) == "statue-01");
+    CHECK(ph->bitmap_mask.class_at_uv(0.50f, 0.90f) == SemanticClass::Ground);
+}
+
 } // namespace
 
 int main() {
@@ -396,6 +456,7 @@ int main() {
     test_json_serialization_roundtrip();
     test_pipeline_validation_stage();
     test_additive_chunks_and_camera_profiles();
+    test_panoptic_bitmap_mask();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All Observe core tests passed!\n";
