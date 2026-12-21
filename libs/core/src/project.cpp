@@ -38,6 +38,22 @@ double Photo::aspect_ratio() const noexcept {
     return static_cast<double>(width) / static_cast<double>(height);
 }
 
+std::string_view to_string(MaskReviewState s) noexcept {
+    switch (s) {
+        case MaskReviewState::Untouched: return "Untouched";
+        case MaskReviewState::InProgress: return "InProgress";
+        case MaskReviewState::Reviewed: return "Reviewed";
+    }
+    return "Untouched";
+}
+
+std::optional<MaskReviewState> mask_review_state_from_string(std::string_view s) noexcept {
+    if (s == "Untouched") return MaskReviewState::Untouched;
+    if (s == "InProgress") return MaskReviewState::InProgress;
+    if (s == "Reviewed") return MaskReviewState::Reviewed;
+    return std::nullopt;
+}
+
 void Photo::ensure_bitmap_mask(int max_dim) {
     if (!bitmap_mask.empty()) return;
 
@@ -54,6 +70,34 @@ void Photo::ensure_bitmap_mask(int max_dim) {
     if (!regions.empty()) {
         bitmap_mask.rasterize_regions(regions);
     }
+    sync_mask_summary();
+}
+
+void Photo::sync_mask_summary() {
+    std::uint16_t bits = 0;
+    std::set<std::string> ids;
+    for (const auto& reg : regions) {
+        const auto idx = static_cast<std::size_t>(reg.semantic_class);
+        if (idx < kSemanticClassCount) {
+            bits = static_cast<std::uint16_t>(bits | (1u << idx));
+        }
+        if (!reg.instance_id.empty()) {
+            ids.insert(reg.instance_id);
+        }
+    }
+    if (!bitmap_mask.empty()) {
+        const auto counts = bitmap_mask.count_pixels_by_label();
+        for (std::size_t c = 0; c < kSemanticClassCount; ++c) {
+            if (counts[c + 1] > 0) {
+                bits = static_cast<std::uint16_t>(bits | (1u << c));
+            }
+        }
+        for (const auto& inst_id : bitmap_mask.active_instance_ids()) {
+            ids.insert(inst_id);
+        }
+    }
+    mask_class_bitmask = bits;
+    mask_instance_ids.assign(ids.begin(), ids.end());
 }
 
 std::string_view to_string(ProxyGuideShape s) noexcept {
@@ -174,9 +218,15 @@ CameraProfile& Project::find_or_create_camera_profile_from_exif(const ExifMetada
         ? exif.focal_length_35mm_eq
         : (exif.focal_length_mm > 0.5 ? exif.focal_length_mm : 26.0);
 
-    // Reuse existing shared profile if same camera name, focal length (~0.5mm tolerance), and aspect/dimensions
+    // Reuse existing shared profile if same camera name, focal length (~0.5mm tolerance), AND same dimensions/orientation
     for (auto& cp : camera_profiles) {
-        if (cp.make_model == cam_name && std::abs(cp.focal_mm - focal_key) < 0.5) {
+        const bool same_dims = (cp.ref_width == 0 && cp.ref_height == 0) ||
+                               (cp.ref_width == image_w && cp.ref_height == image_h);
+        if (cp.make_model == cam_name && std::abs(cp.focal_mm - focal_key) < 0.5 && same_dims) {
+            if (cp.ref_width == 0 && image_w > 0 && image_h > 0) {
+                cp.ref_width = image_w;
+                cp.ref_height = image_h;
+            }
             return cp;
         }
     }
@@ -186,6 +236,8 @@ CameraProfile& Project::find_or_create_camera_profile_from_exif(const ExifMetada
     cp.make_model = cam_name;
     cp.focal_mm = focal_key;
     cp.sensor_width_mm = 36.0;
+    cp.ref_width = image_w;
+    cp.ref_height = image_h;
     cp.intrinsics = exif.estimate_intrinsics(image_w, image_h);
     cp.shared_calibration = true;
     camera_profiles.push_back(std::move(cp));
@@ -244,6 +296,15 @@ SemanticClassPolicy Project::effective_policy(std::string_view group_id, Semanti
     return policy_matrix.policy_for(cls);
 }
 
+SemanticClass Project::effective_default_class(std::string_view group_id) const noexcept {
+    if (const Group* g = find_group(group_id)) {
+        if (g->default_unassigned_class_override.has_value()) {
+            return *g->default_unassigned_class_override;
+        }
+    }
+    return default_unassigned_class;
+}
+
 namespace {
 
 bool can_reach_group(const Project& project,
@@ -284,6 +345,14 @@ void collect_instance_ids_recursive(const Project& project,
                 for (const auto& reg : p->regions) {
                     if (!reg.instance_id.empty()) {
                         out_ids.insert(reg.instance_id);
+                    }
+                }
+                for (const auto& mid : p->mask_instance_ids) {
+                    if (!mid.empty()) out_ids.insert(mid);
+                }
+                if (!p->bitmap_mask.empty()) {
+                    for (const auto& bid : p->bitmap_mask.active_instance_ids()) {
+                        out_ids.insert(bid);
                     }
                 }
             }
@@ -354,6 +423,16 @@ bool resolve_recursive(const Project& project,
             for (const auto& reg : photo->regions) {
                 if (!reg.instance_id.empty()) {
                     instance_to_groups[reg.instance_id].insert(g->id);
+                }
+            }
+            for (const auto& mid : photo->mask_instance_ids) {
+                if (!mid.empty()) {
+                    instance_to_groups[mid].insert(g->id);
+                }
+            }
+            if (!photo->bitmap_mask.empty()) {
+                for (const auto& bid : photo->bitmap_mask.active_instance_ids()) {
+                    instance_to_groups[bid].insert(g->id);
                 }
             }
 
@@ -534,7 +613,7 @@ std::vector<std::string> Project::pending_additive_photos(std::string_view group
     if (!g) return pending;
     for (const auto& pid : g->photo_ids) {
         if (const Photo* p = find_photo(pid)) {
-            if (!p->integrated_in_model) {
+            if (!p->integrated_in_model && !p->excluded_blurry) {
                 pending.push_back(p->id);
             }
         }
@@ -587,11 +666,31 @@ std::vector<std::string> Project::find_photos_with_instance(std::string_view ins
     if (instance_id.empty()) return result;
 
     for (const auto& p : photos) {
+        bool found = false;
         for (const auto& reg : p.regions) {
             if (reg.instance_id == instance_id) {
-                result.push_back(p.id);
+                found = true;
                 break;
             }
+        }
+        if (!found) {
+            for (const auto& mid : p.mask_instance_ids) {
+                if (mid == instance_id) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found && !p.bitmap_mask.empty()) {
+            for (const auto& bid : p.bitmap_mask.active_instance_ids()) {
+                if (bid == instance_id) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (found) {
+            result.push_back(p.id);
         }
     }
     return result;

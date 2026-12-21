@@ -1,5 +1,6 @@
 #include "observe/core/demo_project.hpp"
 #include "observe/core/exif_reader.hpp"
+#include "observe/core/path_utf8.hpp"
 #include "observe/core/pipeline.hpp"
 #include "observe/core/project.hpp"
 #include "observe/core/semantics.hpp"
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -605,6 +607,146 @@ void test_proxy_guide_objects_and_roundtrip() {
     CHECK(approx(parsed_north->environment.guide_objects[0].tolerance_m, 0.05));
 }
 
+void test_qa_regressions_exif_json_unicode_and_default_class() {
+    // 1. EXIF uint32_t overflow regression (must never crash with 0xC0000005)
+    {
+        // Case A: ifd0_offset = 0xFFFFFFFF
+        const std::vector<std::uint8_t> bad_ifd = {
+            0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x12, 'E', 'x', 'i', 'f', 0x00, 0x00,
+            'I', 'I', 0x2A, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xD9
+        };
+        const auto m1 = parse_jpeg_exif_bytes(bad_ifd.data(), bad_ifd.size());
+        CHECK(m1.found);
+        CHECK(m1.model.empty());
+
+        // Case B: ASCII tag offset = 0xFFFFFFFC, count = 8 -> previously wrapped uint32_t to 4
+        const std::vector<std::uint8_t> bad_tag = {
+            0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0x00, 0x00,
+            'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x01, 0x00,
+            0x10, 0x01, 0x02, 0x00, 0x08, 0x00, 0x00, 0x00, 0xFC, 0xFF, 0xFF, 0xFF,
+            0x00, 0x00, 0x00, 0x00, 0xFF, 0xD9
+        };
+        const auto m2 = parse_jpeg_exif_bytes(bad_tag.data(), bad_tag.size());
+        CHECK(m2.found);
+        CHECK(m2.model.empty());
+
+        // 1x1 and 2x2 images must return -1.0 (indeterminate, NOT false-positive blurry 0.0)
+        std::uint8_t px4[4] = {10, 20, 30, 40};
+        CHECK(compute_laplacian_variance(px4, 2, 2) < 0.0);
+    }
+
+    // 2. Corrupt JSON root, bad array element types, zero quaternion -> no crash, no NaN
+    {
+        std::string err;
+        const auto arr_root = deserialize_project_from_json("[1, 2, 3]", &err);
+        CHECK(!arr_root.has_value());
+        CHECK(err.find("object") != std::string::npos);
+
+        const std::string bad_types = R"({
+            "name": "Degenerate",
+            "photos": [{
+                "id": "p1", "name": "p1.jpg", "width": 0, "height": 0,
+                "prior_pose": { "position": ["bad", null, true], "orientation": [0, 0, 0, 0] },
+                "regions": [{ "id": "r1", "semantic_class": "Static", "polygon_uv": [["x", "y"], [0.1, 0.2]] }]
+            }],
+            "groups": [{
+                "id": "g1", "name": "G1", "photo_ids": ["p1"],
+                "environment": { "chunks": [{ "id": "c1", "grid_coord": ["a", "b", "c"] }] },
+                "models": [{ "id": "m1", "preview_vertices": [[null, 1, 2]] }]
+            }]
+        })";
+        const auto parsed = deserialize_project_from_json(bad_types, &err);
+        CHECK(parsed.has_value());
+        const Photo* p1 = parsed->find_photo("p1");
+        CHECK(p1 != nullptr && p1->prior_pose.has_value());
+        CHECK(std::isfinite(p1->prior_pose->orientation.w) && approx(p1->prior_pose->orientation.w, 1.0));
+        // Re-serializing must produce valid parseable JSON (no NaN)
+        const std::string rejson = serialize_project_to_json(*parsed);
+        CHECK(deserialize_project_from_json(rejson).has_value());
+    }
+
+    // 3. Excluded blurry photos filtered in SemanticValidationStage & pending_additive_photos
+    {
+        Project proj = create_demo_project();
+        Photo* n1 = proj.find_photo("photo-n01");
+        CHECK(n1 != nullptr);
+        n1->excluded_blurry = true;
+        n1->integrated_in_model = false;
+
+        const auto pending = proj.pending_additive_photos("grp-north");
+        for (const auto& pid : pending) {
+            CHECK(pid != "photo-n01");
+        }
+
+        PipelineContext ctx;
+        ctx.project = &proj;
+        ctx.target_group_id = "grp-north";
+        SemanticValidationStage stage;
+        const auto sr = stage.execute(ctx, nullptr);
+        CHECK(sr.success);
+        CHECK(ctx.excluded_blurry_photos == 1);
+    }
+
+    // 4. Portrait vs Landscape CameraProfile separation
+    {
+        Project proj;
+        ExifMetadata exif;
+        exif.found = true;
+        exif.model = "PhoneCam";
+        exif.focal_length_35mm_eq = 26.0;
+        const std::string land_id = proj.find_or_create_camera_profile_from_exif(exif, 4000, 3000).id;
+        const std::string port_id = proj.find_or_create_camera_profile_from_exif(exif, 3000, 4000).id;
+        CHECK(land_id != port_id);
+        CHECK(proj.camera_profiles.size() == 2);
+    }
+
+    // 5. Default base class (0 -> Static), fill_all, NaN-safe polygon, & bitmap InstanceId discovery
+    {
+        CHECK(resolve_semantic_label(kUnassignedLabel, SemanticClass::Static) == SemanticClass::Static);
+        CHECK(resolve_semantic_label(kUnassignedLabel, SemanticClass::Ground) == SemanticClass::Ground);
+        CHECK(resolve_semantic_label(encode_semantic_label(SemanticClass::Reflective), SemanticClass::Static) == SemanticClass::Reflective);
+
+        Project proj;
+        proj.default_unassigned_class = SemanticClass::Static;
+        Photo ph;
+        ph.id = "p-mask";
+        ph.name = "p.jpg";
+        ph.width = 64;
+        ph.height = 64;
+        ph.ensure_bitmap_mask(64);
+        const std::uint16_t desk_idx = ph.bitmap_mask.intern_instance_id("mesa-pc");
+        ph.bitmap_mask.fill_all(encode_semantic_label(SemanticClass::Identified), desk_idx, false);
+        // NaN polygon must be ignored without crashing std::sort
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        ph.bitmap_mask.paint_polygon_uv({{qnan, 0.1f}, {0.5f, 0.5f}, {0.1f, 0.9f}}, encode_semantic_label(SemanticClass::Sky), 0, false);
+        ph.sync_mask_summary();
+        ph.mask_review_state = MaskReviewState::Reviewed;
+        proj.photos.push_back(std::move(ph));
+
+        const auto found = proj.find_photos_with_instance("mesa-pc");
+        CHECK(found.size() == 1 && found[0] == "p-mask");
+
+        // UTF-8 accented file path save/load round-trip
+        std::error_code ec;
+        const auto tmp_dir = std::filesystem::temp_directory_path(ec);
+        if (!ec && !tmp_dir.empty()) {
+            const auto unicode_path = tmp_dir / path_from_utf8("observe_test_cañón_ñ_áé.observe.json");
+            std::string save_err, load_err;
+            CHECK(save_project_file(proj, unicode_path, &save_err));
+            const auto loaded = load_project_file(unicode_path, &load_err);
+            CHECK(loaded.has_value());
+            if (loaded) {
+                CHECK(loaded->default_unassigned_class == SemanticClass::Static);
+                CHECK(loaded->find_photos_with_instance("mesa-pc").size() == 1);
+                const Photo* lp = loaded->find_photo("p-mask");
+                CHECK(lp != nullptr && lp->mask_review_state == MaskReviewState::Reviewed);
+            }
+            std::filesystem::remove(unicode_path, ec);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -619,6 +761,7 @@ int main() {
     test_panoptic_bitmap_mask();
     test_structural_constraints_and_exif();
     test_proxy_guide_objects_and_roundtrip();
+    test_qa_regressions_exif_json_unicode_and_default_class();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All Observe core tests passed!\n";

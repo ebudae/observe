@@ -36,6 +36,30 @@ bool SemanticBitmapMask::load_class_buffer(int width, int height, const std::uin
     return true;
 }
 
+bool SemanticBitmapMask::load_instance_buffer(int width,
+                                              int height,
+                                              const std::uint16_t* indices,
+                                              const std::vector<std::string>& palette) {
+    if (width != width_ || height != height_ || !indices || empty()) {
+        return false;
+    }
+    instance_palette_.clear();
+    if (palette.empty() || !palette[0].empty()) {
+        instance_palette_.push_back("");
+    }
+    for (const auto& s : palette) {
+        if (instance_palette_.size() == 1 && s.empty()) continue;
+        instance_palette_.push_back(s);
+    }
+    const std::size_t count = static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_);
+    const std::uint16_t max_idx = static_cast<std::uint16_t>(instance_palette_.size() - 1);
+    for (std::size_t i = 0; i < count; ++i) {
+        instance_map_[i] = (indices[i] <= max_idx && class_map_[i] != kUnassignedLabel) ? indices[i] : 0;
+    }
+    ++revision_;
+    return true;
+}
+
 std::uint16_t SemanticBitmapMask::intern_instance_id(std::string_view instance_id) {
     if (instance_id.empty()) {
         return 0;
@@ -139,6 +163,21 @@ void SemanticBitmapMask::clear_all() {
     ++revision_;
 }
 
+void SemanticBitmapMask::fill_all(std::uint8_t label, std::uint16_t instance_idx, bool protect_assigned) {
+    if (empty()) return;
+    push_undo_snapshot();
+    const std::uint16_t final_inst = (label == kUnassignedLabel) ? 0 : instance_idx;
+    const std::size_t count = class_map_.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (protect_assigned && label != kUnassignedLabel && class_map_[i] != kUnassignedLabel) {
+            continue;
+        }
+        class_map_[i] = label;
+        instance_map_[i] = final_inst;
+    }
+    ++revision_;
+}
+
 void SemanticBitmapMask::paint_disc(float cx, float cy, float radius_px,
                                     std::uint8_t label, std::uint16_t instance_idx, bool protect_assigned) {
     if (empty()) return;
@@ -203,6 +242,7 @@ void SemanticBitmapMask::paint_polygon_uv(const std::vector<glm::vec2>& polygon_
     float min_y = static_cast<float>(height_);
     float max_y = 0.0f;
     for (const auto& uv : polygon_uv) {
+        if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return;
         const float px = uv.x * static_cast<float>(width_);
         const float py = uv.y * static_cast<float>(height_);
         pts.emplace_back(px, py);
@@ -332,6 +372,25 @@ std::array<std::size_t, kSemanticClassCount + 1> SemanticBitmapMask::count_pixel
         }
     }
     return counts;
+}
+
+std::vector<std::string> SemanticBitmapMask::active_instance_ids() const {
+    std::vector<bool> used(instance_palette_.size(), false);
+    const std::size_t count = std::min(class_map_.size(), instance_map_.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        if (class_map_[i] == kUnassignedLabel) continue;
+        const std::uint16_t idx = instance_map_[i];
+        if (idx > 0 && idx < used.size()) {
+            used[idx] = true;
+        }
+    }
+    std::vector<std::string> out;
+    for (std::size_t i = 1; i < used.size(); ++i) {
+        if (used[i] && !instance_palette_[i].empty()) {
+            out.push_back(instance_palette_[i]);
+        }
+    }
+    return out;
 }
 
 } // namespace observe::core

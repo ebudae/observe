@@ -12,9 +12,9 @@
 namespace observe::core {
 
 // Pixel label encoding for Panoptic Semantic Bitmap Masks (Brain Rule R-05):
-//   0 = Unassigned (empty / eraser value)
+//   0 = Unassigned (falls back to Project/Group default_unassigned_class, e.g. Static)
 //   1 = Sky, 2 = Static, 3 = Intermittent, 4 = Dynamic, 5 = Person,
-//   6 = Tree, 7 = Ground, 8 = Identified, 9 = Repetitive
+//   6 = Tree, 7 = Ground, 8 = Identified, 9 = Repetitive, 10 = Reflective
 constexpr std::uint8_t kUnassignedLabel = 0;
 
 [[nodiscard]] constexpr std::uint8_t encode_semantic_label(SemanticClass cls) noexcept {
@@ -30,6 +30,15 @@ constexpr std::uint8_t kUnassignedLabel = 0;
         return std::nullopt;
     }
     return static_cast<SemanticClass>(idx);
+}
+
+// Resolves a raw pixel label (0..10), mapping 0 (Unassigned) to the configured default base class.
+[[nodiscard]] constexpr SemanticClass resolve_semantic_label(std::uint8_t label,
+                                                             SemanticClass fallback = SemanticClass::Static) noexcept {
+    if (const auto decoded = decode_semantic_label(label)) {
+        return *decoded;
+    }
+    return fallback;
 }
 
 struct MaskSnapshot {
@@ -56,6 +65,10 @@ public:
 
     // Direct load from raw 8-bit class buffer (e.g., PNG grayscale label image)
     bool load_class_buffer(int width, int height, const std::uint8_t* data);
+    // Load panoptic instance index buffer + palette matching current mask dimensions
+    bool load_instance_buffer(int width, int height,
+                              const std::uint16_t* indices,
+                              const std::vector<std::string>& palette);
 
     // Instance palette management (0 = no instance, 1..65535 = interned InstanceId)
     [[nodiscard]] std::uint16_t intern_instance_id(std::string_view instance_id);
@@ -76,6 +89,7 @@ public:
 
     // Raster painting tools (label == 0 erases to Unassigned; protect_assigned skips non-zero pixels when painting)
     void clear_all();
+    void fill_all(std::uint8_t label, std::uint16_t instance_idx, bool protect_assigned = false);
     void paint_disc(float cx, float cy, float radius_px,
                     std::uint8_t label, std::uint16_t instance_idx, bool protect_assigned);
     void paint_stroke(float x0, float y0, float x1, float y1, float radius_px,
@@ -90,8 +104,10 @@ public:
     // Rasterize legacy/vector SemanticRegions into this bitmap mask
     void rasterize_regions(const std::vector<SemanticRegion>& regions);
 
-    // Returns counts for labels 0..9 (index 0 = Unassigned, 1..9 = classes)
+    // Returns counts for labels 0..10 (index 0 = Unassigned, 1..10 = classes)
     [[nodiscard]] std::array<std::size_t, kSemanticClassCount + 1> count_pixels_by_label() const noexcept;
+    // Returns unique active InstanceIds currently present in instance_map_
+    [[nodiscard]] std::vector<std::string> active_instance_ids() const;
 
 private:
     void write_pixel(int x, int y, std::uint8_t label, std::uint16_t instance_idx, bool protect_assigned) noexcept;

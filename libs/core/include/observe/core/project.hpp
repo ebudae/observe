@@ -14,6 +14,15 @@
 
 namespace observe::core {
 
+enum class MaskReviewState {
+    Untouched,
+    InProgress,
+    Reviewed
+};
+
+[[nodiscard]] std::string_view to_string(MaskReviewState s) noexcept;
+[[nodiscard]] std::optional<MaskReviewState> mask_review_state_from_string(std::string_view s) noexcept;
+
 struct Photo {
     std::string id;
     std::string name;
@@ -31,11 +40,17 @@ struct Photo {
     std::optional<CameraPose> computed_pose;
     std::vector<SemanticRegion> regions;
     std::vector<StructuralConstraint> structural_constraints; // Vertical/horizontal lines & flat/zero-roughness faces
-    std::string class_mask_file_path; // Optional indexed 8-bit PNG label map (0=Unassigned, 1..9=classes)
+    std::string class_mask_file_path; // Optional indexed 8-bit PNG label map (0=Base/Unassigned, 1..10=classes)
+    MaskReviewState mask_review_state = MaskReviewState::Untouched;
+    std::uint16_t mask_class_bitmask = 0; // Bit i = SemanticClass(i) present in mask/regions
+    std::vector<std::string> mask_instance_ids; // Cached InstanceIds painted in bitmap_mask
+    bool mask_dirty = false;          // Transient flag: bitmap_mask modified since last PNG save
     SemanticBitmapMask bitmap_mask;   // In-memory panoptic bitmap mask (lazy initialized on demand)
 
     // Ensures bitmap_mask is allocated (capped to max_dim preserving aspect) and initialized from regions if empty
     void ensure_bitmap_mask(int max_dim = 1024);
+    // Updates lightweight mask_class_bitmask & mask_instance_ids summary from bitmap_mask + regions
+    void sync_mask_summary();
 
     // Enforces Rule R-03: AI suggestions cannot overwrite Manual or AiVerified poses.
     bool set_prior_pose_safe(const CameraPose& pose);
@@ -93,6 +108,7 @@ struct Group {
 
     // Optional group-level overrides over the project policy matrix
     std::map<SemanticClass, SemanticClassPolicy> policy_overrides;
+    std::optional<SemanticClass> default_unassigned_class_override;
 
     // Reconstructed visual results for this group
     Environment environment;
@@ -149,6 +165,7 @@ struct Project {
     std::string root_directory;
 
     SemanticPolicyMatrix policy_matrix = SemanticPolicyMatrix::make_default();
+    SemanticClass default_unassigned_class = SemanticClass::Static; // Fallback semantic class for label 0 (Rule R-05)
     std::vector<CameraProfile> camera_profiles;
     std::vector<InstanceDefinition> instances;
     std::vector<Photo> photos;
@@ -169,6 +186,7 @@ struct Project {
     [[nodiscard]] const InstanceDefinition* find_instance(std::string_view instance_id) const;
 
     [[nodiscard]] SemanticClassPolicy effective_policy(std::string_view group_id, SemanticClass cls) const;
+    [[nodiscard]] SemanticClass effective_default_class(std::string_view group_id) const noexcept;
 
     // Non-destructive group merge operations (Rule R-04)
     [[nodiscard]] bool would_create_cycle(std::string_view parent_group_id,

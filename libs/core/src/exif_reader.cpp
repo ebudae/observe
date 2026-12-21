@@ -42,19 +42,19 @@ std::string trim_ascii(std::string s) {
 std::string read_ascii_tag(const std::uint8_t* tiff, std::size_t tiff_len,
                            std::uint32_t count, const std::uint8_t* value_field, bool le) {
     if (count == 0) return {};
-    const std::uint32_t capped = std::min<std::uint32_t>(count, 128u);
+    const std::size_t capped = std::min<std::size_t>(count, 128u);
     if (count <= 4) {
         return trim_ascii(std::string(reinterpret_cast<const char*>(value_field), capped));
     }
-    const std::uint32_t offset = read_u32(value_field, le);
-    if (offset + capped > tiff_len) return {};
+    const std::size_t offset = static_cast<std::size_t>(read_u32(value_field, le));
+    if (offset > tiff_len || capped > tiff_len - offset) return {};
     return trim_ascii(std::string(reinterpret_cast<const char*>(tiff + offset), capped));
 }
 
 double read_rational_tag(const std::uint8_t* tiff, std::size_t tiff_len,
                          const std::uint8_t* value_field, bool le) {
-    const std::uint32_t offset = read_u32(value_field, le);
-    if (offset + 8 > tiff_len) return 0.0;
+    const std::size_t offset = static_cast<std::size_t>(read_u32(value_field, le));
+    if (offset > tiff_len || 8u > tiff_len - offset) return 0.0;
     const std::uint32_t num = read_u32(tiff + offset, le);
     const std::uint32_t den = read_u32(tiff + offset + 4, le);
     if (den == 0) return 0.0;
@@ -64,12 +64,13 @@ double read_rational_tag(const std::uint8_t* tiff, std::size_t tiff_len,
 void parse_ifd(const std::uint8_t* tiff, std::size_t tiff_len,
                std::uint32_t ifd_offset, bool le,
                ExifMetadata& out, std::uint32_t* exif_subifd_offset_out) {
-    if (ifd_offset + 2 > tiff_len) return;
-    const std::uint16_t num_entries = read_u16(tiff + ifd_offset, le);
-    std::size_t pos = static_cast<std::size_t>(ifd_offset) + 2;
+    const std::size_t base = static_cast<std::size_t>(ifd_offset);
+    if (base > tiff_len || 2u > tiff_len - base) return;
+    const std::uint16_t num_entries = read_u16(tiff + base, le);
+    std::size_t pos = base + 2u;
 
     for (std::uint16_t i = 0; i < num_entries; ++i) {
-        if (pos + 12 > tiff_len) break;
+        if (pos > tiff_len || 12u > tiff_len - pos) break;
         const std::uint16_t tag = read_u16(tiff + pos, le);
         const std::uint16_t type = read_u16(tiff + pos + 2, le);
         const std::uint32_t count = read_u32(tiff + pos + 4, le);
@@ -194,7 +195,7 @@ ExifMetadata read_jpeg_exif_file(const std::filesystem::path& file_path) {
 }
 
 double compute_laplacian_variance(const std::uint8_t* gray, int width, int height) noexcept {
-    if (!gray || width < 3 || height < 3) return 0.0;
+    if (!gray || width < 3 || height < 3) return -1.0;
 
     const std::size_t count = static_cast<std::size_t>(width - 2) * static_cast<std::size_t>(height - 2);
     double sum = 0.0;

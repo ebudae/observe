@@ -1,10 +1,12 @@
 #include "observe/core/serialization.hpp"
+#include "observe/core/path_utf8.hpp"
 
 #include <rapidjson/document.h>
 #include <rapidjson/error/en.h>
 #include <rapidjson/prettywriter.h>
 #include <rapidjson/stringbuffer.h>
 
+#include <cmath>
 #include <fstream>
 #include <sstream>
 
@@ -84,7 +86,14 @@ glm::dvec3 read_vec3(const rapidjson::Value& obj, const char* key, const glm::dv
         return def;
     }
     const auto& a = obj[key];
-    return {a[0].GetDouble(), a[1].GetDouble(), a[2].GetDouble()};
+    if (!a[0].IsNumber() || !a[1].IsNumber() || !a[2].IsNumber()) {
+        return def;
+    }
+    const glm::dvec3 v{a[0].GetDouble(), a[1].GetDouble(), a[2].GetDouble()};
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+        return def;
+    }
+    return v;
 }
 
 glm::vec3 read_vec3f(const rapidjson::Value& obj, const char* key, const glm::vec3& def) {
@@ -97,7 +106,18 @@ glm::dquat read_quat(const rapidjson::Value& obj, const char* key, const glm::dq
         return def;
     }
     const auto& a = obj[key];
-    return glm::normalize(glm::dquat(a[0].GetDouble(), a[1].GetDouble(), a[2].GetDouble(), a[3].GetDouble()));
+    if (!a[0].IsNumber() || !a[1].IsNumber() || !a[2].IsNumber() || !a[3].IsNumber()) {
+        return def;
+    }
+    const glm::dquat q(a[0].GetDouble(), a[1].GetDouble(), a[2].GetDouble(), a[3].GetDouble());
+    if (!std::isfinite(q.w) || !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z)) {
+        return def;
+    }
+    const double n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
+    if (n2 < 1e-12) {
+        return def;
+    }
+    return glm::normalize(q);
 }
 
 std::string read_str(const rapidjson::Value& obj, const char* key, const std::string& def = "") {
@@ -181,6 +201,7 @@ std::string serialize_project_to_json(const Project& project) {
     w.Key("id"); write_str(w, project.id);
     w.Key("name"); write_str(w, project.name);
     w.Key("root_directory"); write_str(w, project.root_directory);
+    w.Key("default_unassigned_class"); write_str(w, to_string(project.default_unassigned_class));
 
     // Semantic Policy Matrix
     w.Key("policy_matrix");
@@ -202,6 +223,8 @@ std::string serialize_project_to_json(const Project& project) {
         w.Key("make_model"); write_str(w, cp.make_model);
         w.Key("focal_mm"); w.Double(cp.focal_mm);
         w.Key("sensor_width_mm"); w.Double(cp.sensor_width_mm);
+        w.Key("ref_width"); w.Int(cp.ref_width);
+        w.Key("ref_height"); w.Int(cp.ref_height);
         w.Key("shared_calibration"); w.Bool(cp.shared_calibration);
         w.Key("intrinsics");
         w.StartObject();
@@ -249,6 +272,14 @@ std::string serialize_project_to_json(const Project& project) {
         w.Key("sharpness_score"); w.Double(photo.sharpness_score);
         w.Key("excluded_blurry"); w.Bool(photo.excluded_blurry);
         w.Key("class_mask_file_path"); write_str(w, photo.class_mask_file_path);
+        w.Key("mask_review_state"); write_str(w, to_string(photo.mask_review_state));
+        w.Key("mask_class_bitmask"); w.Uint(photo.mask_class_bitmask);
+        w.Key("mask_instance_ids");
+        w.StartArray();
+        for (const auto& mid : photo.mask_instance_ids) {
+            write_str(w, mid);
+        }
+        w.EndArray();
 
         w.Key("intrinsics");
         w.StartObject();
@@ -351,6 +382,10 @@ std::string serialize_project_to_json(const Project& project) {
             write_policy(w, pol);
         }
         w.EndObject();
+        if (g.default_unassigned_class_override.has_value()) {
+            w.Key("default_unassigned_class_override");
+            write_str(w, to_string(*g.default_unassigned_class_override));
+        }
 
         // Environment
         w.Key("environment");
@@ -498,9 +533,15 @@ std::string serialize_project_to_json(const Project& project) {
 std::optional<Project> deserialize_project_from_json(const std::string& json_text, std::string* error_out) {
     rapidjson::Document doc;
     doc.Parse(json_text.c_str());
-    if (doc.HasParseError() || !doc.IsObject()) {
+    if (doc.HasParseError()) {
         if (error_out) {
             *error_out = std::string("JSON parse error: ") + rapidjson::GetParseError_En(doc.GetParseError());
+        }
+        return std::nullopt;
+    }
+    if (!doc.IsObject()) {
+        if (error_out) {
+            *error_out = "JSON root must be an object";
         }
         return std::nullopt;
     }
@@ -510,6 +551,9 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
     proj.id = read_str(doc, "id", "project-01");
     proj.name = read_str(doc, "name", "Untitled Observe Project");
     proj.root_directory = read_str(doc, "root_directory", "");
+    if (auto def_cls = semantic_class_from_string(read_str(doc, "default_unassigned_class", "Static"))) {
+        proj.default_unassigned_class = *def_cls;
+    }
 
     if (doc.HasMember("policy_matrix") && doc["policy_matrix"].IsObject()) {
         const auto& pm = doc["policy_matrix"];
@@ -528,6 +572,8 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
             cp.make_model = read_str(cv, "make_model");
             cp.focal_mm = read_double(cv, "focal_mm", 28.0);
             cp.sensor_width_mm = read_double(cv, "sensor_width_mm", 36.0);
+            cp.ref_width = read_int(cv, "ref_width", 0);
+            cp.ref_height = read_int(cv, "ref_height", 0);
             cp.shared_calibration = read_bool(cv, "shared_calibration", true);
             if (cv.HasMember("intrinsics") && cv["intrinsics"].IsObject()) {
                 const auto& intr = cv["intrinsics"];
@@ -577,6 +623,17 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
             photo.sharpness_score = read_double(pv, "sharpness_score", -1.0);
             photo.excluded_blurry = read_bool(pv, "excluded_blurry", false);
             photo.class_mask_file_path = read_str(pv, "class_mask_file_path", "");
+            if (auto mrs = mask_review_state_from_string(read_str(pv, "mask_review_state", "Untouched"))) {
+                photo.mask_review_state = *mrs;
+            }
+            if (pv.HasMember("mask_class_bitmask") && pv["mask_class_bitmask"].IsUint()) {
+                photo.mask_class_bitmask = static_cast<std::uint16_t>(pv["mask_class_bitmask"].GetUint());
+            }
+            if (pv.HasMember("mask_instance_ids") && pv["mask_instance_ids"].IsArray()) {
+                for (const auto& mv : pv["mask_instance_ids"].GetArray()) {
+                    if (mv.IsString()) photo.mask_instance_ids.push_back(mv.GetString());
+                }
+            }
 
             if (pv.HasMember("intrinsics") && pv["intrinsics"].IsObject()) {
                 const auto& intr = pv["intrinsics"];
@@ -613,9 +670,12 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                     reg.confidence = read_double(rv, "confidence", 1.0);
                     if (rv.HasMember("polygon_uv") && rv["polygon_uv"].IsArray()) {
                         for (const auto& uv : rv["polygon_uv"].GetArray()) {
-                            if (uv.IsArray() && uv.Size() == 2) {
-                                reg.polygon_uv.emplace_back(static_cast<float>(uv[0].GetDouble()),
-                                                            static_cast<float>(uv[1].GetDouble()));
+                            if (uv.IsArray() && uv.Size() == 2 && uv[0].IsNumber() && uv[1].IsNumber()) {
+                                const float ux = static_cast<float>(uv[0].GetDouble());
+                                const float uy = static_cast<float>(uv[1].GetDouble());
+                                if (std::isfinite(ux) && std::isfinite(uy)) {
+                                    reg.polygon_uv.emplace_back(ux, uy);
+                                }
                             }
                         }
                     }
@@ -641,9 +701,12 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                     sc.confidence = read_double(sv, "confidence", 1.0);
                     if (sv.HasMember("points_uv") && sv["points_uv"].IsArray()) {
                         for (const auto& uv : sv["points_uv"].GetArray()) {
-                            if (uv.IsArray() && uv.Size() == 2) {
-                                sc.points_uv.emplace_back(static_cast<float>(uv[0].GetDouble()),
-                                                          static_cast<float>(uv[1].GetDouble()));
+                            if (uv.IsArray() && uv.Size() == 2 && uv[0].IsNumber() && uv[1].IsNumber()) {
+                                const float ux = static_cast<float>(uv[0].GetDouble());
+                                const float uy = static_cast<float>(uv[1].GetDouble());
+                                if (std::isfinite(ux) && std::isfinite(uy)) {
+                                    sc.points_uv.emplace_back(ux, uy);
+                                }
                             }
                         }
                     }
@@ -683,6 +746,11 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                     }
                 }
             }
+            if (gv.HasMember("default_unassigned_class_override") && gv["default_unassigned_class_override"].IsString()) {
+                if (auto cls = semantic_class_from_string(gv["default_unassigned_class_override"].GetString())) {
+                    g.default_unassigned_class_override = *cls;
+                }
+            }
 
             if (gv.HasMember("environment") && gv["environment"].IsObject()) {
                 const auto& env = gv["environment"];
@@ -695,7 +763,8 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                         if (!chv.IsObject()) continue;
                         SpatialChunk ch;
                         ch.id = read_str(chv, "id");
-                        if (chv.HasMember("grid_coord") && chv["grid_coord"].IsArray() && chv["grid_coord"].Size() == 3) {
+                        if (chv.HasMember("grid_coord") && chv["grid_coord"].IsArray() && chv["grid_coord"].Size() == 3 &&
+                            chv["grid_coord"][0].IsInt() && chv["grid_coord"][1].IsInt() && chv["grid_coord"][2].IsInt()) {
                             ch.grid_coord = {chv["grid_coord"][0].GetInt(), chv["grid_coord"][1].GetInt(), chv["grid_coord"][2].GetInt()};
                         }
                         ch.bbox_min = read_vec3(chv, "bbox_min", {0.0, 0.0, 0.0});
@@ -773,10 +842,13 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                     m.mesh_file_path = read_str(mv, "mesh_file_path");
                     if (mv.HasMember("preview_vertices") && mv["preview_vertices"].IsArray()) {
                         for (const auto& vv : mv["preview_vertices"].GetArray()) {
-                            if (vv.IsArray() && vv.Size() == 3) {
-                                m.preview.vertices.emplace_back(static_cast<float>(vv[0].GetDouble()),
-                                                                static_cast<float>(vv[1].GetDouble()),
-                                                                static_cast<float>(vv[2].GetDouble()));
+                            if (vv.IsArray() && vv.Size() == 3 && vv[0].IsNumber() && vv[1].IsNumber() && vv[2].IsNumber()) {
+                                const float vx = static_cast<float>(vv[0].GetDouble());
+                                const float vy = static_cast<float>(vv[1].GetDouble());
+                                const float vz = static_cast<float>(vv[2].GetDouble());
+                                if (std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)) {
+                                    m.preview.vertices.emplace_back(vx, vy, vz);
+                                }
                             }
                         }
                     }
@@ -848,16 +920,42 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
 bool save_project_file(const Project& project,
                        const std::filesystem::path& file_path,
                        std::string* error_out) {
-    std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        if (error_out) *error_out = "Unable to open file for writing: " + file_path.string();
-        return false;
-    }
     const std::string json = serialize_project_to_json(project);
-    ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
-    if (!ofs.good()) {
-        if (error_out) *error_out = "Write failed for file: " + file_path.string();
-        return false;
+    std::error_code ec;
+    if (file_path.has_parent_path()) {
+        std::filesystem::create_directories(file_path.parent_path(), ec);
+    }
+
+    // Atomic save: write to sibling .tmp then replace target so crashes never corrupt .observe.json
+    std::filesystem::path tmp_path = file_path;
+    tmp_path += ".tmp";
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            if (error_out) *error_out = "Unable to open temp file for writing: " + path_to_utf8(tmp_path);
+            return false;
+        }
+        ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            std::filesystem::remove(tmp_path, ec);
+            if (error_out) *error_out = "Write failed for file: " + path_to_utf8(file_path);
+            return false;
+        }
+    }
+
+    ec.clear();
+    std::filesystem::rename(tmp_path, file_path, ec);
+    if (ec) {
+        std::filesystem::remove(file_path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp_path, file_path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_path, ec);
+            if (error_out) *error_out = "Atomic replace failed for file: " + path_to_utf8(file_path);
+            return false;
+        }
     }
     return true;
 }
@@ -866,7 +964,7 @@ std::optional<Project> load_project_file(const std::filesystem::path& file_path,
                                          std::string* error_out) {
     std::ifstream ifs(file_path, std::ios::binary);
     if (!ifs.is_open()) {
-        if (error_out) *error_out = "Unable to open file for reading: " + file_path.string();
+        if (error_out) *error_out = "Unable to open file for reading: " + path_to_utf8(file_path);
         return std::nullopt;
     }
     std::ostringstream oss;

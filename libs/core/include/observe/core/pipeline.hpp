@@ -42,6 +42,7 @@ struct PipelineContext {
     std::string target_group_id;
     std::vector<std::string> logs;
     std::size_t photos_with_priors = 0;
+    std::size_t excluded_blurry_photos = 0;
     std::size_t valid_sfm_regions = 0;
     std::size_t excluded_regions = 0;
     std::size_t identified_regions = 0;

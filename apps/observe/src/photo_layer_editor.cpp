@@ -1,4 +1,5 @@
 #include "photo_layer_editor.hpp"
+#include "observe/core/path_utf8.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -179,15 +180,27 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         return false;
     }
 
-    // Ensure panoptic bitmap mask is allocated (loading saved PNG if present, else rasterizing existing regions)
+    // Reset transient stroke/polygon draft cleanly whenever active photo switches (prevents leaking draft to next photo)
+    if (state.active_photo_id != photo->id) {
+        state.active_photo_id = photo->id;
+        state.draft_polygon_uv.clear();
+        state.shape_dragging = false;
+        state.stroke_active = false;
+        state.right_erase_active = false;
+        state.selected_region_idx = -1;
+    }
+    state.request_next_photo = false;
+
+    // Ensure panoptic bitmap mask is allocated (loading saved PNG + companion .oinst if present, else rasterizing existing regions)
     if (photo->bitmap_mask.empty()) {
         std::error_code ec;
         bool loaded_png = false;
         if (!photo->class_mask_file_path.empty()) {
-            std::filesystem::path mp(photo->class_mask_file_path);
+            std::filesystem::path mp = path_from_utf8(photo->class_mask_file_path);
             if (mp.is_relative() && !project_root.empty()) mp = project_root / mp;
             if (std::filesystem::exists(mp, ec) && !ec) {
                 loaded_png = load_class_mask_png(photo->bitmap_mask, mp);
+                if (loaded_png) photo->sync_mask_summary();
             }
         }
         if (!loaded_png) {
@@ -196,6 +209,37 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     }
 
     auto& mask = photo->bitmap_mask;
+
+    // 2D keyboard shortcuts when not typing in an InputText
+    const ImGuiIO& io = ImGui::GetIO();
+    if (!io.WantTextInput && !io.KeyCtrl && !io.KeyAlt) {
+        if (ImGui::IsKeyPressed(ImGuiKey_B)) state.tool = BitmapPaintTool::Brush;
+        else if (ImGui::IsKeyPressed(ImGuiKey_E)) state.tool = BitmapPaintTool::Eraser;
+        else if (ImGui::IsKeyPressed(ImGuiKey_L)) state.tool = BitmapPaintTool::Line;
+        else if (ImGui::IsKeyPressed(ImGuiKey_R)) state.tool = BitmapPaintTool::Rect;
+        else if (ImGui::IsKeyPressed(ImGuiKey_P)) state.tool = BitmapPaintTool::Polygon;
+        else if (ImGui::IsKeyPressed(ImGuiKey_G)) state.tool = BitmapPaintTool::Fill;
+        else if (ImGui::IsKeyPressed(ImGuiKey_V)) state.tool = BitmapPaintTool::GuideVertical;
+        else if (ImGui::IsKeyPressed(ImGuiKey_H)) state.tool = BitmapPaintTool::GuideHorizontal;
+        else if (ImGui::IsKeyPressed(ImGuiKey_F)) state.tool = BitmapPaintTool::FlatFace;
+        else if (ImGui::IsKeyPressed(ImGuiKey_K)) state.protect_assigned = !state.protect_assigned;
+        else if (ImGui::IsKeyPressed(ImGuiKey_1)) { state.active_class = static_cast<SemanticClass>(0); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_2)) { state.active_class = static_cast<SemanticClass>(1); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_3)) { state.active_class = static_cast<SemanticClass>(2); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_4)) { state.active_class = static_cast<SemanticClass>(3); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_5)) { state.active_class = static_cast<SemanticClass>(4); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_6)) { state.active_class = static_cast<SemanticClass>(5); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_7)) { state.active_class = static_cast<SemanticClass>(6); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_8)) { state.active_class = static_cast<SemanticClass>(7); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_9)) { state.active_class = static_cast<SemanticClass>(8); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_0)) { state.active_class = static_cast<SemanticClass>(9); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
+        else if (ImGui::IsKeyPressed(ImGuiKey_Enter) && state.draft_polygon_uv.empty()) {
+            photo->mask_review_state = MaskReviewState::Reviewed;
+            photo->sync_mask_summary();
+            state.request_next_photo = true;
+            status_out = "Foto marcada como Revisada (OK): " + photo->name;
+        }
+    }
 
     // ==================== Row 1: Bitmap Painting Tool Selector ====================
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(7.0f, 3.0f));
@@ -243,12 +287,31 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     }
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(120.0f);
-    ImGui::InputTextWithHint("##instid", "ID (ej. statue-01)", state.active_instance_id, sizeof(state.active_instance_id));
+    ImGui::SetNextItemWidth(108.0f);
+    ImGui::InputTextWithHint("##instid", "ID (ej. mesa-pc)", state.active_instance_id, sizeof(state.active_instance_id));
+    if (!project.instances.empty()) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(62.0f);
+        if (ImGui::BeginCombo("##idpicker", "IDs")) {
+            if (ImGui::Selectable("(Ninguno)", state.active_instance_id[0] == '\0')) {
+                state.active_instance_id[0] = '\0';
+            }
+            for (const auto& inst : project.instances) {
+                const bool sel = (inst.id == state.active_instance_id);
+                const std::string item = "#" + inst.id + " (" + inst.label + ")";
+                if (ImGui::Selectable(item.c_str(), sel)) {
+                    std::snprintf(state.active_instance_id, sizeof(state.active_instance_id), "%s", inst.id.c_str());
+                    state.active_class = inst.semantic_class;
+                    if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush;
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(85.0f);
-    ImGui::SliderFloat("Tam", &state.brush_radius_px, 2.0f, 80.0f, "%.0fpx");
+    ImGui::SetNextItemWidth(78.0f);
+    ImGui::SliderFloat("Tam", &state.brush_radius_px, 2.0f, 120.0f, "%.0fpx");
 
     ImGui::SameLine();
     ImGui::Checkbox("Proteger pintado", &state.protect_assigned);
@@ -275,11 +338,50 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         }
     }
 
-    // ==================== Row 2: Undo/Redo, Clear, Save PNG, Opacity, Visibility Chips ====================
+    // ==================== Row 2: Base Class, Fill All, Review OK, Undo/Redo, Clear, Save PNG, Opacity ====================
     const bool ctrl_held = ImGui::GetIO().KeyCtrl;
-    const bool want_undo = !ImGui::GetIO().WantTextInput && ctrl_held && ImGui::IsKeyPressed(ImGuiKey_Z);
-    const bool want_redo = !ImGui::GetIO().WantTextInput && ctrl_held && ImGui::IsKeyPressed(ImGuiKey_Y);
+    const bool shift_held = ImGui::GetIO().KeyShift;
+    const bool want_undo = !ImGui::GetIO().WantTextInput && ctrl_held && !shift_held && ImGui::IsKeyPressed(ImGuiKey_Z);
+    const bool want_redo = !ImGui::GetIO().WantTextInput && ctrl_held &&
+                           (ImGui::IsKeyPressed(ImGuiKey_Y) || (shift_held && ImGui::IsKeyPressed(ImGuiKey_Z)));
 
+    ImGui::TextDisabled("Base (0):");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(105.0f);
+    if (ImGui::BeginCombo("##default_base_cls", class_label_es_utf8(project.default_unassigned_class))) {
+        for (std::size_t i = 0; i < kSemanticClassCount; ++i) {
+            const auto cls = static_cast<SemanticClass>(i);
+            const bool sel = (cls == project.default_unassigned_class);
+            if (ImGui::Selectable(class_label_es_utf8(cls), sel)) {
+                project.default_unassigned_class = cls;
+                status_out = std::string("Clase base por defecto (0) cambiada a ") + class_label_es_utf8(cls);
+            }
+            if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Rellenar todo")) {
+        const std::uint8_t lbl = encode_semantic_label(state.active_class);
+        const std::uint16_t inst = (state.active_instance_id[0] != '\0') ? mask.intern_instance_id(state.active_instance_id) : 0;
+        mask.fill_all(lbl, inst, state.protect_assigned);
+        modified = true;
+        status_out = std::string("Foto rellenada con ") + class_label_es_utf8(state.active_class);
+    }
+
+    ImGui::SameLine();
+    const bool is_reviewed = (photo->mask_review_state == MaskReviewState::Reviewed);
+    ImGui::PushStyleColor(ImGuiCol_Button, is_reviewed ? ImVec4(0.18f, 0.58f, 0.30f, 1.0f) : ImVec4(0.20f, 0.34f, 0.44f, 1.0f));
+    if (ImGui::SmallButton(is_reviewed ? "Revisada OK" : "Marcar OK (Enter)")) {
+        photo->mask_review_state = is_reviewed ? MaskReviewState::InProgress : MaskReviewState::Reviewed;
+        photo->sync_mask_summary();
+        if (!is_reviewed) state.request_next_photo = true;
+        status_out = is_reviewed ? "Foto devuelta a En progreso." : ("Foto marcada Revisada (OK): " + photo->name);
+    }
+    ImGui::PopStyleColor();
+
+    ImGui::SameLine();
     ImGui::BeginDisabled(!mask.can_undo());
     if (ImGui::SmallButton("Deshacer") || (want_undo && mask.can_undo())) {
         if (mask.undo()) {
@@ -303,17 +405,21 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     if (ImGui::SmallButton("Limpiar (0)")) {
         mask.clear_all();
         modified = true;
-        status_out = "Mapa de bits limpiado a 0 (Sin asignar).";
+        status_out = std::string("Mapa limpiado a 0 (Base: ") + class_label_es_utf8(project.default_unassigned_class) + ").";
     }
 
     ImGui::SameLine();
     if (ImGui::SmallButton("Guardar PNG")) {
         const std::filesystem::path base_dir = project_root.empty() ? std::filesystem::current_path() : project_root;
-        const std::filesystem::path out_png = base_dir / "masks" / (photo->id + "_class.png");
+        const std::string safe_id = sanitize_filename_component(photo->id);
+        const std::filesystem::path rel_png = std::filesystem::path("masks") / (safe_id + "_class.png");
+        const std::filesystem::path out_png = base_dir / rel_png;
         std::string err;
         if (save_class_mask_png(mask, out_png, &err)) {
-            photo->class_mask_file_path = (std::filesystem::path("masks") / (photo->id + "_class.png")).string();
-            status_out = "Máscara PNG guardada: " + out_png.string();
+            photo->class_mask_file_path = path_to_utf8(rel_png);
+            photo->mask_dirty = false;
+            photo->sync_mask_summary();
+            status_out = "Máscara panóptica guardada: " + path_to_utf8(out_png);
         } else {
             status_out = "Error guardando PNG: " + err;
         }
@@ -386,6 +492,9 @@ bool draw_photo_layer_editor(observe::core::Project& project,
 
     // ==================== 2D Image + GL_NEAREST Panoptic Bitmap Canvas ====================
     const LoadedTexture& photo_tex = tex_cache.get_or_load(*photo, project_root);
+    if (photo->sharpness_score < 0.0 && photo_tex.sharpness_score >= 0.0) {
+        photo->sharpness_score = photo_tex.sharpness_score;
+    }
     update_overlay_texture(project, *photo, state);
 
     int hover_mx = -1;
@@ -452,6 +561,24 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             const glm::vec2 mpos = screen_to_mask(mp);
             hover_mx = std::clamp(static_cast<int>(std::floor(mpos.x)), 0, mask.width() - 1);
             hover_my = std::clamp(static_cast<int>(std::floor(mpos.y)), 0, mask.height() - 1);
+
+            // Mouse wheel smoothly adjusts brush radius
+            if (std::abs(io.MouseWheel) > 0.01f) {
+                const float factor = (io.MouseWheel > 0.0f) ? 1.15f : (1.0f / 1.15f);
+                state.brush_radius_px = std::clamp(state.brush_radius_px * factor, 2.0f, 120.0f);
+            }
+
+            // Alt+LeftClick eyedropper: pick semantic class + InstanceId under cursor
+            if (io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                const std::uint8_t picked_lbl = mask.label_at(hover_mx, hover_my);
+                if (const auto picked_cls = decode_semantic_label(picked_lbl)) {
+                    state.active_class = *picked_cls;
+                    const auto picked_inst = mask.instance_id_for_index(mask.instance_index_at(hover_mx, hover_my));
+                    std::snprintf(state.active_instance_id, sizeof(state.active_instance_id), "%s", std::string(picked_inst).c_str());
+                    if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush;
+                    status_out = std::string("Cuentagotas: ") + class_label_es_utf8(*picked_cls);
+                }
+            }
         }
 
         const std::uint8_t active_label = (state.tool == BitmapPaintTool::Eraser)
@@ -471,27 +598,45 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             ? glm::vec3(0.95f, 0.95f, 0.95f)
             : default_color_for(state.active_class);
 
-        // ---- Tool 1 & 2: Brush & Eraser ----
+        // ---- Tool 1 & 2: Brush & Eraser (Right-click in Brush mode acts as quick temporary Eraser) ----
         if (state.tool == BitmapPaintTool::Brush || state.tool == BitmapPaintTool::Eraser) {
-            if (in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            if (in_image && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 mask.push_undo_snapshot();
                 state.stroke_active = true;
+                state.right_erase_active = false;
                 state.last_mask_pos = screen_to_mask(mp);
                 const std::uint16_t inst = resolve_active_instance();
                 mask.paint_disc(state.last_mask_pos.x, state.last_mask_pos.y, state.brush_radius_px,
                                 active_label, inst, state.protect_assigned);
                 modified = true;
             }
-            if (state.stroke_active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                const glm::vec2 cur_m = screen_to_mask(mp);
-                const std::uint16_t inst = resolve_active_instance();
-                mask.paint_stroke(state.last_mask_pos.x, state.last_mask_pos.y, cur_m.x, cur_m.y,
-                                  state.brush_radius_px, active_label, inst, state.protect_assigned);
-                state.last_mask_pos = cur_m;
+            if (state.tool == BitmapPaintTool::Brush && in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                mask.push_undo_snapshot();
+                state.stroke_active = true;
+                state.right_erase_active = true;
+                state.last_mask_pos = screen_to_mask(mp);
+                mask.paint_disc(state.last_mask_pos.x, state.last_mask_pos.y, state.brush_radius_px,
+                                kUnassignedLabel, 0, false);
                 modified = true;
             }
-            if (state.stroke_active && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            const bool active_btn_down = state.right_erase_active
+                ? ImGui::IsMouseDown(ImGuiMouseButton_Right)
+                : ImGui::IsMouseDown(ImGuiMouseButton_Left);
+            if (state.stroke_active && active_btn_down) {
+                const glm::vec2 cur_m = screen_to_mask(mp);
+                if (glm::length(cur_m - state.last_mask_pos) >= 0.5f) {
+                    const std::uint8_t stroke_lbl = state.right_erase_active ? kUnassignedLabel : active_label;
+                    const std::uint16_t inst = state.right_erase_active ? 0 : resolve_active_instance();
+                    mask.paint_stroke(state.last_mask_pos.x, state.last_mask_pos.y, cur_m.x, cur_m.y,
+                                      state.brush_radius_px, stroke_lbl, inst,
+                                      state.right_erase_active ? false : state.protect_assigned);
+                    state.last_mask_pos = cur_m;
+                    modified = true;
+                }
+            }
+            if (state.stroke_active && !active_btn_down) {
                 state.stroke_active = false;
+                state.right_erase_active = false;
             }
 
             if (in_image) {
@@ -501,7 +646,7 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         }
         // ---- Tool 3 & 4: Line & Filled Rectangle ----
         else if (state.tool == BitmapPaintTool::Line || state.tool == BitmapPaintTool::Rect) {
-            if (in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            if (in_image && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 state.shape_dragging = true;
                 state.shape_start_mask = screen_to_mask(mp);
             }
@@ -513,8 +658,10 @@ bool draw_photo_layer_editor(observe::core::Project& project,
                     const float sw = std::max(2.0f, state.brush_radius_px * 2.0f * (draw_w / static_cast<float>(std::max(1, mask.width()))));
                     dl->AddLine(p0, p1, to_im_col(tool_col, 0.85f), sw);
                 } else {
-                    dl->AddRectFilled(p0, p1, to_im_col(tool_col, 0.30f));
-                    dl->AddRect(p0, p1, to_im_col(tool_col, 0.95f), 0.0f, 0, 2.0f);
+                    const ImVec2 rmin(std::min(p0.x, p1.x), std::min(p0.y, p1.y));
+                    const ImVec2 rmax(std::max(p0.x, p1.x), std::max(p0.y, p1.y));
+                    dl->AddRectFilled(rmin, rmax, to_im_col(tool_col, 0.30f));
+                    dl->AddRect(rmin, rmax, to_im_col(tool_col, 0.95f), 0.0f, 0, 2.0f);
                 }
 
                 if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
@@ -551,6 +698,8 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             }
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 state.draft_polygon_uv.clear();
+            } else if (ImGui::IsKeyPressed(ImGuiKey_Backspace) && !state.draft_polygon_uv.empty()) {
+                state.draft_polygon_uv.pop_back();
             }
 
             if (!state.draft_polygon_uv.empty()) {
@@ -569,13 +718,16 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         }
         // ---- Tool 6: Bucket Flood Fill ----
         else if (state.tool == BitmapPaintTool::Fill) {
-            if (in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                mask.push_undo_snapshot();
+            if (in_image && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 const std::uint16_t inst = resolve_active_instance();
-                const std::size_t filled = mask.flood_fill(hover_mx, hover_my, active_label, inst);
-                if (filled > 0) {
-                    modified = true;
-                    status_out = "Relleno aplicado: " + std::to_string(filled) + " píxeles.";
+                const std::uint16_t final_inst = (active_label == kUnassignedLabel) ? 0 : inst;
+                if (mask.label_at(hover_mx, hover_my) != active_label || mask.instance_index_at(hover_mx, hover_my) != final_inst) {
+                    mask.push_undo_snapshot();
+                    const std::size_t filled = mask.flood_fill(hover_mx, hover_my, active_label, inst);
+                    if (filled > 0) {
+                        modified = true;
+                        status_out = "Relleno aplicado: " + std::to_string(filled) + " píxeles.";
+                    }
                 }
             }
         }
@@ -638,6 +790,8 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             }
             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 state.draft_polygon_uv.clear();
+            } else if (ImGui::IsKeyPressed(ImGuiKey_Backspace) && !state.draft_polygon_uv.empty()) {
+                state.draft_polygon_uv.pop_back();
             }
             if (!state.draft_polygon_uv.empty()) {
                 std::vector<ImVec2> pts;
@@ -707,31 +861,35 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             }
         }
 
-        // Refresh overlay texture immediately if we painted on this frame
+        // Refresh overlay texture & lightweight mask summary immediately if we painted on this frame
         if (modified) {
+            photo->mask_dirty = true;
+            if (photo->mask_review_state == MaskReviewState::Untouched) {
+                photo->mask_review_state = MaskReviewState::InProgress;
+            }
+            photo->sync_mask_summary();
             update_overlay_texture(project, *photo, state);
         }
     }
     ImGui::EndChild();
 
     // ==================== Live Pixel Inspector Footer ====================
+    const std::string base_name = class_label_es_utf8(project.default_unassigned_class);
     if (hover_mx >= 0 && hover_my >= 0) {
         const std::uint8_t lbl = mask.label_at(hover_mx, hover_my);
         const auto cls_opt = decode_semantic_label(lbl);
         const auto inst_sv = mask.instance_id_for_index(mask.instance_index_at(hover_mx, hover_my));
         std::string cls_desc = cls_opt.has_value()
             ? (std::to_string(lbl) + ": " + class_label_es_utf8(*cls_opt))
-            : "0: Sin asignar";
+            : ("0: Base (" + base_name + ")");
         if (!inst_sv.empty()) {
             cls_desc += " #" + std::string(inst_sv);
         }
-        ImGui::TextDisabled("Mapa %dx%d  |  Píxel (%d, %d) -> [%s]  |  Clic der. cierra polígono, Ctrl+Z deshacer",
+        ImGui::TextDisabled("Mapa %dx%d | Píxel (%d,%d) -> [%s] | Rueda: tam, Clic der: goma, Alt+Clic: cuentagotas, Enter: OK",
                             mask.width(), mask.height(), hover_mx, hover_my, cls_desc.c_str());
     } else {
-        ImGui::TextDisabled("%s (%dx%d)  |  Mapa de bits %dx%d (0=Sin asignar, 1..10=Clases)  |  %s",
-                            photo->name.c_str(), photo->width, photo->height,
-                            mask.width(), mask.height(),
-                            photo_tex.is_placeholder ? "Demo (usa '+ Fotos' para cargar fotos reales)" : "Foto real");
+        ImGui::TextDisabled("%s (%dx%d) | Base (0)=%s | Teclas: B/E/L/R/P/G/V/H/F, 1..0 clases, Enter=OK",
+                            photo->name.c_str(), photo->width, photo->height, base_name.c_str());
     }
 
     return modified;

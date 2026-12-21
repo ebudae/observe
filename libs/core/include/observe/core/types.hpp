@@ -70,6 +70,8 @@ struct CameraProfile {
     double sensor_width_mm = 36.0;
     CameraIntrinsics intrinsics;
     bool shared_calibration = true;
+    int ref_width = 0;            // Reference image width (0 = unspecified/legacy)
+    int ref_height = 0;           // Reference image height (distinguishes portrait vs landscape)
 };
 
 enum class StructuralConstraintKind {

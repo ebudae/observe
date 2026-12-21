@@ -48,9 +48,12 @@ struct PhotoLayerEditorState {
     // GPU overlay texture (GL_NEAREST) updated lazily when revision/visibility/opacity changes
     std::uint32_t overlay_gl_tex = 0;
     std::string cached_photo_id;
+    std::string active_photo_id; // Detects photo switches immediately to clear draft polygons/strokes
     std::uint64_t cached_revision = 0;
     std::uint32_t cached_vis_bits = 0;
     float cached_opacity = -1.0f;
+    bool right_erase_active = false;
+    bool request_next_photo = false; // Set when user presses 'Revisada (Enter)' to advance automatically
 
     ~PhotoLayerEditorState();
     void release_gpu_resources();

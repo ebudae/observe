@@ -1,4 +1,5 @@
 #include "asset_importers.hpp"
+#include "observe/core/path_utf8.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -39,7 +40,7 @@ std::optional<ImportedModelResult> import_3d_model_file(
         aiProcess_PreTransformVertices |
         aiProcess_SortByPType;
 
-    const aiScene* scene = importer.ReadFile(file_path.string(), flags);
+    const aiScene* scene = importer.ReadFile(observe::core::path_to_utf8(file_path), flags);
     if (!scene || !scene->mRootNode || scene->mNumMeshes == 0) {
         if (error_out) {
             *error_out = std::string("Assimp error: ") + importer.GetErrorString();
@@ -48,16 +49,21 @@ std::optional<ImportedModelResult> import_3d_model_file(
     }
 
     ImportedModelResult result;
-    result.model.id = "mdl-" + file_path.stem().string();
-    result.model.name = file_path.filename().string();
+    result.model.id = "mdl-" + sanitize_filename_component(observe::core::path_to_utf8(file_path.stem()));
+    result.model.name = observe::core::path_to_utf8(file_path.filename());
     result.model.layer = layer;
-    result.model.mesh_file_path = file_path.string();
+    result.model.mesh_file_path = observe::core::path_to_utf8(file_path);
     result.bbox_min = glm::vec3(std::numeric_limits<float>::max());
     result.bbox_max = glm::vec3(std::numeric_limits<float>::lowest());
 
     std::size_t total_verts = 0;
     for (unsigned int m = 0; m < scene->mNumMeshes; ++m) {
         total_verts += scene->mMeshes[m]->mNumVertices;
+    }
+    if (total_verts == 0) {
+        result.bbox_min = glm::vec3(-1.0f);
+        result.bbox_max = glm::vec3(1.0f);
+        return result;
     }
 
     // Keep preview mesh responsive for huge meshes by capping point extraction separately
@@ -104,13 +110,61 @@ std::optional<ImportedModelResult> import_3d_model_file(
     return result;
 }
 
+std::string sanitize_filename_component(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_';
+        out.push_back(ok ? static_cast<char>(c) : '_');
+    }
+    while (!out.empty() && (out.front() == '_' || out.front() == '.')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == '_' || out.back() == '.')) out.pop_back();
+    return out.empty() ? std::string("item") : out;
+}
+
 bool probe_photo_dimensions(const std::filesystem::path& file_path, int& out_w, int& out_h) {
+    // Read header bytes via std::ifstream for full Windows Unicode path support
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    std::vector<unsigned char> buf(262144);
+    ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    const auto n = static_cast<int>(ifs.gcount());
+    if (n <= 0) return false;
     int comp = 0;
-    if (stbi_info(file_path.string().c_str(), &out_w, &out_h, &comp) == 1) {
+    if (stbi_info_from_memory(buf.data(), n, &out_w, &out_h, &comp) == 1) {
         return true;
+    }
+    // Fallback for files whose SOF header lies past 256 KB
+    ifs.clear();
+    ifs.seekg(0, std::ios::end);
+    const std::streamsize full_sz = ifs.tellg();
+    if (full_sz > n && full_sz <= 64 * 1024 * 1024) {
+        ifs.seekg(0, std::ios::beg);
+        buf.resize(static_cast<std::size_t>(full_sz));
+        if (ifs.read(reinterpret_cast<char*>(buf.data()), full_sz)) {
+            return stbi_info_from_memory(buf.data(), static_cast<int>(full_sz), &out_w, &out_h, &comp) == 1;
+        }
     }
     return false;
 }
+
+namespace {
+
+void stbi_write_to_vector(void* context, void* data, int size) {
+    if (!context || !data || size <= 0) return;
+    auto* vec = static_cast<std::vector<unsigned char>*>(context);
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    vec->insert(vec->end(), bytes, bytes + size);
+}
+
+std::filesystem::path companion_instance_path(const std::filesystem::path& class_png_path) {
+    std::filesystem::path p = class_png_path;
+    p.replace_extension(".oinst");
+    return p;
+}
+
+} // namespace
 
 bool save_class_mask_png(const observe::core::SemanticBitmapMask& mask,
                          const std::filesystem::path& output_path,
@@ -123,15 +177,57 @@ bool save_class_mask_png(const observe::core::SemanticBitmapMask& mask,
     if (output_path.has_parent_path()) {
         std::filesystem::create_directories(output_path.parent_path(), ec);
     }
-    const int ok = stbi_write_png(output_path.string().c_str(),
-                                  mask.width(),
-                                  mask.height(),
-                                  1,
-                                  mask.class_map().data(),
-                                  mask.width());
-    if (ok == 0) {
-        if (error_out) *error_out = "Failed to write PNG mask: " + output_path.string();
+
+    std::vector<unsigned char> png_bytes;
+    png_bytes.reserve(static_cast<std::size_t>(mask.width()) * mask.height() / 4 + 1024);
+    const int ok = stbi_write_png_to_func(&stbi_write_to_vector,
+                                          &png_bytes,
+                                          mask.width(),
+                                          mask.height(),
+                                          1,
+                                          mask.class_map().data(),
+                                          mask.width());
+    if (ok == 0 || png_bytes.empty()) {
+        if (error_out) *error_out = "Failed to encode PNG mask: " + observe::core::path_to_utf8(output_path);
         return false;
+    }
+    {
+        std::ofstream ofs(output_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            if (error_out) *error_out = "Failed to open PNG mask for writing: " + observe::core::path_to_utf8(output_path);
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(png_bytes.data()), static_cast<std::streamsize>(png_bytes.size()));
+        if (!ofs.good()) {
+            if (error_out) *error_out = "Failed to write PNG mask: " + observe::core::path_to_utf8(output_path);
+            return false;
+        }
+    }
+
+    // Persist companion panoptic instance map + palette (.oinst) if any InstanceId exists
+    const std::filesystem::path inst_path = companion_instance_path(output_path);
+    const auto& palette = mask.instance_palette();
+    if (palette.size() > 1) {
+        std::ofstream iofs(inst_path, std::ios::binary | std::ios::trunc);
+        if (iofs.is_open()) {
+            const std::uint32_t magic = 0x314E494Fu; // "OIN1"
+            const std::int32_t w = mask.width();
+            const std::int32_t h = mask.height();
+            const std::uint32_t pal_count = static_cast<std::uint32_t>(palette.size());
+            iofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            iofs.write(reinterpret_cast<const char*>(&w), sizeof(w));
+            iofs.write(reinterpret_cast<const char*>(&h), sizeof(h));
+            iofs.write(reinterpret_cast<const char*>(&pal_count), sizeof(pal_count));
+            for (const auto& entry : palette) {
+                const std::uint32_t len = static_cast<std::uint32_t>(entry.size());
+                iofs.write(reinterpret_cast<const char*>(&len), sizeof(len));
+                if (len > 0) iofs.write(entry.data(), static_cast<std::streamsize>(len));
+            }
+            iofs.write(reinterpret_cast<const char*>(mask.instance_map().data()),
+                       static_cast<std::streamsize>(mask.instance_map().size() * sizeof(std::uint16_t)));
+        }
+    } else {
+        std::filesystem::remove(inst_path, ec);
     }
     return true;
 }
@@ -139,14 +235,74 @@ bool save_class_mask_png(const observe::core::SemanticBitmapMask& mask,
 bool load_class_mask_png(observe::core::SemanticBitmapMask& mask,
                          const std::filesystem::path& input_path,
                          std::string* error_out) {
+    std::ifstream ifs(input_path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {
+        if (error_out) *error_out = "Failed to open PNG mask: " + observe::core::path_to_utf8(input_path);
+        return false;
+    }
+    const std::streamsize sz = ifs.tellg();
+    if (sz <= 0 || sz > 64 * 1024 * 1024) {
+        if (error_out) *error_out = "Invalid PNG mask size: " + observe::core::path_to_utf8(input_path);
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::vector<unsigned char> png_bytes(static_cast<std::size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(png_bytes.data()), sz)) {
+        if (error_out) *error_out = "Failed to read PNG mask: " + observe::core::path_to_utf8(input_path);
+        return false;
+    }
+
     int w = 0, h = 0, comp = 0;
-    unsigned char* data = stbi_load(input_path.string().c_str(), &w, &h, &comp, 1);
+    unsigned char* data = stbi_load_from_memory(png_bytes.data(), static_cast<int>(png_bytes.size()), &w, &h, &comp, 1);
     if (!data) {
-        if (error_out) *error_out = "Failed to load PNG mask: " + input_path.string();
+        if (error_out) *error_out = "Failed to decode PNG mask: " + observe::core::path_to_utf8(input_path);
         return false;
     }
     const bool ok = mask.load_class_buffer(w, h, data);
     stbi_image_free(data);
+
+    // Load companion panoptic instance map (.oinst) if present
+    if (ok) {
+        const std::filesystem::path inst_path = companion_instance_path(input_path);
+        std::ifstream iifs(inst_path, std::ios::binary);
+        if (iifs.is_open()) {
+            std::uint32_t magic = 0;
+            std::int32_t iw = 0, ih = 0;
+            std::uint32_t pal_count = 0;
+            iifs.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+            iifs.read(reinterpret_cast<char*>(&iw), sizeof(iw));
+            iifs.read(reinterpret_cast<char*>(&ih), sizeof(ih));
+            iifs.read(reinterpret_cast<char*>(&pal_count), sizeof(pal_count));
+            if (iifs && magic == 0x314E494Fu && iw == w && ih == h && pal_count >= 1 && pal_count <= 65535u) {
+                std::vector<std::string> palette;
+                palette.reserve(pal_count);
+                bool pal_ok = true;
+                for (std::uint32_t i = 0; i < pal_count; ++i) {
+                    std::uint32_t len = 0;
+                    iifs.read(reinterpret_cast<char*>(&len), sizeof(len));
+                    if (!iifs || len > 1024u) {
+                        pal_ok = false;
+                        break;
+                    }
+                    std::string s(len, '\0');
+                    if (len > 0) iifs.read(s.data(), static_cast<std::streamsize>(len));
+                    if (!iifs) {
+                        pal_ok = false;
+                        break;
+                    }
+                    palette.push_back(std::move(s));
+                }
+                if (pal_ok) {
+                    std::vector<std::uint16_t> imap(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+                    iifs.read(reinterpret_cast<char*>(imap.data()),
+                              static_cast<std::streamsize>(imap.size() * sizeof(std::uint16_t)));
+                    if (iifs) {
+                        mask.load_instance_buffer(w, h, imap.data(), palette);
+                    }
+                }
+            }
+        }
+    }
     return ok;
 }
 
@@ -174,6 +330,11 @@ std::vector<unsigned char> downsample_and_orient_rgba(const unsigned char* src,
                                                       int exif_orientation,
                                                       int& out_w,
                                                       int& out_h) {
+    if (!src || sw <= 0 || sh <= 0 || max_dim <= 0) {
+        out_w = 0;
+        out_h = 0;
+        return {};
+    }
     int dw = sw;
     int dh = sh;
     float scale = 1.0f;
@@ -284,7 +445,7 @@ std::uint64_t fnv1a_64(const std::string& s) noexcept {
 std::filesystem::path resolve_photo_path(const std::string& file_path,
                                          const std::filesystem::path& project_root) {
     std::error_code ec;
-    std::filesystem::path resolved(file_path);
+    std::filesystem::path resolved = observe::core::path_from_utf8(file_path);
     if (resolved.is_relative() && !project_root.empty()) {
         const auto candidate = project_root / resolved;
         if (std::filesystem::exists(candidate, ec) && !ec) {
@@ -307,7 +468,7 @@ std::filesystem::path get_thumb_cache_file(const std::filesystem::path& resolved
     }
 
     std::filesystem::path norm = resolved_photo.lexically_normal();
-    const std::uint64_t hash = fnv1a_64(norm.string());
+    const std::uint64_t hash = fnv1a_64(observe::core::path_to_utf8(norm));
     std::ostringstream oss;
     oss << std::hex << std::setw(16) << std::setfill('0') << hash << ".othumb";
     return cache_dir / oss.str();
@@ -602,25 +763,35 @@ void PhotoTextureCache::worker_loop() {
 
         DecodedPixels px;
         if (!stale) {
-            px = decode_photo_pixels_with_cap(job.file_path, job.project_root, 180, true);
-            if (px.rgba.empty()) {
-                px = make_demo_placeholder_pixels(job.photo_id, job.demo_cam_x, 240, 180);
+            try {
+                px = decode_photo_pixels_with_cap(job.file_path, job.project_root, 180, true);
+                if (px.rgba.empty() && job.upload_to_gpu) {
+                    px = make_demo_placeholder_pixels(job.photo_id, job.demo_cam_x, 240, 180);
+                }
+            } catch (...) {
+                px = {};
             }
         }
 
         {
             std::lock_guard<std::mutex> lock(queue_mtx_);
             if (active_workers_ > 0) --active_workers_;
-            if (!stale && job.generation == generation_ && !px.rgba.empty()) {
-                DecodedThumb done;
-                done.key = std::move(job.key);
-                done.rgba = std::move(px.rgba);
-                done.width = px.width;
-                done.height = px.height;
-                done.is_placeholder = px.is_placeholder;
-                done.sharpness_score = px.sharpness_score;
-                done.generation = job.generation;
-                completed_thumbs_.push_back(std::move(done));
+            if (!stale && job.generation == generation_) {
+                if (px.sharpness_score >= 0.0 && !job.photo_id.empty()) {
+                    completed_sharpness_.push_back({job.photo_id, px.sharpness_score, job.generation});
+                }
+                if (job.upload_to_gpu && !px.rgba.empty()) {
+                    DecodedThumb done;
+                    done.key = std::move(job.key);
+                    done.photo_id = std::move(job.photo_id);
+                    done.rgba = std::move(px.rgba);
+                    done.width = px.width;
+                    done.height = px.height;
+                    done.is_placeholder = px.is_placeholder;
+                    done.sharpness_score = px.sharpness_score;
+                    done.generation = job.generation;
+                    completed_thumbs_.push_back(std::move(done));
+                }
             }
         }
     }
@@ -677,11 +848,64 @@ const LoadedTexture* PhotoTextureCache::get_thumbnail_lazy(const observe::core::
             job.project_root = project_root;
             job.demo_cam_x = extract_demo_cam_x(photo);
             job.generation = generation_;
+            job.upload_to_gpu = true;
             pending_jobs_.push_back(std::move(job));
             queue_cv_.notify_one();
         }
     }
     return nullptr;
+}
+
+void PhotoTextureCache::enqueue_background_analysis(const std::vector<observe::core::Photo>& photos,
+                                                    const std::filesystem::path& project_root) {
+    if (photos.empty()) return;
+    ensure_workers_started();
+    std::lock_guard<std::mutex> lock(queue_mtx_);
+    bool any = false;
+    for (const auto& photo : photos) {
+        if (photo.sharpness_score >= 0.0 || photo.file_path.empty()) continue;
+        const std::string key = photo.id + "|" + photo.file_path;
+        if (thumb_cache_.find(key) != thumb_cache_.end()) continue;
+        if (in_flight_keys_.find(key) != in_flight_keys_.end()) continue;
+        if (!analyzed_keys_.insert(key).second) continue;
+
+        ThumbJob job;
+        job.key = key;
+        job.photo_id = photo.id;
+        job.file_path = photo.file_path;
+        job.project_root = project_root;
+        job.demo_cam_x = 0.0f;
+        job.generation = generation_;
+        job.upload_to_gpu = false; // Compute sharpness + write .othumb cache without saturating VRAM
+        pending_jobs_.push_back(std::move(job));
+        any = true;
+    }
+    if (any) {
+        queue_cv_.notify_all();
+    }
+}
+
+std::size_t PhotoTextureCache::drain_completed_sharpness(observe::core::Project& project) {
+    std::vector<SharpnessResult> items;
+    std::uint64_t current_gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(queue_mtx_);
+        current_gen = generation_;
+        if (completed_sharpness_.empty()) return 0;
+        items.swap(completed_sharpness_);
+    }
+
+    std::size_t updated = 0;
+    for (const auto& r : items) {
+        if (r.generation != current_gen || r.sharpness_score < 0.0) continue;
+        if (auto* ph = project.find_photo(r.photo_id)) {
+            if (ph->sharpness_score < 0.0) {
+                ph->sharpness_score = r.sharpness_score;
+                ++updated;
+            }
+        }
+    }
+    return updated;
 }
 
 std::size_t PhotoTextureCache::pending_thumbnail_count() const {
@@ -725,7 +949,9 @@ void PhotoTextureCache::clear() {
         ++generation_;
         pending_jobs_.clear();
         in_flight_keys_.clear();
+        analyzed_keys_.clear();
         completed_thumbs_.clear();
+        completed_sharpness_.clear();
     }
 
     for (auto& [_, tex] : thumb_cache_) {
@@ -751,7 +977,9 @@ void PhotoTextureCache::shutdown() {
         ++generation_;
         pending_jobs_.clear();
         in_flight_keys_.clear();
+        analyzed_keys_.clear();
         completed_thumbs_.clear();
+        completed_sharpness_.clear();
     }
     queue_cv_.notify_all();
     for (auto& w : workers_) {

@@ -5,11 +5,13 @@ add_executable(observe_app
     src/asset_importers.cpp
     src/imgui_sdl2_bridge.cpp
     src/photo_layer_editor.cpp
+    src/patask_bridge_controller.cpp
 )
 
 target_include_directories(observe_app
     PRIVATE
         ${Stb_INCLUDE_DIR}
+        ${RAPIDJSON_INCLUDE_DIRS}
 )
 
 target_link_libraries(observe_app
@@ -23,6 +25,11 @@ target_link_libraries(observe_app
         assimp::assimp
 )
 
+if(TARGET patask::bridge_core)
+    target_link_libraries(observe_app PRIVATE patask::bridge_core)
+    target_compile_definitions(observe_app PRIVATE OBSERVE_HAS_PATASK_SDK=1)
+endif()
+
 if(WIN32)
-    target_link_libraries(observe_app PRIVATE comdlg32 ole32)
+    target_link_libraries(observe_app PRIVATE comdlg32 ole32 shell32)
 endif()

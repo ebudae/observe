@@ -32,6 +32,10 @@ if(OBSERVE_BUILD_APP)
     find_package(imgui CONFIG REQUIRED)
     find_package(assimp CONFIG REQUIRED)
 
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patask-bridge-sdk/cpp/CMakeLists.txt")
+        add_subdirectory(third_party/patask-bridge-sdk/cpp)
+    endif()
+
     add_subdirectory(libs/render)
     add_subdirectory(apps/observe)
 endif()

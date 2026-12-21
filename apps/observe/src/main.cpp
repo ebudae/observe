@@ -2,9 +2,11 @@
 #include "file_dialogs.hpp"
 #include "imgui_sdl2_bridge.hpp"
 #include "logger.hpp"
+#include "patask_bridge_controller.hpp"
 #include "photo_layer_editor.hpp"
 
 #include "observe/core/demo_project.hpp"
+#include "observe/core/path_utf8.hpp"
 #include "observe/core/pipeline.hpp"
 #include "observe/core/project.hpp"
 #include "observe/core/serialization.hpp"
@@ -50,10 +52,19 @@ enum class SelectionKind {
     GuideObject
 };
 
+enum class PhotoFilter {
+    All = 0,
+    Active = 1,
+    Blurry = 2,
+    Excluded = 3,
+    WithPrior = 4,
+    Unreviewed = 5
+};
+
 struct LayoutMetrics {
     float left_width = 270.0f;
     float right_width = 345.0f;
-    float bottom_height = 172.0f;
+    float bottom_height = 200.0f;
     float splitter_thickness = 4.0f;
 };
 
@@ -70,6 +81,7 @@ struct AppState {
     OrbitCamera camera;
     PhotoTextureCache tex_cache;
     PhotoLayerEditorState layer_editor;
+    ObservePataskBridge patask_bridge;
 
     // 3D viewport layer toggles
     bool show_priors = true;
@@ -81,6 +93,13 @@ struct AppState {
     bool show_models_wireframe = true;
     bool show_grid = true;
     bool model_only_filter = false;
+    bool hide_excluded_in_3d = true;
+
+    // Photo triage filter & workflow options
+    PhotoFilter photo_filter = PhotoFilter::All;
+    bool auto_advance_on_exclude = true;
+    bool scroll_to_selected_photo = false;
+    std::uint64_t telemetry_tick = 0;
 
     // 3D interactive gizmo state (0=X, 1=Y, 2=Z, -1=none)
     GizmoMode gizmo_mode = GizmoMode::Translate;
@@ -210,18 +229,64 @@ void load_crisp_windows_fonts() {
     }
 }
 
+std::size_t first_visible_group_index(const Project& proj) noexcept {
+    for (std::size_t i = 0; i < proj.groups.size(); ++i) {
+        if (proj.groups[i].visible) return i;
+    }
+    return 0;
+}
+
+bool photo_matches_filter(const Photo* ph,
+                          const ResolvedCamera& cam,
+                          PhotoFilter filter,
+                          double blur_threshold) noexcept {
+    if (!ph) return filter == PhotoFilter::All;
+    switch (filter) {
+        case PhotoFilter::All: return true;
+        case PhotoFilter::Active: return !ph->excluded_blurry;
+        case PhotoFilter::Blurry: return ph->sharpness_score >= 0.0 && ph->sharpness_score < blur_threshold;
+        case PhotoFilter::Excluded: return ph->excluded_blurry;
+        case PhotoFilter::WithPrior: return cam.world_prior_pose.has_value();
+        case PhotoFilter::Unreviewed: return !ph->excluded_blurry && ph->mask_review_state != MaskReviewState::Reviewed;
+    }
+    return true;
+}
+
+bool step_filtered_photo(AppState& state, const ResolvedGroupScene& scene, int dir) {
+    if (scene.cameras.empty()) return false;
+    const std::size_t n = scene.cameras.size();
+    const std::size_t cur = std::min(state.selected_camera_idx, n - 1);
+    for (std::size_t step = 1; step <= n; ++step) {
+        const std::size_t cand = (dir >= 0) ? ((cur + step) % n) : ((cur + n - step) % n);
+        const auto& cam = scene.cameras[cand];
+        const Photo* ph = state.project.find_photo(cam.photo_id);
+        if (photo_matches_filter(ph, cam, state.photo_filter, state.blur_threshold)) {
+            state.selected_camera_idx = cand;
+            state.selection_kind = SelectionKind::PhotoCamera;
+            state.scroll_to_selected_photo = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 int run_headless_smoke_test(const Project& proj) {
+    std::cout << "[Observe Smoke Test] Project: " << proj.name
+              << " | Groups: " << proj.groups.size()
+              << " | Photos: " << proj.photos.size() << "\n";
+    if (proj.groups.empty()) {
+        std::cout << "  Empty project (0 groups) loaded cleanly.\n";
+        return 0;
+    }
+
     PipelineRunner runner;
     runner.add_stage(std::make_unique<SemanticValidationStage>());
 
     PipelineContext ctx;
     ctx.project = const_cast<Project*>(&proj);
-    ctx.target_group_id = proj.groups.empty() ? "" : proj.groups.back().id;
+    ctx.target_group_id = proj.groups.back().id;
 
     const StageResult res = runner.run(ctx);
-    std::cout << "[Observe Smoke Test] Project: " << proj.name
-              << " | Groups: " << proj.groups.size()
-              << " | Photos: " << proj.photos.size() << "\n";
     for (const auto& line : ctx.logs) {
         std::cout << "  " << line << "\n";
     }
@@ -252,8 +317,8 @@ void action_open_project(AppState& state) {
         if (auto loaded = load_project_file(*path, &err)) {
             state.project = std::move(*loaded);
             state.current_project_path = *path;
-            state.project.root_directory = path->parent_path().string();
-            state.active_group_idx = 0;
+            state.project.root_directory = path_to_utf8(path->parent_path());
+            state.active_group_idx = first_visible_group_index(state.project);
             state.selected_camera_idx = 0;
             state.selection_kind = SelectionKind::PhotoCamera;
             state.selected_guide_id.clear();
@@ -261,9 +326,11 @@ void action_open_project(AppState& state) {
             state.gizmo_hovered_axis = -1;
             state.alt_rotate_dragging = false;
             state.layer_editor.cached_photo_id.clear();
+            state.layer_editor.active_photo_id.clear();
             state.layer_editor.draft_polygon_uv.clear();
             state.tex_cache.clear();
-            state.log("Proyecto abierto: " + path->filename().string());
+            state.tex_cache.enqueue_background_analysis(state.project.photos, path_from_utf8(state.project.root_directory));
+            state.log("Proyecto abierto: " + path_to_utf8(path->filename()));
         } else {
             state.log("Error al abrir proyecto: " + err);
         }
@@ -278,11 +345,30 @@ void action_save_project(AppState& state, bool force_dialog) {
         if (!picked) return;
         target = *picked;
     }
+
+    // Auto-save any modified 2D panoptic bitmap masks (PNG + companion .oinst) alongside project
+    const std::filesystem::path proj_dir = target.parent_path();
+    std::size_t saved_masks = 0;
+    for (auto& ph : state.project.photos) {
+        if (!ph.bitmap_mask.empty() && ph.mask_dirty) {
+            const std::string safe_id = sanitize_filename_component(ph.id);
+            const std::filesystem::path rel_png = std::filesystem::path("masks") / (safe_id + "_class.png");
+            const std::filesystem::path out_png = proj_dir / rel_png;
+            if (save_class_mask_png(ph.bitmap_mask, out_png)) {
+                ph.class_mask_file_path = path_to_utf8(rel_png);
+                ph.mask_dirty = false;
+                ph.sync_mask_summary();
+                ++saved_masks;
+            }
+        }
+    }
+
     std::string err;
     if (save_project_file(state.project, target, &err)) {
         state.current_project_path = target;
-        state.project.root_directory = target.parent_path().string();
-        state.log("Proyecto guardado: " + target.string());
+        state.project.root_directory = path_to_utf8(proj_dir);
+        std::string extra = (saved_masks > 0) ? (" (+" + std::to_string(saved_masks) + " máscaras PNG)") : "";
+        state.log("Proyecto guardado: " + path_to_utf8(target) + extra);
     } else {
         state.log("Error al guardar: " + err);
     }
@@ -299,8 +385,8 @@ void import_photo_files_into_group(AppState& state,
         const auto& fp = files[i];
         Photo ph;
         ph.id = "photo-" + std::to_string(state.project.photos.size() + 1);
-        ph.name = fp.filename().string();
-        ph.file_path = fp.string();
+        ph.name = path_to_utf8(fp.filename());
+        ph.file_path = path_to_utf8(fp);
         ph.capture_session_id = "session-" + target_group->id;
         ph.additive_mode = AdditiveMode::FillAndRefine;
         ph.integrated_in_model = false; // Pending additive update (Rule R-09)
@@ -308,14 +394,15 @@ void import_photo_files_into_group(AppState& state,
         ph.prior_pose = std::nullopt;
 
         int w = 1920, h = 1080;
-        if (probe_photo_dimensions(fp, w, h)) {
+        const bool probed = probe_photo_dimensions(fp, w, h);
+        if (probed) {
             ph.width = w;
             ph.height = h;
         }
 
         // Automatically read JPEG EXIF (phone make/model/focal/orientation) & bind shared CameraProfile (Rule R-10)
         const ExifMetadata exif = read_jpeg_exif_file(fp);
-        if (exif.orientation == 6 || exif.orientation == 8) {
+        if (probed && (exif.orientation == 6 || exif.orientation == 8)) {
             std::swap(ph.width, ph.height);
         }
         CameraProfile& cam_prof = state.project.find_or_create_camera_profile_from_exif(exif, ph.width, ph.height);
@@ -327,6 +414,7 @@ void import_photo_files_into_group(AppState& state,
     }
 
     state.project.mark_dependents_dirty(target_group->id);
+    state.tex_cache.enqueue_background_analysis(state.project.photos, path_from_utf8(state.project.root_directory));
     const auto pending = state.project.pending_additive_photos(target_group->id);
     std::string cam_summary;
     if (!state.project.photos.empty()) {
@@ -547,7 +635,7 @@ void action_add_photo_folder(AppState& state) {
         state.log("No se encontraron imágenes (.jpg/.png) en " + folder->string());
         return;
     }
-    target_group->folder_path = folder->string();
+    target_group->folder_path = path_to_utf8(*folder);
     import_photo_files_into_group(state, target_group, files);
 }
 
@@ -568,7 +656,8 @@ void action_import_model(AppState& state) {
         return;
     }
 
-    imported->model.id = "mdl-" + std::to_string(target_group->models.size() + 1) + "-" + picked->stem().string();
+    imported->model.id = "mdl-" + std::to_string(target_group->models.size() + 1) + "-" +
+                         sanitize_filename_component(path_to_utf8(picked->stem()));
     target_group->models.push_back(imported->model);
 
     // Also add sampled geometry points to the group's environment if it's a point cloud or empty environment
@@ -609,21 +698,38 @@ void action_run_validation_pipeline(AppState& state) {
     }
 }
 
-void move_selected_prior(AppState& state,
-                         const ResolvedGroupScene& scene,
-                         const glm::dvec3& delta_pos,
-                         double delta_yaw_deg,
-                         double delta_pitch_deg) {
+void move_selected_object_3d(AppState& state,
+                             const ResolvedGroupScene& scene,
+                             const glm::dvec3& delta_pos,
+                             double delta_yaw_deg,
+                             double delta_pitch_deg) {
+    if (state.selection_kind == SelectionKind::GuideObject && !state.selected_guide_id.empty()) {
+        std::string grp_id;
+        if (ProxyGuideObject* gd = find_guide_in_project(state.project, state.selected_guide_id, &grp_id)) {
+            gd->transform.position += delta_pos;
+            if (std::abs(delta_yaw_deg) > 1e-6) {
+                const glm::dquat q_yaw = glm::angleAxis(glm::radians(delta_yaw_deg), glm::dvec3(0.0, 1.0, 0.0));
+                gd->transform.rotation = glm::normalize(q_yaw * gd->transform.rotation);
+            }
+            if (std::abs(delta_pitch_deg) > 1e-6) {
+                const glm::dvec3 r = glm::normalize(gd->transform.rotation * glm::dvec3(1.0, 0.0, 0.0));
+                const glm::dquat q_pitch = glm::angleAxis(glm::radians(delta_pitch_deg), r);
+                gd->transform.rotation = glm::normalize(q_pitch * gd->transform.rotation);
+            }
+            gd->provenance = Provenance::Manual;
+            if (!grp_id.empty()) state.project.mark_dependents_dirty(grp_id);
+        }
+        return;
+    }
+
     if (scene.cameras.empty()) return;
     const auto idx = std::min(state.selected_camera_idx, scene.cameras.size() - 1);
     const auto& selected = scene.cameras[idx];
 
     Photo* photo = state.project.find_photo(selected.photo_id);
-    if (!photo) return;
+    if (!photo || !photo->prior_pose.has_value()) return;
 
-    CameraPose pose = photo->prior_pose.value_or(
-        photo->computed_pose.value_or(CameraPose::look_at({0.0, 1.7, 5.0}, {0.0, 1.5, 0.0})));
-
+    CameraPose pose = *photo->prior_pose;
     pose.position += delta_pos;
     if (std::abs(delta_yaw_deg) > 1e-6) {
         const glm::dquat q_yaw = glm::angleAxis(glm::radians(delta_yaw_deg), glm::dvec3(0.0, 1.0, 0.0));
@@ -637,6 +743,7 @@ void move_selected_prior(AppState& state,
     pose.confidence = 1.0;
 
     photo->set_prior_pose_safe(pose);
+    state.project.mark_chunks_dirty_for_photo(selected.source_group_id, photo->id);
     state.project.mark_dependents_dirty(selected.source_group_id);
 }
 
@@ -703,7 +810,7 @@ int main(int argc, char* argv[]) {
     std::filesystem::path log_path = "observe.log";
     if (argc > 0 && argv[0] != nullptr) {
         std::error_code ec;
-        const auto exe_dir = std::filesystem::weakly_canonical(argv[0], ec).parent_path();
+        const auto exe_dir = std::filesystem::weakly_canonical(path_from_utf8(argv[0]), ec).parent_path();
         if (!ec && !exe_dir.empty()) {
             log_path = exe_dir / "observe.log";
         }
@@ -721,8 +828,13 @@ int main(int argc, char* argv[]) {
             smoke_test = true;
         } else if (arg == "--test-ui") {
             ui_test = true;
-        } else if (arg == "--project" && i + 1 < argc) {
-            project_to_load = argv[++i];
+        } else if (arg == "--project") {
+            if (i + 1 >= argc) {
+                std::cerr << "--project requires a file path argument\n";
+                shutdown_logging();
+                return 1;
+            }
+            project_to_load = path_from_utf8(argv[++i]);
         }
     }
 
@@ -731,16 +843,17 @@ int main(int argc, char* argv[]) {
         if (auto loaded = load_project_file(project_to_load, &err)) {
             state.project = std::move(*loaded);
             state.current_project_path = project_to_load;
-            state.project.root_directory = project_to_load.parent_path().string();
-            state.active_group_idx = 0;
-            state.log("Proyecto cargado desde CLI: " + project_to_load.string());
+            state.project.root_directory = path_to_utf8(project_to_load.parent_path());
+            state.active_group_idx = first_visible_group_index(state.project);
+            state.log("Proyecto cargado desde CLI: " + path_to_utf8(project_to_load));
         } else {
             std::cerr << "Failed to load project: " << err << "\n";
+            shutdown_logging();
             return 1;
         }
     } else {
         state.project = create_demo_project();
-        state.active_group_idx = 0;
+        state.active_group_idx = first_visible_group_index(state.project);
         state.log("Demo cargada: Plaza del Reloj (grupos Plaza Norte y Plaza Sur).");
     }
 
@@ -749,6 +862,11 @@ int main(int argc, char* argv[]) {
         shutdown_logging();
         return rc;
     }
+
+    if (!ui_test) {
+        state.patask_bridge.start();
+    }
+    state.tex_cache.enqueue_background_analysis(state.project.photos, path_from_utf8(state.project.root_directory));
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
@@ -810,29 +928,65 @@ int main(int argc, char* argv[]) {
 
     while (running) {
         ++frame_counter;
+        // Apply background-computed sharpness scores & incoming PaTask remote commands cleanly on main thread
+        state.tex_cache.drain_completed_sharpness(state.project);
+        bool patask_mutated = false;
+        state.patask_bridge.pump_main_thread_commands(
+            state.project, state.active_group_idx, state.blur_threshold,
+            [&](const std::string& m) { state.log(m); }, patask_mutated);
+        if ((++state.telemetry_tick % 45 == 1) || patask_mutated) {
+            state.patask_bridge.update_scene_telemetry(state.project, state.active_group_idx, state.blur_threshold);
+        }
+
         if (ui_test) {
             if (frame_counter == 2) {
                 state.log("[UI-Test] Switching to PhotoLayers2D on photo index 1");
                 state.selected_camera_idx = 1;
                 state.center_mode = CenterViewMode::PhotoLayers2D;
+                state.layer_editor.draft_polygon_uv = {{0.1f, 0.1f}, {0.3f, 0.1f}};
             } else if (frame_counter == 4) {
-                state.log("[UI-Test] Switching to photo index 2 in PhotoLayers2D");
+                state.log("[UI-Test] Switching to photo index 2 in PhotoLayers2D (verifying draft clear)");
                 state.selected_camera_idx = 2;
             } else if (frame_counter == 5) {
-                state.log("[UI-Test] Simulating hot project reload (JSON roundtrip)");
+                state.log("[UI-Test] Creating 3 3D guides & deleting middle guide (aliasing regression check)");
+                if (Group* tg = resolve_editable_atomic_group(state)) {
+                    for (int gi = 0; gi < 3; ++gi) {
+                        ProxyGuideObject gd;
+                        gd.id = "ui-guide-" + std::to_string(gi);
+                        gd.name = "Guia " + std::to_string(gi);
+                        gd.instance_id = "inst-ui-" + std::to_string(gi);
+                        gd.shape = static_cast<ProxyGuideShape>(gi % 3);
+                        tg->environment.guide_objects.push_back(gd);
+                    }
+                    state.selected_guide_id = "ui-guide-1";
+                    state.selection_kind = SelectionKind::GuideObject;
+                    state.gizmo_mode = GizmoMode::Rotate;
+                    // Delete middle guide safely using copied id
+                    const std::string del_id = state.selected_guide_id;
+                    auto& vec = tg->environment.guide_objects;
+                    vec.erase(std::remove_if(vec.begin(), vec.end(),
+                        [&](const ProxyGuideObject& item) { return item.id == del_id; }), vec.end());
+                    state.selected_guide_id = "ui-guide-0";
+                }
+            } else if (frame_counter == 6) {
+                state.log("[UI-Test] Simulating hot project reload (JSON roundtrip) + PaTask snapshot");
+                (void)state.patask_bridge.snapshot();
                 const std::string json = serialize_project_to_json(state.project);
                 if (auto reloaded = deserialize_project_from_json(json)) {
                     state.project = std::move(*reloaded);
-                    state.active_group_idx = 0;
+                    state.active_group_idx = first_visible_group_index(state.project);
                     state.selected_camera_idx = 0;
+                    state.selected_guide_id.clear();
+                    state.selection_kind = SelectionKind::PhotoCamera;
                     state.layer_editor.cached_photo_id.clear();
+                    state.layer_editor.active_photo_id.clear();
                     state.tex_cache.clear();
                 }
-            } else if (frame_counter == 6) {
+            } else if (frame_counter == 7) {
                 state.log("[UI-Test] Switching back to Model3D");
                 state.center_mode = CenterViewMode::Model3D;
-            } else if (frame_counter >= 8) {
-                state.log("[UI-Test] Completed 8 frames cleanly.");
+            } else if (frame_counter >= 10) {
+                state.log("[UI-Test] Completed 10 frames cleanly.");
                 running = false;
             }
         }
@@ -1043,7 +1197,7 @@ int main(int argc, char* argv[]) {
                     } else if (effective_gizmo_mode == GizmoMode::Scale && editing_guide) {
                         const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
                         const float cur_t = ray_closest_axis_param(ray, glm::vec3(state.gizmo_drag_start_pos), dirs[state.gizmo_active_axis]);
-                        const double delta = static_cast<double>(cur_t - state.gizmo_drag_start_t);
+                        const double delta = std::clamp(static_cast<double>(cur_t - state.gizmo_drag_start_t), -50.0, 50.0);
                         glm::dvec3 new_scale = state.gizmo_drag_start_scale;
                         new_scale[state.gizmo_active_axis] = std::max(0.05, state.gizmo_drag_start_scale[state.gizmo_active_axis] + delta);
                         cur_sel_guide->transform.scale = new_scale;
@@ -1051,7 +1205,7 @@ int main(int argc, char* argv[]) {
                     } else {
                         const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
                         const float cur_t = ray_closest_axis_param(ray, glm::vec3(state.gizmo_drag_start_pos), dirs[state.gizmo_active_axis]);
-                        const double delta = static_cast<double>(cur_t - state.gizmo_drag_start_t);
+                        const double delta = std::clamp(static_cast<double>(cur_t - state.gizmo_drag_start_t), -50.0, 50.0);
                         const glm::dvec3 new_pos = state.gizmo_drag_start_pos + glm::dvec3(dirs[state.gizmo_active_axis]) * delta;
                         if (editing_guide) {
                             cur_sel_guide->transform.position = new_pos;
@@ -1081,9 +1235,12 @@ int main(int argc, char* argv[]) {
             } else if (ev.type == SDL_KEYDOWN && !io.WantTextInput &&
                        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
                 const SDL_Keycode key = ev.key.keysym.sym;
-                const bool ctrl = (SDL_GetModState() & KMOD_CTRL) != 0;
-                const double step = 0.25;
-                const double rot_step = 5.0;
+                const SDL_Keymod mods = SDL_GetModState();
+                const bool ctrl = (mods & KMOD_CTRL) != 0;
+                const bool shift = (mods & KMOD_SHIFT) != 0;
+                const bool alt = (mods & KMOD_ALT) != 0;
+                const double step = shift ? 0.05 : 0.25;
+                const double rot_step = shift ? 1.5 : 5.0;
 
                 if (ctrl && key == SDLK_s) {
                     action_save_project(state, false);
@@ -1092,34 +1249,90 @@ int main(int argc, char* argv[]) {
                     refresh_resolved_scene();
                 } else if (ctrl && key == SDLK_n) {
                     state.open_new_project_modal = true;
-                } else if (key == SDLK_1 && state.center_mode == CenterViewMode::Model3D) {
-                    state.gizmo_mode = GizmoMode::Translate;
-                } else if (key == SDLK_2 && state.center_mode == CenterViewMode::Model3D) {
-                    state.gizmo_mode = GizmoMode::Rotate;
-                } else if (key == SDLK_3 && state.center_mode == CenterViewMode::Model3D) {
-                    state.gizmo_mode = GizmoMode::Scale;
-                } else if ((key == SDLK_r || key == SDLK_HOME) && state.center_mode == CenterViewMode::Model3D) {
-                    state.camera.reset();
-                } else if (key == SDLK_m) {
-                    state.model_only_filter = !state.model_only_filter;
-                } else if (key == SDLK_LEFTBRACKET && resolved_opt && !resolved_opt->cameras.empty()) {
-                    state.selected_camera_idx = (state.selected_camera_idx + resolved_opt->cameras.size() - 1) %
-                                                resolved_opt->cameras.size();
-                    state.selection_kind = SelectionKind::PhotoCamera;
-                } else if (key == SDLK_RIGHTBRACKET && resolved_opt && !resolved_opt->cameras.empty()) {
-                    state.selected_camera_idx = (state.selected_camera_idx + 1) % resolved_opt->cameras.size();
-                    state.selection_kind = SelectionKind::PhotoCamera;
-                } else if (state.center_mode == CenterViewMode::Model3D && resolved_opt) {
-                    if (key == SDLK_w) move_selected_prior(state, *resolved_opt, {0.0, 0.0, -step}, 0.0, 0.0);
-                    else if (key == SDLK_s) move_selected_prior(state, *resolved_opt, {0.0, 0.0, step}, 0.0, 0.0);
-                    else if (key == SDLK_a) move_selected_prior(state, *resolved_opt, {-step, 0.0, 0.0}, 0.0, 0.0);
-                    else if (key == SDLK_d) move_selected_prior(state, *resolved_opt, {step, 0.0, 0.0}, 0.0, 0.0);
-                    else if (key == SDLK_q) move_selected_prior(state, *resolved_opt, {0.0, -step, 0.0}, 0.0, 0.0);
-                    else if (key == SDLK_e) move_selected_prior(state, *resolved_opt, {0.0, step, 0.0}, 0.0, 0.0);
-                    else if (key == SDLK_j) move_selected_prior(state, *resolved_opt, {0.0, 0.0, 0.0}, rot_step, 0.0);
-                    else if (key == SDLK_l) move_selected_prior(state, *resolved_opt, {0.0, 0.0, 0.0}, -rot_step, 0.0);
-                    else if (key == SDLK_i) move_selected_prior(state, *resolved_opt, {0.0, 0.0, 0.0}, 0.0, rot_step);
-                    else if (key == SDLK_k) move_selected_prior(state, *resolved_opt, {0.0, 0.0, 0.0}, 0.0, -rot_step);
+                } else if (ctrl && key == SDLK_d && state.center_mode == CenterViewMode::Model3D && cur_sel_guide) {
+                    if (Group* gg = state.project.find_group(cur_guide_grp)) {
+                        ProxyGuideObject dup = *cur_sel_guide;
+                        dup.id = "guide-" + std::to_string(gg->environment.guide_objects.size() + 1) + "-" + std::to_string(frame_counter);
+                        dup.name += " (copia)";
+                        dup.instance_id += "-2";
+                        dup.transform.position.x += 0.35;
+                        register_instance_id_if_missing(state.project, dup.instance_id, dup.name, dup.color);
+                        const std::string dup_id = dup.id;
+                        gg->environment.guide_objects.push_back(std::move(dup));
+                        state.selected_guide_id = dup_id;
+                        state.selection_kind = SelectionKind::GuideObject;
+                        state.log("Guía 3D duplicada: " + dup_id);
+                    }
+                } else if (key == SDLK_TAB && !ctrl && !alt) {
+                    state.center_mode = (state.center_mode == CenterViewMode::Model3D)
+                        ? CenterViewMode::PhotoLayers2D : CenterViewMode::Model3D;
+                } else if ((key == SDLK_LEFT || key == SDLK_LEFTBRACKET) && !ctrl && !alt && resolved_opt && !resolved_opt->cameras.empty()) {
+                    step_filtered_photo(state, *resolved_opt, -1);
+                } else if ((key == SDLK_RIGHT || key == SDLK_RIGHTBRACKET) && !ctrl && !alt && resolved_opt && !resolved_opt->cameras.empty()) {
+                    step_filtered_photo(state, *resolved_opt, +1);
+                } else if (key == SDLK_x && !ctrl && !alt && cur_sel_photo && resolved_opt) {
+                    cur_sel_photo->excluded_blurry = !cur_sel_photo->excluded_blurry;
+                    state.log(std::string(cur_sel_photo->excluded_blurry ? "Foto excluida (borrosa): " : "Foto restaurada: ") + cur_sel_photo->name);
+                    if (cur_sel_photo->excluded_blurry && state.auto_advance_on_exclude) {
+                        step_filtered_photo(state, *resolved_opt, +1);
+                    }
+                } else if (state.center_mode == CenterViewMode::Model3D && !ctrl && !alt) {
+                    if (key == SDLK_1) state.gizmo_mode = GizmoMode::Translate;
+                    else if (key == SDLK_2) state.gizmo_mode = GizmoMode::Rotate;
+                    else if (key == SDLK_3) state.gizmo_mode = GizmoMode::Scale;
+                    else if (key == SDLK_r || key == SDLK_HOME) state.camera.reset();
+                    else if (key == SDLK_m) state.model_only_filter = !state.model_only_filter;
+                    else if (key == SDLK_c && cur_sel_photo) {
+                        cur_sel_photo->set_prior_pose_safe(
+                            CameraPose::look_at(glm::dvec3(state.camera.position()), glm::dvec3(state.camera.target), Provenance::Manual, 0.85));
+                        state.selection_kind = SelectionKind::PhotoCamera;
+                        state.project.mark_chunks_dirty_for_photo(cur_sel_grp, cur_sel_photo->id);
+                        state.project.mark_dependents_dirty(cur_sel_grp);
+                        state.log("Prior colocado desde vista 3D (C): " + cur_sel_photo->name);
+                    } else if (key == SDLK_g && cur_sel_guide) {
+                        const double gh = (!state.project.groups.empty()) ? state.project.groups[state.active_group_idx].environment.ground_plane_height : 0.0;
+                        cur_sel_guide->transform.position.y = (cur_sel_guide->shape == ProxyGuideShape::Plane)
+                            ? gh : (gh + cur_sel_guide->transform.scale.y * 0.5);
+                        state.log("Guía apoyada en suelo (G): " + cur_sel_guide->name);
+                    } else if (key == SDLK_f) {
+                        if (editing_guide && cur_sel_guide) {
+                            state.camera.target = glm::vec3(cur_sel_guide->transform.position);
+                            state.camera.distance = std::clamp(static_cast<float>(glm::length(cur_sel_guide->transform.scale)) * 2.2f, 2.0f, 40.0f);
+                        } else if (cur_sel_photo && cur_sel_photo->prior_pose.has_value()) {
+                            state.camera.target = glm::vec3(cur_sel_photo->prior_pose->position);
+                            state.camera.distance = 4.5f;
+                        }
+                    } else if (key == SDLK_DELETE) {
+                        if (editing_guide && cur_sel_guide) {
+                            const std::string del_id = cur_sel_guide->id;
+                            if (Group* gg = state.project.find_group(cur_guide_grp)) {
+                                auto& vec = gg->environment.guide_objects;
+                                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                    [&](const ProxyGuideObject& item) { return item.id == del_id; }), vec.end());
+                                state.project.mark_dependents_dirty(cur_guide_grp);
+                                state.selected_guide_id.clear();
+                                state.selection_kind = SelectionKind::PhotoCamera;
+                                state.gizmo_active_axis = -1;
+                                state.gizmo_hovered_axis = -1;
+                                state.log("Guía 3D eliminada (Supr): " + del_id);
+                            }
+                        } else if (cur_sel_photo && cur_sel_photo->prior_pose.has_value()) {
+                            cur_sel_photo->prior_pose.reset();
+                            state.project.mark_dependents_dirty(cur_sel_grp);
+                            state.log("Prior eliminado (Supr): " + cur_sel_photo->name);
+                        }
+                    } else if (resolved_opt) {
+                        if (key == SDLK_w) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, -step}, 0.0, 0.0);
+                        else if (key == SDLK_s) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, step}, 0.0, 0.0);
+                        else if (key == SDLK_a) move_selected_object_3d(state, *resolved_opt, {-step, 0.0, 0.0}, 0.0, 0.0);
+                        else if (key == SDLK_d) move_selected_object_3d(state, *resolved_opt, {step, 0.0, 0.0}, 0.0, 0.0);
+                        else if (key == SDLK_q) move_selected_object_3d(state, *resolved_opt, {0.0, -step, 0.0}, 0.0, 0.0);
+                        else if (key == SDLK_e) move_selected_object_3d(state, *resolved_opt, {0.0, step, 0.0}, 0.0, 0.0);
+                        else if (key == SDLK_j) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, rot_step, 0.0);
+                        else if (key == SDLK_l) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, -rot_step, 0.0);
+                        else if (key == SDLK_i) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, 0.0, rot_step);
+                        else if (key == SDLK_k) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, 0.0, -rot_step);
+                    }
                 }
             }
         }
@@ -1135,8 +1348,8 @@ int main(int argc, char* argv[]) {
 
         const float W = static_cast<float>(std::max(640, win_w));
         const float H = static_cast<float>(std::max(420, win_h));
-        const float scale_x = static_cast<float>(draw_w) / W;
-        const float scale_y = static_cast<float>(draw_h) / H;
+        const float scale_x = static_cast<float>(draw_w) / static_cast<float>(std::max(1, win_w));
+        const float scale_y = static_cast<float>(draw_h) / static_cast<float>(std::max(1, win_h));
 
         // ==================== Begin Dear ImGui Frame ====================
         state.tex_cache.begin_frame(32); // Upload ready background-decoded thumbnails (zero main-thread JPEG I/O)
@@ -1222,6 +1435,99 @@ int main(int argc, char* argv[]) {
                     action_run_validation_pipeline(state);
                 }
                 ImGui::EndMenu();
+            }
+
+            // PaTask Live Bridge menu (official patask-bridge-sdk C++17)
+            const PataskBridgeSnapshot pt = state.patask_bridge.snapshot();
+            const ImVec4 pt_col = (pt.state == PataskConnState::Connected) ? ImVec4(0.28f, 0.90f, 0.45f, 1.0f)
+                                : (pt.state == PataskConnState::Pairing) ? ImVec4(0.96f, 0.72f, 0.22f, 1.0f)
+                                : (pt.state == PataskConnState::Error) ? ImVec4(0.95f, 0.35f, 0.30f, 1.0f)
+                                : ImVec4(0.75f, 0.78f, 0.84f, 1.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, pt_col);
+            const std::string pt_menu_lbl = std::string("PaTask [") + pt.status_text + "]";
+            if (ImGui::BeginMenu(pt_menu_lbl.c_str())) {
+                ImGui::PopStyleColor();
+                ImGui::TextDisabled("Servidor: %s", pt.api_base_url.c_str());
+                if (pt.state == PataskConnState::Pairing && !pt.user_code.empty()) {
+                    ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.24f, 1.0f), "Código: %s", pt.user_code.c_str());
+                }
+                ImGui::Separator();
+                if (pt.state == PataskConnState::Disconnected || pt.state == PataskConnState::Error) {
+                    if (ImGui::MenuItem("Conectar PaTask (1 clic)")) {
+                        state.patask_bridge.start_pairing();
+                        state.log("PaTask: iniciando emparejamiento en el navegador...");
+                    }
+                } else if (pt.state == PataskConnState::Pairing) {
+                    if (ImGui::MenuItem("Cancelar emparejamiento")) {
+                        state.patask_bridge.cancel_pairing();
+                    }
+                } else {
+                    if (ImGui::MenuItem("Subir Snapshot (.observe.json) a PaTask")) {
+                        if (state.patask_bridge.upload_project_snapshot_async(state.project)) {
+                            state.log("PaTask: subiendo snapshot del proyecto...");
+                        }
+                    }
+                    if (ImGui::MenuItem("Desconectar PaTask")) {
+                        state.patask_bridge.disconnect();
+                        state.log("PaTask: desconectado.");
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::BeginMenu("Servidor PaTask")) {
+                    const bool is_cloud = (pt.api_base_url.find("patask.app") != std::string::npos);
+                    if (ImGui::MenuItem("Cloud (https://api.patask.app)", nullptr, is_cloud)) {
+                        state.patask_bridge.set_api_base_url("https://api.patask.app");
+                    }
+                    if (ImGui::MenuItem("Local (http://localhost:8000)", nullptr, !is_cloud)) {
+                        state.patask_bridge.set_api_base_url("http://localhost:8000");
+                    }
+                    ImGui::EndMenu();
+                }
+                if (ImGui::BeginMenu("Modo de control IA")) {
+                    if (ImGui::MenuItem("Suggest (requiere Aplicar IA)", nullptr, pt.control_mode == "suggest")) {
+                        state.patask_bridge.set_control_mode("suggest");
+                    }
+                    if (ImGui::MenuItem("Assisted (ejecuta y registra)", nullptr, pt.control_mode == "assisted")) {
+                        state.patask_bridge.set_control_mode("assisted");
+                    }
+                    if (ImGui::MenuItem("Autonomous (control directo)", nullptr, pt.control_mode == "autonomous")) {
+                        state.patask_bridge.set_control_mode("autonomous");
+                    }
+                    ImGui::EndMenu();
+                }
+                if (!pt.recent_activity.empty()) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled("Actividad reciente:");
+                    const std::size_t show_n = std::min<std::size_t>(pt.recent_activity.size(), 5);
+                    for (std::size_t ai = 0; ai < show_n; ++ai) {
+                        const auto& act = pt.recent_activity[ai];
+                        ImGui::TextColored(act.ok ? ImVec4(0.40f, 0.88f, 0.55f, 1.0f) : ImVec4(0.95f, 0.40f, 0.35f, 1.0f),
+                                           "  %s: %s", act.action.c_str(), act.summary.c_str());
+                    }
+                }
+                ImGui::EndMenu();
+            } else {
+                ImGui::PopStyleColor();
+            }
+
+            if (pt.pending_suggestions > 0) {
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.90f, 0.55f, 0.14f, 1.0f));
+                char apply_lbl[48];
+                std::snprintf(apply_lbl, sizeof(apply_lbl), "Aplicar IA (%zu)", pt.pending_suggestions);
+                if (ImGui::SmallButton(apply_lbl)) {
+                    bool mut = false;
+                    const int applied = state.patask_bridge.apply_pending_suggestions(
+                        state.project, state.active_group_idx, state.blur_threshold,
+                        [&](const std::string& m) { state.log(m); }, mut);
+                    state.log("PaTask: aplicadas " + std::to_string(applied) + " propuesta(s) IA.");
+                }
+                ImGui::PopStyleColor();
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Descartar")) {
+                    state.patask_bridge.dismiss_pending_suggestions();
+                    state.log("PaTask: propuestas IA descartadas.");
+                }
             }
 
             // Quick right-aligned action buttons in the menu bar
@@ -1347,26 +1653,57 @@ int main(int argc, char* argv[]) {
 
             if (ImGui::BeginChild("##PhotosList", ImVec2(0.0f, 0.0f), false)) {
                 if (resolved_opt) {
+                    const float avail_w = ImGui::GetContentRegionAvail().x;
                     for (std::size_t i = 0; i < resolved_opt->cameras.size(); ++i) {
                         const auto& cam = resolved_opt->cameras[i];
+                        Photo* lph = state.project.find_photo(cam.photo_id);
+                        if (!photo_matches_filter(lph, cam, state.photo_filter, state.blur_threshold)) {
+                            continue;
+                        }
                         const bool is_sel = (state.selection_kind == SelectionKind::PhotoCamera &&
                                              i == state.selected_camera_idx);
-                        const Photo* lph = state.project.find_photo(cam.photo_id);
+                        const bool is_excl = (lph && lph->excluded_blurry);
+                        const bool is_blur = (lph && lph->sharpness_score >= 0.0 && lph->sharpness_score < state.blur_threshold);
+                        const bool is_rev = (lph && lph->mask_review_state == MaskReviewState::Reviewed);
+
                         ImGui::PushID(static_cast<int>(i));
                         std::string row;
-                        if (lph && lph->excluded_blurry) row += "[X] ";
-                        else if (lph && lph->sharpness_score >= 0.0 && lph->sharpness_score < state.blur_threshold) row += "[!] ";
+                        if (is_excl) row += "[X] ";
+                        else if (is_blur) row += "[!] ";
                         if (cam.world_prior_pose.has_value()) row += "[P] ";
-                        row += cam.photo_name;
-                        if (ImGui::Selectable(row.c_str(), is_sel, ImGuiSelectableFlags_AllowDoubleClick)) {
+                        if (is_rev) row += "[OK] ";
+                        row += cam.photo_name.empty() ? cam.photo_id : cam.photo_name;
+
+                        ImVec4 txt_col = ImVec4(0.92f, 0.94f, 0.96f, 1.0f);
+                        if (is_excl) txt_col = ImVec4(0.62f, 0.42f, 0.42f, 1.0f);
+                        else if (is_blur) txt_col = ImVec4(0.98f, 0.56f, 0.28f, 1.0f);
+                        else if (is_rev) txt_col = ImVec4(0.45f, 0.92f, 0.55f, 1.0f);
+                        else if (cam.world_prior_pose.has_value()) txt_col = ImVec4(0.45f, 0.86f, 0.98f, 1.0f);
+
+                        ImGui::PushStyleColor(ImGuiCol_Text, txt_col);
+                        if (ImGui::Selectable(row.c_str(), is_sel, ImGuiSelectableFlags_AllowDoubleClick,
+                                              ImVec2(std::max(60.0f, avail_w - 30.0f), 0.0f))) {
                             state.selected_camera_idx = i;
                             state.selection_kind = SelectionKind::PhotoCamera;
-                            selected_photo = state.project.find_photo(cam.photo_id);
+                            selected_photo = lph;
                             selected_photo_group_id = cam.source_group_id;
                             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                                 state.center_mode = CenterViewMode::PhotoLayers2D;
                                 state.log("Abriendo Capas 2D de " + cam.photo_name);
                             }
+                        }
+                        ImGui::PopStyleColor();
+                        if (is_sel && state.scroll_to_selected_photo) {
+                            ImGui::SetScrollHereY(0.5f);
+                        }
+                        if (lph) {
+                            ImGui::SameLine();
+                            ImGui::PushStyleColor(ImGuiCol_Button, is_excl ? ImVec4(0.76f, 0.22f, 0.20f, 0.95f) : ImVec4(0.22f, 0.24f, 0.28f, 0.85f));
+                            if (ImGui::SmallButton(is_excl ? "+" : "X")) {
+                                lph->excluded_blurry = !lph->excluded_blurry;
+                                state.log(std::string(lph->excluded_blurry ? "Excluida: " : "Restaurada: ") + lph->name);
+                            }
+                            ImGui::PopStyleColor();
                         }
                         ImGui::PopID();
                     }
@@ -1417,7 +1754,7 @@ int main(int argc, char* argv[]) {
                 gizmo_btn("Mover (1)", GizmoMode::Translate); ImGui::SameLine();
                 gizmo_btn("Rotar (2)", GizmoMode::Rotate); ImGui::SameLine();
                 gizmo_btn("Escala (3)", GizmoMode::Scale); ImGui::SameLine();
-                ImGui::TextDisabled("| Alt+Arrastrar Izq: girar libre |"); ImGui::SameLine();
+                ImGui::TextDisabled("| Alt+Izq: girar | C: prior aquí |"); ImGui::SameLine();
                 if (ImGui::SmallButton("Reset Vista")) {
                     state.camera.reset();
                 }
@@ -1425,8 +1762,9 @@ int main(int argc, char* argv[]) {
                 // Row 3: Quick 3D display toggles inside the header strip (never overlapping the 3D scene!)
                 ImGui::Checkbox("Priors", &state.show_priors); ImGui::SameLine();
                 ImGui::Checkbox("Calculadas", &state.show_computed); ImGui::SameLine();
-                ImGui::Checkbox("Miniaturas 3D", &state.show_camera_thumbnails); ImGui::SameLine();
+                ImGui::Checkbox("Miniaturas", &state.show_camera_thumbnails); ImGui::SameLine();
                 ImGui::Checkbox("Guías 3D", &state.show_guides); ImGui::SameLine();
+                ImGui::Checkbox("Ocultar [X]", &state.hide_excluded_in_3d); ImGui::SameLine();
                 ImGui::Checkbox("Puntos", &state.show_point_cloud); ImGui::SameLine();
                 ImGui::Checkbox("Sólido", &state.show_models_solid); ImGui::SameLine();
                 ImGui::Checkbox("Malla", &state.show_models_wireframe); ImGui::SameLine();
@@ -1439,13 +1777,41 @@ int main(int argc, char* argv[]) {
                 }
                 ImGui::PopStyleColor();
             } else {
+                // Quick inline photo switcher & blur exclusion right in the 2D header bar!
+                if (resolved_opt && !resolved_opt->cameras.empty()) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("< Ant")) {
+                        step_filtered_photo(state, *resolved_opt, -1);
+                    }
+                    ImGui::SameLine();
+                    ImGui::Text("%zu/%zu", state.selected_camera_idx + 1, resolved_opt->cameras.size());
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Sig >")) {
+                        step_filtered_photo(state, *resolved_opt, +1);
+                    }
+                    if (selected_photo) {
+                        ImGui::SameLine();
+                        const bool excl = selected_photo->excluded_blurry;
+                        ImGui::PushStyleColor(ImGuiCol_Button, excl ? ImVec4(0.80f, 0.24f, 0.20f, 1.0f) : ImVec4(0.24f, 0.26f, 0.30f, 1.0f));
+                        if (ImGui::SmallButton(excl ? "Excluida [X] (Restaurar)" : "Excluir borrosa (X)")) {
+                            selected_photo->excluded_blurry = !selected_photo->excluded_blurry;
+                            if (selected_photo->excluded_blurry && state.auto_advance_on_exclude) {
+                                step_filtered_photo(state, *resolved_opt, +1);
+                            }
+                        }
+                        ImGui::PopStyleColor();
+                    }
+                }
                 ImGui::Separator();
                 if (draw_photo_layer_editor(state.project, selected_photo, state.tex_cache,
-                                            state.project.root_directory, state.layer_editor, state.status_message)) {
+                                            path_from_utf8(state.project.root_directory), state.layer_editor, state.status_message)) {
                     if (!selected_photo_group_id.empty()) {
                         state.project.mark_dependents_dirty(selected_photo_group_id);
                     }
                     state.log(state.status_message);
+                }
+                if (state.layer_editor.request_next_photo && resolved_opt) {
+                    step_filtered_photo(state, *resolved_opt, +1);
                 }
             }
         }
@@ -1579,19 +1945,21 @@ int main(int argc, char* argv[]) {
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Quitar Prior")) {
                                 selected_photo->prior_pose.reset();
+                                state.gizmo_active_axis = -1;
+                                state.gizmo_hovered_axis = -1;
                                 state.project.mark_dependents_dirty(selected_photo_group_id);
+                            } else {
+                                float sigma_pos = static_cast<float>(p.position_sigma_m);
+                                if (ImGui::SliderFloat("Sigma pos (m)", &sigma_pos, 0.05f, 5.0f)) {
+                                    p.position_sigma_m = sigma_pos;
+                                }
+                                float conf = static_cast<float>(p.confidence);
+                                if (ImGui::SliderFloat("Confianza", &conf, 0.0f, 1.0f)) {
+                                    p.confidence = conf;
+                                }
+                                ImGui::TextDisabled("Ratón: aros en Rotar (2) o Alt+Arrastrar Izq");
+                                ImGui::TextDisabled("Teclas 3D: W/A/S/D/Q/E mover, J/L/I/K rotar");
                             }
-
-                            float sigma_pos = static_cast<float>(p.position_sigma_m);
-                            if (ImGui::SliderFloat("Sigma pos (m)", &sigma_pos, 0.05f, 5.0f)) {
-                                p.position_sigma_m = sigma_pos;
-                            }
-                            float conf = static_cast<float>(p.confidence);
-                            if (ImGui::SliderFloat("Confianza", &conf, 0.0f, 1.0f)) {
-                                p.confidence = conf;
-                            }
-                            ImGui::TextDisabled("Ratón: aros en Rotar (2) o Alt+Arrastrar Izq");
-                            ImGui::TextDisabled("Teclas 3D: W/A/S/D/Q/E mover, J/L/I/K rotar");
                         }
 
                         ImGui::Separator();
@@ -1700,20 +2068,49 @@ int main(int argc, char* argv[]) {
                         }
                         ImGui::Checkbox("Visible en 3D", &selected_guide->visible);
 
-                        if (ImGui::SmallButton("Enfocar vista aquí")) {
-                            state.camera.target = glm::vec3(selected_guide->transform.position);
-                            state.camera.distance = std::clamp(static_cast<float>(glm::length(selected_guide->transform.scale)) * 2.2f, 2.0f, 40.0f);
+                        if (ImGui::SmallButton("Apoyar suelo (G)")) {
+                            const double gh = (!state.project.groups.empty())
+                                ? state.project.groups[state.active_group_idx].environment.ground_plane_height : 0.0;
+                            selected_guide->transform.position.y = (selected_guide->shape == ProxyGuideShape::Plane)
+                                ? gh : (gh + selected_guide->transform.scale.y * 0.5);
                         }
                         ImGui::SameLine();
-                        if (ImGui::SmallButton("Eliminar guía")) {
+                        if (ImGui::SmallButton("Duplicar")) {
                             if (Group* gg = state.project.find_group(selected_guide_group_id)) {
-                                auto& vec = gg->environment.guide_objects;
-                                vec.erase(std::remove_if(vec.begin(), vec.end(),
-                                    [&](const ProxyGuideObject& item) { return item.id == selected_guide->id; }), vec.end());
-                                state.log("Guía 3D eliminada: " + state.selected_guide_id);
-                                state.selected_guide_id.clear();
-                                state.selection_kind = SelectionKind::PhotoCamera;
-                                selected_guide = nullptr;
+                                ProxyGuideObject dup = *selected_guide;
+                                dup.id = "guide-" + std::to_string(gg->environment.guide_objects.size() + 1) + "-" + std::to_string(frame_counter);
+                                dup.name += " (copia)";
+                                dup.instance_id += "-2";
+                                dup.transform.position.x += 0.35;
+                                register_instance_id_if_missing(state.project, dup.instance_id, dup.name, dup.color);
+                                const std::string dup_id = dup.id;
+                                gg->environment.guide_objects.push_back(std::move(dup));
+                                state.selected_guide_id = dup_id;
+                                selected_guide = find_guide_in_project(state.project, dup_id, &selected_guide_group_id);
+                                state.log("Guía 3D duplicada: " + dup_id);
+                            }
+                        }
+
+                        if (selected_guide) {
+                            if (ImGui::SmallButton("Enfocar vista (F)")) {
+                                state.camera.target = glm::vec3(selected_guide->transform.position);
+                                state.camera.distance = std::clamp(static_cast<float>(glm::length(selected_guide->transform.scale)) * 2.2f, 2.0f, 40.0f);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Eliminar guía")) {
+                                const std::string del_id = selected_guide->id;
+                                if (Group* gg = state.project.find_group(selected_guide_group_id)) {
+                                    auto& vec = gg->environment.guide_objects;
+                                    vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                        [&](const ProxyGuideObject& item) { return item.id == del_id; }), vec.end());
+                                    state.project.mark_dependents_dirty(selected_guide_group_id);
+                                    state.log("Guía 3D eliminada: " + del_id);
+                                    state.selected_guide_id.clear();
+                                    state.selection_kind = SelectionKind::PhotoCamera;
+                                    state.gizmo_active_axis = -1;
+                                    state.gizmo_hovered_axis = -1;
+                                    selected_guide = nullptr;
+                                }
                             }
                         }
                     } else {
@@ -1742,12 +2139,14 @@ int main(int argc, char* argv[]) {
                                     if (counts[cidx + 1] == 0) continue;
                                     const auto cls = static_cast<SemanticClass>(cidx);
                                     const glm::vec3 col = default_color_for(cls);
-                                    ImGui::PushID(static_cast<int>(100 + cidx));
+                                    ImGui::PushID("bm_row");
+                                    ImGui::PushID(static_cast<int>(cidx));
                                     ImGui::ColorButton("##bmcol", ImVec4(col.r, col.g, col.b, 1.0f),
                                                        ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker, ImVec2(11.0f, 11.0f));
                                     ImGui::SameLine();
                                     ImGui::Text("%zu: %s (%.1f%%)", cidx + 1, semantic_label_es(cls),
                                                 (static_cast<double>(counts[cidx + 1]) * 100.0) / total_px);
+                                    ImGui::PopID();
                                     ImGui::PopID();
                                 }
                             }
@@ -1787,7 +2186,8 @@ int main(int argc, char* argv[]) {
                         int erase_sc = -1;
                         for (std::size_t si = 0; si < selected_photo->structural_constraints.size(); ++si) {
                             auto& sc = selected_photo->structural_constraints[si];
-                            ImGui::PushID(static_cast<int>(500 + si));
+                            ImGui::PushID("sc_row");
+                            ImGui::PushID(static_cast<int>(si));
                             const char* tag = (sc.kind == StructuralConstraintKind::VerticalLine) ? "[V]"
                                             : (sc.kind == StructuralConstraintKind::HorizontalLine) ? "[H]"
                                             : "[LISA]";
@@ -1805,6 +2205,7 @@ int main(int argc, char* argv[]) {
                             } else {
                                 ImGui::Checkbox("Sin rugosidad (plano)", &sc.enforce_zero_roughness);
                             }
+                            ImGui::PopID();
                             ImGui::PopID();
                         }
                         if (erase_sc >= 0) {
@@ -1929,35 +2330,124 @@ int main(int argc, char* argv[]) {
             ImGui::Separator();
 
             if (state.bottom_tab == 0) {
-                if (ImGui::BeginChild("##PhotoStrip", ImVec2(0.0f, 0.0f), false, ImGuiWindowFlags_HorizontalScrollbar)) {
-                    if (resolved_opt && !resolved_opt->cameras.empty()) {
-                        const float card_w = 132.0f;
-                        const float card_h = std::max(72.0f, ImGui::GetContentRegionAvail().y - 6.0f);
-                        const float thumb_h = std::max(44.0f, card_h - 34.0f);
+                // Compact Triage & Filter Bar (blurry count, threshold slider, 1-click exclude all blurry, quick filters)
+                std::size_t total_c = 0, analyzed_c = 0, blurry_c = 0, excl_c = 0, prior_c = 0, unrev_c = 0;
+                if (resolved_opt) {
+                    total_c = resolved_opt->cameras.size();
+                    for (const auto& cam : resolved_opt->cameras) {
+                        const Photo* ph = state.project.find_photo(cam.photo_id);
+                        if (!ph) continue;
+                        if (ph->sharpness_score >= 0.0) {
+                            ++analyzed_c;
+                            if (ph->sharpness_score < state.blur_threshold) ++blurry_c;
+                        }
+                        if (ph->excluded_blurry) ++excl_c;
+                        if (cam.world_prior_pose.has_value()) ++prior_c;
+                        if (!ph->excluded_blurry && ph->mask_review_state != MaskReviewState::Reviewed) ++unrev_c;
+                    }
+                }
 
+                auto filter_chip = [&](const char* lbl, PhotoFilter f) {
+                    const bool active = (state.photo_filter == f);
+                    ImGui::PushStyleColor(ImGuiCol_Button, active ? ImVec4(0.24f, 0.56f, 0.78f, 1.0f) : ImVec4(0.19f, 0.21f, 0.25f, 1.0f));
+                    if (ImGui::SmallButton(lbl)) state.photo_filter = f;
+                    ImGui::PopStyleColor();
+                };
+                char fbuf[48];
+                std::snprintf(fbuf, sizeof(fbuf), "Todas (%zu)", total_c); filter_chip(fbuf, PhotoFilter::All); ImGui::SameLine();
+                std::snprintf(fbuf, sizeof(fbuf), "Activas (%zu)", total_c - excl_c); filter_chip(fbuf, PhotoFilter::Active); ImGui::SameLine();
+                std::snprintf(fbuf, sizeof(fbuf), "Borrosas [!] (%zu)", blurry_c); filter_chip(fbuf, PhotoFilter::Blurry); ImGui::SameLine();
+                std::snprintf(fbuf, sizeof(fbuf), "Excluidas [X] (%zu)", excl_c); filter_chip(fbuf, PhotoFilter::Excluded); ImGui::SameLine();
+                std::snprintf(fbuf, sizeof(fbuf), "Con Prior (%zu)", prior_c); filter_chip(fbuf, PhotoFilter::WithPrior); ImGui::SameLine();
+                std::snprintf(fbuf, sizeof(fbuf), "Sin revisar (%zu)", unrev_c); filter_chip(fbuf, PhotoFilter::Unreviewed); ImGui::SameLine();
+
+                ImGui::TextDisabled("| Nitidez:"); ImGui::SameLine();
+                float thr = static_cast<float>(state.blur_threshold);
+                ImGui::SetNextItemWidth(68.0f);
+                if (ImGui::DragFloat("##blurthr", &thr, 2.0f, 10.0f, 500.0f, "< %.0f")) {
+                    state.blur_threshold = thr;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Excluir borrosas") && resolved_opt) {
+                    std::size_t newly = 0;
+                    for (const auto& cam : resolved_opt->cameras) {
+                        if (Photo* ph = state.project.find_photo(cam.photo_id)) {
+                            if (ph->sharpness_score >= 0.0 && ph->sharpness_score < state.blur_threshold && !ph->excluded_blurry) {
+                                ph->excluded_blurry = true;
+                                ++newly;
+                            }
+                        }
+                    }
+                    state.log("Excluidas " + std::to_string(newly) + " foto(s) borrosa(s) (< " +
+                              std::to_string(static_cast<int>(state.blur_threshold)) + ").");
+                }
+                ImGui::SameLine();
+                ImGui::Checkbox("Auto-sig (X)", &state.auto_advance_on_exclude);
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%zu/%zu analizadas | Base: %s)", analyzed_c, total_c,
+                                    semantic_label_es(state.project.default_unassigned_class));
+
+                if (ImGui::BeginChild("##PhotoStrip", ImVec2(0.0f, 0.0f), false, ImGuiWindowFlags_HorizontalScrollbar)) {
+                    // Horizontal wheel scroll across hundreds of photos
+                    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+                        const float wheel = ImGui::GetIO().MouseWheel;
+                        if (std::abs(wheel) > 0.01f) {
+                            ImGui::SetScrollX(std::max(0.0f, ImGui::GetScrollX() - wheel * 160.0f));
+                        }
+                    }
+
+                    if (resolved_opt && !resolved_opt->cameras.empty()) {
+                        const float card_w = 136.0f;
+                        const float card_h = std::max(72.0f, ImGui::GetContentRegionAvail().y - 6.0f);
+                        const float thumb_h = std::max(44.0f, card_h - 36.0f);
+                        const std::filesystem::path proj_root_fs = path_from_utf8(state.project.root_directory);
+
+                        std::size_t shown_cards = 0;
                         for (std::size_t i = 0; i < resolved_opt->cameras.size(); ++i) {
-                            if (i > 0) ImGui::SameLine();
                             const auto& cam = resolved_opt->cameras[i];
-                            const bool is_sel = (i == state.selected_camera_idx);
+                            Photo* mut_ph = state.project.find_photo(cam.photo_id);
+                            if (!photo_matches_filter(mut_ph, cam, state.photo_filter, state.blur_threshold)) {
+                                continue;
+                            }
+                            if (shown_cards > 0) ImGui::SameLine();
+                            ++shown_cards;
+
+                            const bool is_sel = (state.selection_kind == SelectionKind::PhotoCamera &&
+                                                 i == state.selected_camera_idx);
+                            const bool is_excl = (mut_ph && mut_ph->excluded_blurry);
+                            const bool is_blur = (mut_ph && mut_ph->sharpness_score >= 0.0 && mut_ph->sharpness_score < state.blur_threshold);
+                            const bool is_rev = (mut_ph && mut_ph->mask_review_state == MaskReviewState::Reviewed);
 
                             ImGui::PushID(static_cast<int>(i));
-                            ImGui::PushStyleColor(ImGuiCol_ChildBg, is_sel ? ImVec4(0.24f, 0.22f, 0.16f, 1.0f) : ImVec4(0.15f, 0.16f, 0.19f, 1.0f));
-                            ImGui::PushStyleColor(ImGuiCol_Border, is_sel ? ImVec4(0.95f, 0.68f, 0.22f, 1.0f) : ImVec4(0.25f, 0.28f, 0.33f, 1.0f));
+                            const ImVec4 bg_col = is_sel ? ImVec4(0.24f, 0.22f, 0.16f, 1.0f)
+                                                : is_excl ? ImVec4(0.20f, 0.13f, 0.14f, 1.0f)
+                                                          : ImVec4(0.15f, 0.16f, 0.19f, 1.0f);
+                            const ImVec4 bd_col = is_sel ? ImVec4(0.95f, 0.68f, 0.22f, 1.0f)
+                                                : is_excl ? ImVec4(0.84f, 0.26f, 0.22f, 1.0f)
+                                                : is_blur ? ImVec4(0.96f, 0.56f, 0.20f, 1.0f)
+                                                          : ImVec4(0.25f, 0.28f, 0.33f, 1.0f);
+                            ImGui::PushStyleColor(ImGuiCol_ChildBg, bg_col);
+                            ImGui::PushStyleColor(ImGuiCol_Border, bd_col);
 
-                            Photo* mut_ph = state.project.find_photo(cam.photo_id);
                             if (ImGui::BeginChild("##card", ImVec2(card_w, card_h), true, ImGuiWindowFlags_NoScrollbar)) {
-                                // Only decode/upload thumbnail if this card is actually visible in the scroll strip!
+                                if (is_sel && state.scroll_to_selected_photo) {
+                                    ImGui::SetScrollHereX(0.5f);
+                                }
                                 const bool card_visible = ImGui::IsRectVisible(ImVec2(card_w, card_h));
                                 const LoadedTexture* tex = (mut_ph && card_visible)
-                                    ? state.tex_cache.get_thumbnail_lazy(*mut_ph, state.project.root_directory)
+                                    ? state.tex_cache.get_thumbnail_lazy(*mut_ph, proj_root_fs)
                                     : nullptr;
                                 if (tex && mut_ph && mut_ph->sharpness_score < 0.0 && tex->sharpness_score >= 0.0) {
                                     mut_ph->sharpness_score = tex->sharpness_score;
                                 }
+
+                                const ImVec2 thumb_pos = ImGui::GetCursorScreenPos();
+                                const ImVec2 thumb_sz(card_w - 22.0f, thumb_h - 6.0f);
                                 if (tex && tex->gl_id != 0) {
+                                    const ImVec4 tint = is_excl ? ImVec4(0.45f, 0.36f, 0.36f, 0.85f) : ImVec4(1, 1, 1, 1);
                                     if (ImGui::ImageButton("##thumb",
                                                            static_cast<ImTextureID>(static_cast<uintptr_t>(tex->gl_id)),
-                                                           ImVec2(card_w - 22.0f, thumb_h - 6.0f))) {
+                                                           thumb_sz, ImVec2(0, 0), ImVec2(1, 1), ImVec4(0, 0, 0, 0), tint)) {
                                         state.selected_camera_idx = i;
                                         state.selection_kind = SelectionKind::PhotoCamera;
                                     }
@@ -1973,11 +2463,98 @@ int main(int argc, char* argv[]) {
                                         state.selection_kind = SelectionKind::PhotoCamera;
                                     }
                                 }
+
+                                // Right-click context menu directly on any photo thumbnail
+                                if (mut_ph && ImGui::BeginPopupContextItem("##card_ctx")) {
+                                    if (ImGui::MenuItem(is_excl ? "Restaurar foto (incluir)" : "Excluir foto borrosa [X]")) {
+                                        mut_ph->excluded_blurry = !mut_ph->excluded_blurry;
+                                    }
+                                    if (ImGui::MenuItem("Abrir Capas 2D")) {
+                                        state.selected_camera_idx = i;
+                                        state.selection_kind = SelectionKind::PhotoCamera;
+                                        state.center_mode = CenterViewMode::PhotoLayers2D;
+                                    }
+                                    if (ImGui::MenuItem("Colocar Prior desde mi vista 3D")) {
+                                        mut_ph->set_prior_pose_safe(CameraPose::look_at(
+                                            glm::dvec3(state.camera.position()), glm::dvec3(state.camera.target), Provenance::Manual, 0.85));
+                                        state.selected_camera_idx = i;
+                                        state.selection_kind = SelectionKind::PhotoCamera;
+                                        state.project.mark_dependents_dirty(cam.source_group_id);
+                                    }
+                                    if (mut_ph->prior_pose.has_value() && ImGui::MenuItem("Quitar Prior")) {
+                                        mut_ph->prior_pose.reset();
+                                        state.project.mark_dependents_dirty(cam.source_group_id);
+                                    }
+                                    if (ImGui::MenuItem(is_rev ? "Desmarcar Revisada" : "Marcar Revisada (OK)")) {
+                                        mut_ph->mask_review_state = is_rev ? MaskReviewState::InProgress : MaskReviewState::Reviewed;
+                                    }
+                                    ImGui::EndPopup();
+                                }
+
+                                // Visual overlays on thumbnail (strike-through if excluded, status badges, semantic color bar)
+                                ImDrawList* cdl = ImGui::GetWindowDrawList();
+                                const ImVec2 tmin = thumb_pos;
+                                const ImVec2 tmax(thumb_pos.x + thumb_sz.x + 6.0f, thumb_pos.y + thumb_sz.y + 6.0f);
+                                if (is_excl) {
+                                    cdl->AddLine(tmin, tmax, IM_COL32(235, 68, 56, 210), 2.0f);
+                                    cdl->AddLine(ImVec2(tmax.x, tmin.y), ImVec2(tmin.x, tmax.y), IM_COL32(235, 68, 56, 210), 2.0f);
+                                }
+
+                                // Top-left compact status badges ([!] blurry, [P] prior, [OK] reviewed)
+                                float bx = tmin.x + 3.0f;
+                                const float by = tmin.y + 3.0f;
+                                auto draw_badge = [&](const char* txt, ImU32 bg) {
+                                    const ImVec2 ts = ImGui::CalcTextSize(txt);
+                                    cdl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + ts.x + 6.0f, by + 16.0f), bg, 3.0f);
+                                    cdl->AddText(ImVec2(bx + 3.0f, by), IM_COL32(255, 255, 255, 255), txt);
+                                    bx += ts.x + 8.0f;
+                                };
+                                if (is_blur) draw_badge("!", IM_COL32(230, 118, 28, 235));
+                                if (cam.world_prior_pose.has_value()) draw_badge("P", IM_COL32(34, 152, 212, 235));
+                                if (is_rev) draw_badge("OK", IM_COL32(42, 168, 86, 235));
+
+                                // Mini semantic class color strip along bottom edge of thumbnail
+                                if (mut_ph && mut_ph->mask_class_bitmask != 0) {
+                                    float sx = tmin.x + 2.0f;
+                                    const float sy = tmax.y - 5.0f;
+                                    for (std::size_t ci = 0; ci < kSemanticClassCount; ++ci) {
+                                        if ((mut_ph->mask_class_bitmask & (1u << ci)) == 0) continue;
+                                        const glm::vec3 cc = default_color_for(static_cast<SemanticClass>(ci));
+                                        cdl->AddRectFilled(ImVec2(sx, sy), ImVec2(sx + 10.0f, sy + 4.0f),
+                                                           IM_COL32(static_cast<int>(cc.r * 255), static_cast<int>(cc.g * 255), static_cast<int>(cc.b * 255), 240));
+                                        sx += 11.0f;
+                                    }
+                                }
+
+                                // Top-right inline clickable [X] / [+] exclude toggle directly on the photo card!
+                                if (mut_ph) {
+                                    const ImVec2 saved_cur = ImGui::GetCursorPos();
+                                    ImGui::SetCursorPos(ImVec2(card_w - 30.0f, 6.0f));
+                                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 1.0f));
+                                    ImGui::PushStyleColor(ImGuiCol_Button, is_excl
+                                        ? ImVec4(0.84f, 0.22f, 0.20f, 0.95f)
+                                        : (is_blur ? ImVec4(0.86f, 0.42f, 0.14f, 0.92f) : ImVec4(0.14f, 0.16f, 0.20f, 0.78f)));
+                                    if (ImGui::SmallButton(is_excl ? "+" : "X")) {
+                                        mut_ph->excluded_blurry = !mut_ph->excluded_blurry;
+                                        state.log(std::string(mut_ph->excluded_blurry ? "Foto excluida: " : "Foto incluida: ") + mut_ph->name);
+                                    }
+                                    if (ImGui::IsItemHovered()) {
+                                        ImGui::SetTooltip(is_excl ? "Restaurar esta foto en SfM/textura" : "Excluir esta foto (borrosa/descartada)");
+                                    }
+                                    ImGui::PopStyleColor();
+                                    ImGui::PopStyleVar();
+                                    ImGui::SetCursorPos(saved_cur);
+                                }
+
                                 ImGui::TextUnformatted(cam.photo_name.c_str());
                             }
                             ImGui::EndChild();
                             ImGui::PopStyleColor(2);
                             ImGui::PopID();
+                        }
+                        state.scroll_to_selected_photo = false;
+                        if (shown_cards == 0) {
+                            ImGui::TextDisabled("Ninguna foto coincide con el filtro actual.");
                         }
                     } else {
                         ImGui::TextDisabled("Sin fotos en este grupo. Pulsa '+ Fotos' en el menú superior para importar.");
@@ -1986,7 +2563,7 @@ int main(int argc, char* argv[]) {
                 ImGui::EndChild();
             } else {
                 if (ImGui::BeginChild("##ConsoleLogs", ImVec2(0.0f, 0.0f), false)) {
-                    ImGui::TextDisabled("Archivo de log: %s", current_log_file_path().string().c_str());
+                    ImGui::TextDisabled("Archivo de log: %s", path_to_utf8(current_log_file_path()).c_str());
                     ImGui::Separator();
                     for (const auto& line : state.console_logs) {
                         ImGui::TextUnformatted(line.c_str());
@@ -2190,9 +2767,9 @@ int main(int argc, char* argv[]) {
                 }
 
                 if (state.show_guides) {
-                    const MeshPreview box_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
-                    const MeshPreview plane_mesh = build_proxy_guide_mesh(ProxyGuideShape::Plane);
-                    const MeshPreview cyl_mesh = build_proxy_guide_mesh(ProxyGuideShape::Cylinder);
+                    static const MeshPreview box_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
+                    static const MeshPreview plane_mesh = build_proxy_guide_mesh(ProxyGuideShape::Plane);
+                    static const MeshPreview cyl_mesh = build_proxy_guide_mesh(ProxyGuideShape::Cylinder);
 
                     for (const auto& rg : scene.guides) {
                         if (!rg.guide.visible) continue;
@@ -2220,9 +2797,14 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
+                const std::filesystem::path proj_root_3d = path_from_utf8(state.project.root_directory);
                 std::vector<RenderLineVertex> links;
                 for (std::size_t i = 0; i < scene.cameras.size(); ++i) {
                     const auto& cam = scene.cameras[i];
+                    Photo* cph = state.project.find_photo(cam.photo_id);
+                    if (state.hide_excluded_in_3d && cph && cph->excluded_blurry) {
+                        continue;
+                    }
                     const bool is_sel = (state.selection_kind == SelectionKind::PhotoCamera &&
                                          i == state.selected_camera_idx);
 
@@ -2230,8 +2812,8 @@ int main(int argc, char* argv[]) {
                     if (state.show_camera_thumbnails &&
                         ((state.show_priors && cam.world_prior_pose.has_value()) ||
                          (state.show_computed && cam.world_computed_pose.has_value()))) {
-                        if (Photo* cph = state.project.find_photo(cam.photo_id)) {
-                            if (const LoadedTexture* t = state.tex_cache.get_thumbnail_lazy(*cph, state.project.root_directory)) {
+                        if (cph) {
+                            if (const LoadedTexture* t = state.tex_cache.get_thumbnail_lazy(*cph, proj_root_3d)) {
                                 thumb_tex_id = t->gl_id;
                                 if (cph->sharpness_score < 0.0 && t->sharpness_score >= 0.0) {
                                     cph->sharpness_score = t->sharpness_score;
@@ -2289,6 +2871,7 @@ int main(int argc, char* argv[]) {
         SDL_GL_SwapWindow(window);
     }
 
+    state.patask_bridge.stop();
     state.layer_editor.release_gpu_resources();
     state.tex_cache.shutdown();
     imgui_bridge.shutdown();

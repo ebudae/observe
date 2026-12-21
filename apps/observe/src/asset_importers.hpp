@@ -31,8 +31,9 @@ struct ImportedModelResult {
     std::string* error_out = nullptr);
 
 [[nodiscard]] bool probe_photo_dimensions(const std::filesystem::path& file_path, int& out_w, int& out_h);
+[[nodiscard]] std::string sanitize_filename_component(std::string_view raw);
 
-// Saves/loads an indexed 8-bit grayscale PNG where pixel value = class label (0=Unassigned, 1..9=classes).
+// Saves/loads an indexed 8-bit grayscale PNG (0=Base/Unassigned, 1..10=classes) plus optional companion .oinst panoptic instance map.
 bool save_class_mask_png(const observe::core::SemanticBitmapMask& mask,
                          const std::filesystem::path& output_path,
                          std::string* error_out = nullptr);
@@ -60,7 +61,14 @@ public:
     const LoadedTexture* get_thumbnail_lazy(const observe::core::Photo& photo,
                                             const std::filesystem::path& project_root);
 
-    // Number of thumbnails currently queued or decoding in background worker threads.
+    // Enqueues background sharpness + disk-cache analysis for all photos without uploading 200+ textures to VRAM.
+    void enqueue_background_analysis(const std::vector<observe::core::Photo>& photos,
+                                     const std::filesystem::path& project_root);
+
+    // Applies newly computed background sharpness scores onto project.photos (call once per frame).
+    std::size_t drain_completed_sharpness(observe::core::Project& project);
+
+    // Number of thumbnails or analysis jobs currently queued or running in background worker threads.
     [[nodiscard]] std::size_t pending_thumbnail_count() const;
 
     // High-res texture (~1600px max) for the single active photo in the 2D Layer Editor.
@@ -77,14 +85,22 @@ private:
         std::filesystem::path project_root;
         float demo_cam_x = 0.0f;
         std::uint64_t generation = 0;
+        bool upload_to_gpu = true;
     };
 
     struct DecodedThumb {
         std::string key;
+        std::string photo_id;
         std::vector<unsigned char> rgba;
         int width = 0;
         int height = 0;
         bool is_placeholder = false;
+        double sharpness_score = -1.0;
+        std::uint64_t generation = 0;
+    };
+
+    struct SharpnessResult {
+        std::string photo_id;
         double sharpness_score = -1.0;
         std::uint64_t generation = 0;
     };
@@ -100,7 +116,9 @@ private:
     std::condition_variable queue_cv_;
     std::deque<ThumbJob> pending_jobs_;
     std::unordered_set<std::string> in_flight_keys_;
+    std::unordered_set<std::string> analyzed_keys_;
     std::vector<DecodedThumb> completed_thumbs_;
+    std::vector<SharpnessResult> completed_sharpness_;
     std::vector<std::thread> workers_;
     std::uint64_t generation_ = 1;
     std::size_t active_workers_ = 0;

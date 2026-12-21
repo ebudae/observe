@@ -70,6 +70,7 @@ StageResult SemanticValidationStage::execute(PipelineContext& ctx, const Progres
     }
 
     ctx.photos_with_priors = 0;
+    ctx.excluded_blurry_photos = 0;
     ctx.valid_sfm_regions = 0;
     ctx.excluded_regions = 0;
     ctx.identified_regions = 0;
@@ -78,11 +79,20 @@ StageResult SemanticValidationStage::execute(PipelineContext& ctx, const Progres
     const std::size_t total = scene->cameras.size();
     for (std::size_t i = 0; i < total; ++i) {
         const auto& cam = scene->cameras[i];
+        const Photo* photo = ctx.project->find_photo(cam.photo_id);
+        if (photo && photo->excluded_blurry) {
+            ++ctx.excluded_blurry_photos;
+            if (progress && total > 0) {
+                progress(static_cast<float>(i + 1) / static_cast<float>(total), "Skipping excluded blurry photo");
+            }
+            continue;
+        }
+
         if (cam.world_prior_pose.has_value()) {
             ++ctx.photos_with_priors;
         }
 
-        if (const Photo* photo = ctx.project->find_photo(cam.photo_id)) {
+        if (photo) {
             for (const auto& reg : photo->regions) {
                 const auto policy = ctx.project->effective_policy(cam.source_group_id, reg.semantic_class);
                 if (policy.sfm_intra_group == SfmUsage::Exclude) {
@@ -104,8 +114,10 @@ StageResult SemanticValidationStage::execute(PipelineContext& ctx, const Progres
         }
     }
 
+    const std::size_t active_photos = total - ctx.excluded_blurry_photos;
     ctx.logs.push_back("Validated group '" + scene->group_name + "': " +
-                       std::to_string(total) + " photos (" +
+                       std::to_string(active_photos) + "/" + std::to_string(total) + " active photos (" +
+                       std::to_string(ctx.excluded_blurry_photos) + " excluded blurry, " +
                        std::to_string(ctx.photos_with_priors) + " with priors), " +
                        std::to_string(ctx.valid_sfm_regions) + " SfM-eligible regions, " +
                        std::to_string(ctx.excluded_regions) + " excluded regions.");

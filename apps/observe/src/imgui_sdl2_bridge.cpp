@@ -32,11 +32,13 @@ ImGuiKey sdl_keycode_to_imgui_key(SDL_Keycode key) {
         case SDLK_LALT: return ImGuiKey_LeftAlt;
         case SDLK_RALT: return ImGuiKey_RightAlt;
         case SDLK_a: return ImGuiKey_A;
+        case SDLK_b: return ImGuiKey_B;
         case SDLK_c: return ImGuiKey_C;
         case SDLK_d: return ImGuiKey_D;
         case SDLK_e: return ImGuiKey_E;
         case SDLK_f: return ImGuiKey_F;
         case SDLK_g: return ImGuiKey_G;
+        case SDLK_h: return ImGuiKey_H;
         case SDLK_i: return ImGuiKey_I;
         case SDLK_j: return ImGuiKey_J;
         case SDLK_k: return ImGuiKey_K;
@@ -48,6 +50,8 @@ ImGuiKey sdl_keycode_to_imgui_key(SDL_Keycode key) {
         case SDLK_q: return ImGuiKey_Q;
         case SDLK_r: return ImGuiKey_R;
         case SDLK_s: return ImGuiKey_S;
+        case SDLK_t: return ImGuiKey_T;
+        case SDLK_u: return ImGuiKey_U;
         case SDLK_v: return ImGuiKey_V;
         case SDLK_w: return ImGuiKey_W;
         case SDLK_x: return ImGuiKey_X;
@@ -64,6 +68,8 @@ ImGuiKey sdl_keycode_to_imgui_key(SDL_Keycode key) {
         case SDLK_8: return ImGuiKey_8;
         case SDLK_9: return ImGuiKey_9;
         case SDLK_MINUS: return ImGuiKey_Minus;
+        case SDLK_EQUALS: return ImGuiKey_Equal;
+        case SDLK_PLUS: return ImGuiKey_Equal;
         case SDLK_PERIOD: return ImGuiKey_Period;
         case SDLK_COMMA: return ImGuiKey_Comma;
         case SDLK_LEFTBRACKET: return ImGuiKey_LeftBracket;

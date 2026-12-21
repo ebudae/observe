@@ -100,48 +100,63 @@ std::optional<StructuralConstraintKind> structural_constraint_kind_from_string(s
     return std::nullopt;
 }
 
+namespace {
+
+glm::dquat safe_normalize_quat(const glm::dquat& q) noexcept {
+    if (!std::isfinite(q.w) || !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z)) {
+        return {1.0, 0.0, 0.0, 0.0};
+    }
+    const double n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
+    if (n2 < 1e-12) {
+        return {1.0, 0.0, 0.0, 0.0};
+    }
+    return glm::normalize(q);
+}
+
+} // namespace
+
 glm::dmat4 Transform3D::to_matrix() const noexcept {
     const glm::dmat4 t = glm::translate(glm::dmat4(1.0), position);
-    const glm::dmat4 r = glm::toMat4(glm::normalize(rotation));
+    const glm::dmat4 r = glm::toMat4(safe_normalize_quat(rotation));
     const glm::dmat4 s = glm::scale(glm::dmat4(1.0), scale);
     return t * r * s;
 }
 
 glm::dvec3 Transform3D::transform_point(const glm::dvec3& pt) const noexcept {
-    const glm::dquat q = glm::normalize(rotation);
+    const glm::dquat q = safe_normalize_quat(rotation);
     return position + (q * (scale * pt));
 }
 
 Transform3D Transform3D::compose(const Transform3D& parent, const Transform3D& child) noexcept {
     Transform3D out;
     out.scale = parent.scale * child.scale;
-    out.rotation = glm::normalize(parent.rotation * child.rotation);
+    out.rotation = safe_normalize_quat(safe_normalize_quat(parent.rotation) * safe_normalize_quat(child.rotation));
     out.position = parent.transform_point(child.position);
     return out;
 }
 
 glm::dmat4 CameraPose::to_world_matrix() const noexcept {
     const glm::dmat4 t = glm::translate(glm::dmat4(1.0), position);
-    const glm::dmat4 r = glm::toMat4(glm::normalize(orientation));
+    const glm::dmat4 r = glm::toMat4(safe_normalize_quat(orientation));
     return t * r;
 }
 
 glm::dvec3 CameraPose::forward() const noexcept {
-    return glm::normalize(glm::normalize(orientation) * glm::dvec3(0.0, 0.0, -1.0));
+    return glm::normalize(safe_normalize_quat(orientation) * glm::dvec3(0.0, 0.0, -1.0));
 }
 
 glm::dvec3 CameraPose::right() const noexcept {
-    return glm::normalize(glm::normalize(orientation) * glm::dvec3(1.0, 0.0, 0.0));
+    return glm::normalize(safe_normalize_quat(orientation) * glm::dvec3(1.0, 0.0, 0.0));
 }
 
 glm::dvec3 CameraPose::up() const noexcept {
-    return glm::normalize(glm::normalize(orientation) * glm::dvec3(0.0, 1.0, 0.0));
+    return glm::normalize(safe_normalize_quat(orientation) * glm::dvec3(0.0, 1.0, 0.0));
 }
 
 CameraPose CameraPose::transformed_by(const Transform3D& parent_transform) const noexcept {
     CameraPose out = *this;
     out.position = parent_transform.transform_point(position);
-    out.orientation = glm::normalize(parent_transform.rotation * orientation);
+    out.orientation = safe_normalize_quat(safe_normalize_quat(parent_transform.rotation) * safe_normalize_quat(orientation));
     return out;
 }
 

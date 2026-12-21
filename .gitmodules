@@ -1,0 +1,3 @@
+[submodule "third_party/patask-bridge-sdk"]
+	path = third_party/patask-bridge-sdk
+	url = https://github.com/ebudae/patask-bridge-sdk.git
