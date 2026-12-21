@@ -1,0 +1,61 @@
+#pragma once
+
+#include "observe/core/semantics.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace observe::core {
+
+struct EnvironmentPoint {
+    glm::dvec3 position{0.0, 0.0, 0.0};
+    glm::vec3 color{0.8f, 0.8f, 0.8f};
+    SemanticClass semantic_class = SemanticClass::Static;
+    std::string instance_id;
+    float confidence = 1.0f;
+    std::string source_group_id; // Filled when composing merged groups
+};
+
+struct Environment {
+    std::vector<EnvironmentPoint> points;
+    bool has_ground_plane = true;
+    glm::dvec3 ground_plane_normal{0.0, 1.0, 0.0};
+    double ground_plane_height = 0.0;
+    glm::vec3 sky_zenith_color{0.10f, 0.18f, 0.34f};
+    glm::vec3 sky_horizon_color{0.25f, 0.36f, 0.50f};
+    std::string sky_env_map_path;
+};
+
+enum class ModelLayer {
+    StaticMain,
+    Foliage,
+    InstanceSubmesh
+};
+
+[[nodiscard]] std::string_view to_string(ModelLayer layer) noexcept;
+[[nodiscard]] std::optional<ModelLayer> model_layer_from_string(std::string_view s) noexcept;
+
+struct MeshPreview {
+    std::vector<glm::vec3> vertices;
+    std::vector<std::uint32_t> indices; // Triangle indices
+};
+
+struct ModelAsset {
+    std::string id;
+    std::string name;
+    ModelLayer layer = ModelLayer::StaticMain;
+    std::string instance_id;    // Populated when layer == InstanceSubmesh
+    std::string mesh_file_path; // Relative path (OBJ/PLY/glTF)
+    MeshPreview preview;
+};
+
+struct TextureSet {
+    std::string id;
+    std::string name;
+    std::string albedo_path;
+    std::string normal_path;
+    std::string roughness_path;
+};
+
+} // namespace observe::core

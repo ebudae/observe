@@ -1,0 +1,66 @@
+# Reglas Fijas del Proyecto ("Cerebro" para PaTask)
+
+Este documento define las **invariantes no negociables** de **Observe**. Toda decisión de arquitectura, tarea de implementación o revisión automática/humana debe cumplir estas reglas sin excepciones.
+
+---
+
+## R-01 · Stack tecnológico y licencias permisivas
+
+- **Lenguaje principal**: C++20 estándar (MSVC en Windows, manteniendo compatibilidad portable en el núcleo).
+- **UI y visor desktop**: **SDL2 + Dear ImGui + OpenGL** (con backend de renderizado abstraído para incorporar **Vulkan** sin reescribir la lógica de aplicación ni del dominio).
+- **Licencia obligatoria de dependencias del núcleo y la UI**: Licencias permisivas (MIT, BSD, Zlib, Apache 2.0). **Prohibido** introducir dependencias GPL/LGPL con acoplamiento estático o restricciones de redistribución comercial en `observe_core`, `observe_render` o `observe_app`.
+- **Integración con herramientas externas**: Motores externos (ej. COLMAP, OpenMVS) o modelos IA (ej. SAM 2, MASt3R, VGGT) se integrarán mediante **adaptadores desacoplados** (plugins, bibliotecas opcionales o subprocesos IPC), nunca acoplando directamente el núcleo de dominio a una herramienta concreta.
+
+## R-02 · Separación estricta entre dominio, render y UI
+
+- `observe_core` **no puede depender** de SDL2, OpenGL, Vulkan, ImGui ni ningún sistema de ventanas.
+- Toda operación de negocio (crear/editar grupos, mover priors, editar regiones semánticas, resolver fusiones no destructivas, guardar/cargar proyectos, filtrar correspondencias) debe residir en `observe_core` y ser verificable con pruebas unitarias headless (`observe_tests`).
+- `observe_render` implementa una interfaz `IRenderBackend` desacoplada de la API gráfica concreta (OpenGL inicial, Vulkan futuro).
+
+## R-03 · Manual primero, IA preparada desde el día 1
+
+- Todas las operaciones de posicionamiento previo (*priors*) y segmentación semántica deben ser **100% utilizables de forma manual** sin requerir ningún modelo de IA ni acceso a red.
+- Todo dato que pueda ser producido por un humano o por IA (poses previas, regiones/máscaras, asignaciones de `InstanceId`, propuestas de alineación entre grupos) **debe almacenar explícitamente**:
+  - `provenance`: `Manual | AiSuggested | AiVerified | Computed`
+  - `confidence`: valor normalizado `[0.0, 1.0]`
+- Un dato editado manualmente (`Manual`) o verificado (`AiVerified`) **nunca puede ser sobrescrito silenciosamente** por una inferencia automática de IA.
+
+## R-04 · Fusión de grupos estrictamente no destructiva
+
+- Fusionar dos o más grupos **nunca elimina, muta ni degrada** los grupos originales.
+- Un grupo fusionado (`GroupKind::Merged`) es un nodo compuesto dentro de un **grafo acíclico dirigido (DAG)** que referencia a sus grupos hijos junto con sus transformaciones relativas y restricciones de alineación.
+- El núcleo **debe rechazar** cualquier fusión que introduzca un ciclo en el grafo de grupos.
+- Cualquier edición posterior en un grupo hijo debe reflejarse en los grupos compuestos (marcándolos como pendientes de re-alineación/actualización si procede) sin romper referencias.
+
+## R-05 · Matriz de políticas semánticas obligatoria
+
+Toda foto soporta segmentación por clases semánticas gobernadas por políticas configurables con los siguientes valores por defecto obligatorios:
+
+| Clase | SfM intra-grupo | SfM entre grupos | En modelo 3D | En texturas | Reglas especiales |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `Sky` (Cielo) | No | No | No | No | Contribuye a fondo/entorno del cielo; excluido de geometría |
+| `Static` (Estáticos) | Sí (peso alto) | Sí (peso alto) | Sí (malla principal) | Sí | Base principal del cálculo y reconstrucción |
+| `Intermittent` (A veces sí / a veces no) | Sí (peso medio, misma sesión) | **No** | **No** | **No** | Puede ayudar a estimar poses dentro de una misma sesión, nunca contamina malla, texturas ni fusión entre sesiones |
+| `Dynamic` (En movimiento) | **No** | **No** | **No** | **No** | Excluido completamente de cálculo y reconstrucción |
+| `Person` (Personas) | **No** | **No** | **No** | **No** | Excluido completamente; clase diferenciada para detección IA y privacidad |
+| `Tree` (Árboles) | Bajo / Opcional | Bajo / Opcional | Sí (**capa separada**) | Sí (capa separada) | No debe degradar poses rígidas; reconstruible en malla/capa independiente |
+| `Ground` (Suelo) | Sí (peso alto) | Sí (peso alto) | Sí (malla principal) | Sí | Aporta restricción geométrica de plano base, eje vertical y escala |
+| `Identified` (Con ID) | Sí (ancla fuerte) | Sí (**ancla fuerte por ID**) | Sí (malla principal o **sub-malla aislada por ID**) | Sí | Requiere `InstanceId` para correspondencia inequívoca entre fotos y grupos |
+| `Repetitive` (Repetitivos) | **Restringido por prior/vecinos** | **Restringido por prior/ID** | Sí | Sí | Prohibido emparejar libremente por apariencia; requiere coherencia con prior de cámara o `InstanceId` |
+
+## R-06 · Convenciones matemáticas y espaciales
+
+- Sistema de coordenadas derecho (*right-handed*): **Y-up** (`+X` derecha, `+Y` arriba, `-Z` frente en espacio de cámara local).
+- Unidades en **metros** (`double` para poses/transformaciones de precisión y coordenadas de proyecto; `float` permitido en buffers de render GPU).
+- Orientación almacenada como **cuaternión unitario** (`w, x, y, z`) en persistencia y cálculo para evitar *gimbal lock*.
+
+## R-07 · Persistencia legible, versionada y reproducible
+
+- El archivo de proyecto `.observe.json` debe incluir `schema_version` semántico explícito.
+- Las rutas de fotos y assets dentro de un proyecto deben resolverse de forma **relativa al directorio del proyecto** siempre que sea posible, garantizando portabilidad entre equipos.
+- Toda modificación al formato de persistencia debe incluir prueba de ida y vuelta (*round-trip test*) en `observe_tests`.
+
+## R-08 · Calidad y verificación continua
+
+- Cada hito o tarea cerrada en el repositorio debe compilar sin errores en Windows MSVC (C++20) y pasar el 100% de la suite `ctest`.
+- Ningún módulo del pipeline fotogramétrico puede bloquear el hilo principal de la UI: los cálculos pesados deben diseñarse para ejecución asíncrona con progreso y cancelación.

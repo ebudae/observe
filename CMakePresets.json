@@ -1,0 +1,100 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-msvc-local",
+      "displayName": "Windows Visual Studio 2022 x64 (Local vcpkg - offline/fast)",
+      "description": "Reuses already installed packages from C:/Users/alas/source/vcpkg without manifest downloads.",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows-msvc-local",
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "C:/Users/alas/source/vcpkg/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_MANIFEST_MODE": "OFF",
+        "OBSERVE_BUILD_APP": "ON",
+        "OBSERVE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-ninja-local",
+      "displayName": "Windows Ninja + MSVC x64 (Local vcpkg - offline/fast)",
+      "description": "Fast Ninja build using MSVC (Developer Command Prompt / vcvars64) and local vcpkg packages.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-ninja-local",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_POLICY_DEFAULT_CMP0141": "NEW",
+        "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "Embedded",
+        "CMAKE_TOOLCHAIN_FILE": "C:/Users/alas/source/vcpkg/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_MANIFEST_MODE": "OFF",
+        "OBSERVE_BUILD_APP": "ON",
+        "OBSERVE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-msvc-manifest",
+      "displayName": "Windows Visual Studio 2022 x64 (vcpkg manifest + Dear ImGui)",
+      "description": "Installs dependencies declared in vcpkg.json including Dear ImGui (requires network on first run).",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows-msvc-manifest",
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "C:/Users/alas/source/vcpkg/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_MANIFEST_MODE": "ON",
+        "OBSERVE_BUILD_APP": "ON",
+        "OBSERVE_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-msvc-local",
+      "configurePreset": "windows-msvc-local",
+      "configuration": "Debug"
+    },
+    {
+      "name": "windows-msvc-local-release",
+      "configurePreset": "windows-msvc-local",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-ninja-local",
+      "configurePreset": "windows-ninja-local"
+    },
+    {
+      "name": "windows-msvc-manifest",
+      "configurePreset": "windows-msvc-manifest",
+      "configuration": "Debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-msvc-local",
+      "configurePreset": "windows-msvc-local",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-ninja-local",
+      "configurePreset": "windows-ninja-local",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-msvc-manifest",
+      "configurePreset": "windows-msvc-manifest",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+#pragma once
+
+#include "observe/render/render_backend.hpp"
+
+namespace observe::render {
+
+class OpenGLRenderBackend final : public IRenderBackend {
+public:
+    [[nodiscard]] std::string_view backend_name() const noexcept override { return "OpenGL"; }
+
+    void begin_frame(int width, int height, const glm::vec4& clear_color) override;
+    void set_camera(const glm::mat4& view, const glm::mat4& proj) override;
+
+    void draw_grid(float half_extent, float step, const glm::vec3& color) override;
+    void draw_axes(const glm::mat4& world_transform, float axis_length) override;
+    void draw_point_cloud(const std::vector<RenderPoint>& points, float point_size) override;
+    void draw_lines(const std::vector<RenderLineVertex>& line_vertices, float line_width) override;
+    void draw_camera_frustum(const glm::mat4& camera_to_world,
+                             float fov_y_deg,
+                             float aspect_ratio,
+                             float depth,
+                             const glm::vec3& color,
+                             bool highlight) override;
+    void draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,
+                             const std::vector<std::uint32_t>& indices,
+                             const glm::mat4& world_transform,
+                             const glm::vec3& color) override;
+
+    void end_frame() override;
+};
+
+} // namespace observe::render

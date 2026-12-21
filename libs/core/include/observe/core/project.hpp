@@ -1,0 +1,168 @@
+#pragma once
+
+#include "observe/core/environment.hpp"
+#include "observe/core/semantics.hpp"
+#include "observe/core/types.hpp"
+
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace observe::core {
+
+struct Photo {
+    std::string id;
+    std::string name;
+    std::string file_path;
+    int width = 1920;
+    int height = 1080;
+    std::string capture_session_id = "default-session";
+    CameraIntrinsics intrinsics;
+    std::optional<CameraPose> prior_pose;
+    std::optional<CameraPose> computed_pose;
+    std::vector<SemanticRegion> regions;
+
+    // Enforces Rule R-03: AI suggestions cannot overwrite Manual or AiVerified poses.
+    bool set_prior_pose_safe(const CameraPose& pose);
+    // Enforces Rule R-03 when updating an existing region by id.
+    bool upsert_region_safe(const SemanticRegion& region);
+
+    [[nodiscard]] double aspect_ratio() const noexcept;
+};
+
+enum class GroupKind {
+    Atomic,
+    Merged
+};
+
+[[nodiscard]] std::string_view to_string(GroupKind k) noexcept;
+[[nodiscard]] std::optional<GroupKind> group_kind_from_string(std::string_view s) noexcept;
+
+struct MergedGroupChild {
+    std::string child_group_id;
+    Transform3D transform;
+    bool locked = false;
+    Provenance provenance = Provenance::Manual;
+};
+
+enum class AlignmentConstraintType {
+    ManualTransform,
+    SharedInstanceId,
+    VisualBridgePhotos
+};
+
+[[nodiscard]] std::string_view to_string(AlignmentConstraintType t) noexcept;
+[[nodiscard]] std::optional<AlignmentConstraintType> alignment_constraint_type_from_string(std::string_view s) noexcept;
+
+struct AlignmentConstraint {
+    std::string id;
+    AlignmentConstraintType type = AlignmentConstraintType::ManualTransform;
+    std::string group_a_id;
+    std::string group_b_id;
+    std::string shared_instance_id;
+    std::string photo_a_id;
+    std::string photo_b_id;
+    double weight = 1.0;
+};
+
+struct Group {
+    std::string id;
+    std::string name;
+    std::string folder_path;
+    GroupKind kind = GroupKind::Atomic;
+    bool visible = true;
+    glm::vec3 accent_color{0.35f, 0.72f, 0.95f};
+
+    // Atomic group photo membership
+    std::vector<std::string> photo_ids;
+
+    // Optional group-level overrides over the project policy matrix
+    std::map<SemanticClass, SemanticClassPolicy> policy_overrides;
+
+    // Reconstructed visual results for this group
+    Environment environment;
+    std::vector<ModelAsset> models;
+    std::vector<TextureSet> textures;
+
+    // Non-destructive merge graph data (when kind == GroupKind::Merged)
+    std::vector<MergedGroupChild> merged_children;
+    std::vector<AlignmentConstraint> alignment_constraints;
+    bool dirty = false;
+};
+
+struct ResolvedCamera {
+    std::string photo_id;
+    std::string photo_name;
+    std::string source_group_id;
+    glm::vec3 source_group_color{0.35f, 0.72f, 0.95f};
+    std::optional<CameraPose> world_prior_pose;
+    std::optional<CameraPose> world_computed_pose;
+    double fov_y_deg = 50.0;
+    double aspect_ratio = 16.0 / 9.0;
+    std::size_t region_count = 0;
+};
+
+struct ResolvedModelInstance {
+    ModelAsset asset;
+    Transform3D world_transform;
+    std::string source_group_id;
+    glm::vec3 source_group_color{0.35f, 0.72f, 0.95f};
+};
+
+struct ResolvedGroupScene {
+    std::string group_id;
+    std::string group_name;
+    GroupKind kind = GroupKind::Atomic;
+    std::vector<ResolvedCamera> cameras;
+    std::vector<EnvironmentPoint> environment_points;
+    std::vector<ResolvedModelInstance> models;
+    std::vector<std::string> participating_group_ids;
+    std::vector<std::string> shared_instance_ids;
+};
+
+struct Project {
+    std::string schema_version = "1.0.0";
+    std::string id = "project-01";
+    std::string name = "Untitled Observe Project";
+    std::string root_directory;
+
+    SemanticPolicyMatrix policy_matrix = SemanticPolicyMatrix::make_default();
+    std::vector<InstanceDefinition> instances;
+    std::vector<Photo> photos;
+    std::vector<Group> groups;
+
+    [[nodiscard]] Photo* find_photo(std::string_view photo_id);
+    [[nodiscard]] const Photo* find_photo(std::string_view photo_id) const;
+
+    [[nodiscard]] Group* find_group(std::string_view group_id);
+    [[nodiscard]] const Group* find_group(std::string_view group_id) const;
+
+    [[nodiscard]] InstanceDefinition* find_instance(std::string_view instance_id);
+    [[nodiscard]] const InstanceDefinition* find_instance(std::string_view instance_id) const;
+
+    [[nodiscard]] SemanticClassPolicy effective_policy(std::string_view group_id, SemanticClass cls) const;
+
+    // Non-destructive group merge operations (Rule R-04)
+    [[nodiscard]] bool would_create_cycle(std::string_view parent_group_id,
+                                          std::string_view candidate_child_id) const;
+
+    Group* create_merged_group(std::string group_id,
+                               std::string group_name,
+                               std::vector<MergedGroupChild> children,
+                               std::vector<AlignmentConstraint> constraints = {},
+                               std::string* error_out = nullptr);
+
+    void mark_dependents_dirty(std::string_view edited_group_id);
+
+    [[nodiscard]] std::optional<ResolvedGroupScene> resolve_group_scene(std::string_view group_id,
+                                                                        std::string* error_out = nullptr) const;
+
+    // Cross-photo and cross-group InstanceId helpers
+    [[nodiscard]] std::vector<std::string> find_photos_with_instance(std::string_view instance_id) const;
+    [[nodiscard]] std::vector<std::string> find_shared_instances(std::string_view group_a_id,
+                                                                 std::string_view group_b_id) const;
+};
+
+} // namespace observe::core

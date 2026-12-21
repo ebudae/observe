@@ -1,0 +1,172 @@
+{
+  "project": {
+    "name": "Observe",
+    "key": "OBS",
+    "description": "Aplicación desktop nativa en C++20 para fotogrametría guiada por priors de cámara, segmentación semántica con IDs y fusión no destructiva de grupos.",
+    "license": "MIT",
+    "stack": [
+      "C++20",
+      "CMake",
+      "vcpkg",
+      "SDL2",
+      "Dear ImGui",
+      "OpenGL",
+      "Vulkan (planned)",
+      "glm",
+      "RapidJSON",
+      "stb",
+      "assimp"
+    ],
+    "repository_docs": {
+      "rules": "docs/rules.md",
+      "requirements": "docs/requirements.md",
+      "architecture": "docs/architecture.md",
+      "data_model": "docs/data-model.md",
+      "roadmap": "docs/roadmap.md"
+    }
+  },
+  "brain_rules": [
+    {
+      "id": "R-01",
+      "title": "Stack C++20 y licencias permisivas",
+      "severity": "hard",
+      "rule": "Core y UI solo dependen de librerías con licencias permisivas (MIT/BSD/Zlib/Apache-2.0). Motores externos e IA se integran mediante adaptadores desacoplados."
+    },
+    {
+      "id": "R-02",
+      "title": "Dominio desacoplado de UI y GPU",
+      "severity": "hard",
+      "rule": "observe_core no puede depender de SDL2, OpenGL, Vulkan ni Dear ImGui; toda regla de negocio debe probarse en observe_tests."
+    },
+    {
+      "id": "R-03",
+      "title": "Manual primero, IA preparada",
+      "severity": "hard",
+      "rule": "Toda pose previa y región semántica registra provenance y confidence. La IA nunca sobrescribe datos Manual o AiVerified."
+    },
+    {
+      "id": "R-04",
+      "title": "Fusión de grupos no destructiva (DAG)",
+      "severity": "hard",
+      "rule": "Fusionar grupos crea un grupo compuesto sin modificar los grupos originales y rechaza cualquier ciclo."
+    },
+    {
+      "id": "R-05",
+      "title": "Matriz configurable de políticas semánticas",
+      "severity": "hard",
+      "rule": "Soportar Sky, Static, Intermittent, Dynamic, Person, Tree, Ground, Identified y Repetitive con reglas diferenciadas para SfM intra-grupo, SfM inter-grupo, malla, texturas, capas e IDs."
+    },
+    {
+      "id": "R-06",
+      "title": "Convenciones espaciales",
+      "severity": "hard",
+      "rule": "Coordenadas derechas Y-up en metros, precisión double en dominio y cuaterniones unitarios para rotaciones."
+    },
+    {
+      "id": "R-07",
+      "title": "Persistencia versionada y reproducible",
+      "severity": "hard",
+      "rule": "Formato .observe.json con schema_version, rutas relativas y test automático de round-trip."
+    },
+    {
+      "id": "R-08",
+      "title": "Verificación continua y asincronía",
+      "severity": "hard",
+      "rule": "Compilación limpia C++20 MSVC + CTest verde en cada hito; cálculos pesados siempre fuera del hilo principal."
+    }
+  ],
+  "versions": [
+    {
+      "version": "v0.1",
+      "name": "Fundaciones, Dominio y Visor 3D Base",
+      "status": "completed",
+      "tasks": [
+        { "id": "T-0101", "title": "Inicializar repo C++20 con CMake y presets vcpkg", "status": "done" },
+        { "id": "T-0102", "title": "Documentación y reglas fijas para PaTask", "status": "done" },
+        { "id": "T-0103", "title": "Modelo de dominio observe_core", "status": "done" },
+        { "id": "T-0104", "title": "Matriz semántica y fusión no destructiva DAG", "status": "done" },
+        { "id": "T-0105", "title": "Persistencia JSON y pruebas unitarias", "status": "done" },
+        { "id": "T-0106", "title": "Visor 3D interactivo SDL2 + OpenGL con edición de priors", "status": "done" }
+      ]
+    },
+    {
+      "version": "v0.2",
+      "name": "UI Dear ImGui, Importador de Fotos y Gizmos 3D",
+      "status": "planned",
+      "tasks": [
+        { "id": "T-0201", "title": "Paneles acoplables Dear ImGui", "status": "todo" },
+        { "id": "T-0202", "title": "Importador real de carpetas de fotos y EXIF/GPS", "status": "todo" },
+        { "id": "T-0203", "title": "Gizmos 3D interactivos para priors y grupos fusionados", "status": "todo" },
+        { "id": "T-0204", "title": "Selección por raycasting 3D en viewport", "status": "todo" },
+        { "id": "T-0205", "title": "Diálogos nativos de archivo y Undo/Redo", "status": "todo" }
+      ]
+    },
+    {
+      "version": "v0.3",
+      "name": "Editor 2D de Segmentación Semántica e IDs",
+      "status": "planned",
+      "tasks": [
+        { "id": "T-0301", "title": "Viewport 2D de foto con capas semánticas", "status": "todo" },
+        { "id": "T-0302", "title": "Herramientas de polígono y pincel sobre máscara", "status": "todo" },
+        { "id": "T-0303", "title": "Gestor del catálogo de InstanceId entre fotos y grupos", "status": "todo" },
+        { "id": "T-0304", "title": "Editor visual de la matriz de políticas semánticas", "status": "todo" },
+        { "id": "T-0305", "title": "Persistencia de máscaras raster PNG/RLE", "status": "todo" }
+      ]
+    },
+    {
+      "version": "v0.4",
+      "name": "Pipeline Modular SfM con Priors y Semántica",
+      "status": "planned",
+      "tasks": [
+        { "id": "T-0401", "title": "Job Runner asíncrono con progreso y cancelación", "status": "todo" },
+        { "id": "T-0402", "title": "Extracción de features filtrada por máscaras semánticas", "status": "todo" },
+        { "id": "T-0403", "title": "Matcher semántico (Intermittent, InstanceId, Repetitive)", "status": "todo" },
+        { "id": "T-0404", "title": "Adaptador COLMAP/Ceres con priors y plano de suelo", "status": "todo" },
+        { "id": "T-0405", "title": "Actualización en vivo de poses y entorno disperso", "status": "todo" }
+      ]
+    },
+    {
+      "version": "v0.5",
+      "name": "Reconstrucción Densa, Mallado por Capas y Texturas",
+      "status": "planned",
+      "tasks": [
+        { "id": "T-0501", "title": "Reconstrucción densa excluyendo clases no-modelo", "status": "todo" },
+        { "id": "T-0502", "title": "Separación en malla estática, vegetación y sub-mallas ID", "status": "todo" },
+        { "id": "T-0503", "title": "Texturizado limpio sin fantasmas de objetos intermitentes/dinámicos", "status": "todo" },
+        { "id": "T-0504", "title": "Entorno de cielo/iluminación desde regiones Sky", "status": "todo" },
+        { "id": "T-0505", "title": "Exportación PLY/OBJ/glTF", "status": "todo" }
+      ]
+    },
+    {
+      "version": "v0.6",
+      "name": "Fusión Multimodal Avanzada de Grupos",
+      "status": "planned",
+      "tasks": [
+        { "id": "T-0601", "title": "Solver de alineación por manual + InstanceId compartido", "status": "todo" },
+        { "id": "T-0602", "title": "Detección de fotos puente entre grupos", "status": "todo" },
+        { "id": "T-0603", "title": "Diagnóstico de error de alineación y exportación consolidada", "status": "todo" }
+      ]
+    },
+    {
+      "version": "v0.8",
+      "name": "Capa de Asistencia por IA",
+      "status": "planned",
+      "tasks": [
+        { "id": "T-0801", "title": "Puente IPC/worker para proveedores IA locales", "status": "todo" },
+        { "id": "T-0802", "title": "Proveedor de segmentación semántica e instancias (SAM 2)", "status": "todo" },
+        { "id": "T-0803", "title": "Proveedor de priors de pose (VGGT / MASt3R)", "status": "todo" },
+        { "id": "T-0804", "title": "UI de revisión AiSuggested -> AiVerified / Manual", "status": "todo" }
+      ]
+    },
+    {
+      "version": "v1.0",
+      "name": "Backend Vulkan y Escala de Producción",
+      "status": "planned",
+      "tasks": [
+        { "id": "T-1001", "title": "Implementación de VulkanRenderBackend con LOD de nubes de puntos", "status": "todo" },
+        { "id": "T-1002", "title": "Caché y streaming para proyectos de miles de fotos", "status": "todo" },
+        { "id": "T-1003", "title": "Empaquetado release Windows y benchmarks", "status": "todo" }
+      ]
+    }
+  ]
+}

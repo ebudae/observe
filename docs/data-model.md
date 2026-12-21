@@ -1,0 +1,174 @@
+# Modelo de Datos — Observe
+
+Este documento define las entidades persistidas en `.observe.json` (`schema_version = "1.0.0"`) y su representación en `observe_core`.
+
+---
+
+## 1. Diagrama de entidades
+
+```mermaid
+erDiagram
+    PROJECT ||--o{ PHOTO : contains
+    PROJECT ||--o{ GROUP : organizes
+    PROJECT ||--o{ INSTANCE_DEF : catalogs
+    PROJECT ||--|| POLICY_MATRIX : defines
+
+    GROUP ||--o{ GROUP_PHOTO_REF : references
+    GROUP ||--o{ MERGE_CHILD : composes
+    GROUP ||--o{ ALIGNMENT_CONSTRAINT : constrains
+    GROUP ||--|| ENVIRONMENT : has
+    GROUP ||--o{ MODEL_ASSET : produces
+    GROUP ||--o{ TEXTURE_SET : uses
+
+    PHOTO ||--o{ SEMANTIC_REGION : segmented_into
+    SEMANTIC_REGION }o--o| INSTANCE_DEF : tagged_with
+```
+
+---
+
+## 2. Entidades principales
+
+### 2.1 `Project`
+- `schema_version`: string (`"1.0.0"`)
+- `id`: UUID / identificador estable
+- `name`: nombre del proyecto
+- `root_directory`: ruta base opcional para resolver rutas relativas
+- `policy_matrix`: `SemanticPolicyMatrix` (políticas por defecto para las 9 clases)
+- `instances`: lista de `InstanceDefinition` (catálogo de IDs del proyecto: `id`, `label`, `semantic_class`, `color_rgb`, `notes`)
+- `photos`: colección de `Photo`
+- `groups`: colección de `Group` (tanto `Atomic` como `Merged`)
+
+### 2.2 `Photo`
+- `id`: identificador único
+- `name`: nombre visible
+- `file_path`: ruta relativa al proyecto (o absoluta si es externa)
+- `width`, `height`: dimensiones en píxeles
+- `intrinsics`: modelo de cámara (`focal_length_px`, `cx`, `cy`, `fov_y_deg`, distorsión radial/tangencial)
+- `capture_session_id`: identificador de sesión temporal (clave para decidir si los objetos `Intermittent` pertenecen a la misma toma)
+- `prior_pose`: `std::optional<CameraPose>` (estimación manual o IA previa al cálculo)
+- `computed_pose`: `std::optional<CameraPose>` (pose calculada por SfM)
+- `regions`: vector de `SemanticRegion`
+
+### 2.3 `CameraPose`
+- `position`: `glm::dvec3` (metros, Y-up)
+- `orientation`: `glm::dquat` (cuaternión unitario `w, x, y, z`)
+- `provenance`: `Manual | AiSuggested | AiVerified | Computed`
+- `confidence`: `double` `[0.0, 1.0]`
+- `position_sigma_m`: incertidumbre posicional en metros (para ponderar el prior en Bundle Adjustment)
+- `rotation_sigma_deg`: incertidumbre angular en grados
+- `reprojection_error_px`: error medio de reproyección (solo cuando `provenance == Computed`)
+
+### 2.4 `SemanticRegion`
+Representa una sección etiquetada dentro de una fotografía:
+- `id`: identificador único de la región
+- `semantic_class`: `Sky | Static | Intermittent | Dynamic | Person | Tree | Ground | Identified | Repetitive`
+- `instance_id`: `std::string` opcional (p. ej. `"statue-01"`, `"window-row-a-02"`)
+- `polygon_uv`: polígono cerrado en coordenadas normalizadas `[0..1] x [0..1]` (independiente de la resolución de miniatura/proxy)
+- `mask_file_path`: ruta opcional a máscara raster PNG/RLE de alta precisión (para pinceles o salidas SAM 2)
+- `provenance`: `Manual | AiSuggested | AiVerified | Computed`
+- `confidence`: `double` `[0.0, 1.0]`
+
+### 2.5 `SemanticClassPolicy`
+Cada clase de `SemanticPolicyMatrix` declara:
+- `sfm_intra_group`: `Exclude | PriorGated | LowWeight | Full`
+- `sfm_inter_group`: `Exclude | IdOnly | PriorGated | LowWeight | Full`
+- `sfm_weight`: `double` `[0.0, 2.0]`
+- `include_in_mesh`: `bool`
+- `separate_mesh_layer`: `bool` (true por defecto para `Tree`; opcional para `Identified`)
+- `include_in_texture`: `bool`
+- `environment_role`: `None | SkyBackdrop | GroundPlane`
+- `requires_prior_gating`: `bool` (true por defecto para `Repetitive`)
+- `supports_instance_id`: `bool`
+- `isolate_submesh_by_id`: `bool` (true por defecto para `Identified`)
+
+### 2.6 `Group`
+- `id`, `name`, `folder_path`
+- `kind`: `Atomic | Merged`
+- `visible`: `bool`
+- `accent_color`: `glm::vec3` (para distinguir visualmente cada grupo en el visor y en fusiones)
+- `photo_ids`: lista de IDs de fotos (usado en grupos `Atomic`)
+- `policy_overrides`: mapa opcional `SemanticClass -> SemanticClassPolicy` a nivel de grupo
+- `environment`: `Environment`
+  - `points`: nube de puntos de geometría (`position`, `color`, `semantic_class`, `instance_id`, `confidence`)
+  - `has_ground_plane`, `ground_plane_normal`, `ground_plane_height`
+  - `sky_zenith_color`, `sky_horizon_color`, `sky_env_map_path`
+- `models`: vector de `ModelAsset` (`id`, `name`, `layer`: `StaticMain | Foliage | InstanceSubmesh`, `instance_id`, `mesh_file_path`, vértices/índices opcionales de vista previa)
+- `textures`: vector de `TextureSet` (`id`, `name`, `albedo_path`, `normal_path`, `roughness_path`)
+- **Campos de fusión no destructiva (cuando `kind == Merged`)**:
+  - `merged_children`: vector de `MergedGroupChild`:
+    - `child_group_id`: referencia al grupo origen (intacto y editable)
+    - `transform`: `Transform3D` (`position`, `rotation`, `scale`)
+    - `locked`: `bool`
+    - `provenance`: `Manual | AiSuggested | AiVerified | Computed`
+  - `alignment_constraints`: vector de `AlignmentConstraint`:
+    - `type`: `ManualTransform | SharedInstanceId | VisualBridgePhotos`
+    - `group_a_id`, `group_b_id`
+    - `shared_instance_id` (si aplica)
+    - `photo_a_id`, `photo_b_id` (si aplica)
+    - `weight`: `double`
+  - `dirty`: `bool` (se marca si cambia algún grupo hijo)
+
+---
+
+## 3. Resolución no destructiva de un grupo fusionado
+
+Al visualizar o evaluar un grupo `Merged`, `observe_core` recorre recursivamente el DAG de `merged_children` (garantizando ausencia de ciclos) y compone las transformaciones `T_world = T_parent * T_child`:
+- Las **poses de cámara** (priors y calculadas) se transforman al espacio común del grupo fusionado preservando referencia a su grupo de origen.
+- Los **puntos de geometría del entorno** de cada grupo hijo se transforman al espacio común conservando su `semantic_class`, `instance_id` y `source_group_id`.
+- Los grupos hijos **jamás se modifican** durante la lectura o visualización de la fusión.
+
+---
+
+## 4. Ejemplo mínimo de `.observe.json`
+
+```json
+{
+  "schema_version": "1.0.0",
+  "id": "proj-plaza-demo",
+  "name": "Plaza Demo",
+  "policy_matrix": { "...": "9 clases semánticas" },
+  "instances": [
+    {
+      "id": "statue-01",
+      "label": "Estatua Central",
+      "semantic_class": "Identified",
+      "color": [0.95, 0.72, 0.15]
+    }
+  ],
+  "photos": [
+    {
+      "id": "photo-n01",
+      "name": "IMG_0001.jpg",
+      "file_path": "photos/norte/IMG_0001.jpg",
+      "capture_session_id": "session-morning",
+      "prior_pose": {
+        "position": [-4.0, 1.7, 5.5],
+        "orientation": [0.96, 0.0, -0.28, 0.0],
+        "provenance": "Manual",
+        "confidence": 0.75
+      },
+      "regions": [
+        {
+          "id": "reg-01",
+          "semantic_class": "Identified",
+          "instance_id": "statue-01",
+          "polygon_uv": [[0.42, 0.30], [0.58, 0.30], [0.58, 0.72], [0.42, 0.72]],
+          "provenance": "Manual",
+          "confidence": 1.0
+        }
+      ]
+    }
+  ],
+  "groups": [
+    { "id": "grp-north", "name": "Plaza Norte", "kind": "Atomic", "photo_ids": ["photo-n01"] },
+    {
+      "id": "grp-merged",
+      "name": "Plaza Completa (Fusión)",
+      "kind": "Merged",
+      "merged_children": [
+        { "child_group_id": "grp-north", "transform": { "position": [0, 0, 0], "rotation": [1, 0, 0, 0], "scale": [1, 1, 1] } }
+      ]
+    }
+  ]
+}
+```

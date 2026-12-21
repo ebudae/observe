@@ -1,0 +1,352 @@
+#include "observe/core/demo_project.hpp"
+#include "observe/core/pipeline.hpp"
+#include "observe/core/project.hpp"
+#include "observe/core/semantics.hpp"
+#include "observe/core/serialization.hpp"
+
+#include <glm/gtc/constants.hpp>
+
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+using namespace observe::core;
+
+int g_failures = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "[FAIL] Line " << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+bool approx(double a, double b, double eps = 1e-5) {
+    return std::abs(a - b) <= eps;
+}
+
+void test_default_semantic_policy_matrix() {
+    const auto m = SemanticPolicyMatrix::make_default();
+
+    // Sky
+    const auto& sky = m.policy_for(SemanticClass::Sky);
+    CHECK(sky.sfm_intra_group == SfmUsage::Exclude);
+    CHECK(sky.sfm_inter_group == SfmUsage::Exclude);
+    CHECK(!sky.include_in_mesh);
+    CHECK(!sky.include_in_texture);
+    CHECK(sky.environment_role == EnvironmentRole::SkyBackdrop);
+
+    // Static
+    const auto& st = m.policy_for(SemanticClass::Static);
+    CHECK(st.sfm_intra_group == SfmUsage::Full);
+    CHECK(st.sfm_inter_group == SfmUsage::Full);
+    CHECK(st.include_in_mesh);
+    CHECK(st.include_in_texture);
+
+    // Intermittent: intra-group SfM OK, excluded from inter-group, mesh, textures
+    const auto& inter = m.policy_for(SemanticClass::Intermittent);
+    CHECK(inter.sfm_intra_group == SfmUsage::Full);
+    CHECK(inter.sfm_inter_group == SfmUsage::Exclude);
+    CHECK(!inter.include_in_mesh);
+    CHECK(!inter.include_in_texture);
+
+    // Dynamic & Person: excluded everywhere
+    for (auto cls : {SemanticClass::Dynamic, SemanticClass::Person}) {
+        const auto& p = m.policy_for(cls);
+        CHECK(p.sfm_intra_group == SfmUsage::Exclude);
+        CHECK(p.sfm_inter_group == SfmUsage::Exclude);
+        CHECK(!p.include_in_mesh);
+        CHECK(!p.include_in_texture);
+    }
+
+    // Tree: low weight + separate foliage layer
+    const auto& tree = m.policy_for(SemanticClass::Tree);
+    CHECK(tree.sfm_intra_group == SfmUsage::LowWeight);
+    CHECK(tree.include_in_mesh);
+    CHECK(tree.separate_mesh_layer);
+    CHECK(tree.sfm_weight < 0.5);
+
+    // Ground: ground plane constraint
+    const auto& ground = m.policy_for(SemanticClass::Ground);
+    CHECK(ground.environment_role == EnvironmentRole::GroundPlane);
+    CHECK(ground.include_in_mesh);
+
+    // Identified: strong weight, supports ID & submesh isolation
+    const auto& ident = m.policy_for(SemanticClass::Identified);
+    CHECK(ident.supports_instance_id);
+    CHECK(ident.isolate_submesh_by_id);
+    CHECK(ident.sfm_weight > 1.0);
+
+    // Repetitive: prior gated & supports optional ID disambiguation
+    const auto& rep = m.policy_for(SemanticClass::Repetitive);
+    CHECK(rep.sfm_intra_group == SfmUsage::PriorGated);
+    CHECK(rep.requires_prior_gating);
+    CHECK(rep.supports_instance_id);
+}
+
+void test_correspondence_rules() {
+    const auto m = SemanticPolicyMatrix::make_default();
+
+    // Dynamic & Person rejected
+    {
+        FeatureCorrespondenceCandidate c;
+        c.class_a = SemanticClass::Person;
+        c.class_b = SemanticClass::Person;
+        CHECK(!evaluate_correspondence(m, c, MatchContext::IntraGroup).allowed);
+    }
+    {
+        FeatureCorrespondenceCandidate c;
+        c.class_a = SemanticClass::Dynamic;
+        c.class_b = SemanticClass::Static;
+        CHECK(!evaluate_correspondence(m, c, MatchContext::IntraGroup).allowed);
+    }
+
+    // Intermittent allowed within same session intra-group, rejected across sessions or inter-group
+    {
+        FeatureCorrespondenceCandidate c;
+        c.class_a = SemanticClass::Intermittent;
+        c.class_b = SemanticClass::Intermittent;
+        c.session_a = "sess-1";
+        c.session_b = "sess-1";
+        CHECK(evaluate_correspondence(m, c, MatchContext::IntraGroup).allowed);
+        CHECK(!evaluate_correspondence(m, c, MatchContext::InterGroup).allowed);
+
+        c.session_b = "sess-2";
+        CHECK(!evaluate_correspondence(m, c, MatchContext::IntraGroup).allowed);
+    }
+
+    // Repetitive rejected if inconsistent with camera priors, allowed if consistent OR same InstanceId
+    {
+        FeatureCorrespondenceCandidate c;
+        c.class_a = SemanticClass::Repetitive;
+        c.class_b = SemanticClass::Repetitive;
+        c.prior_consistent = false;
+        CHECK(!evaluate_correspondence(m, c, MatchContext::IntraGroup).allowed);
+
+        c.prior_consistent = true;
+        CHECK(evaluate_correspondence(m, c, MatchContext::IntraGroup).allowed);
+
+        // Explicit matching InstanceId disambiguates repetitive elements
+        c.prior_consistent = false;
+        c.instance_id_a = "arch-02";
+        c.instance_id_b = "arch-02";
+        const auto dec = evaluate_correspondence(m, c, MatchContext::InterGroup);
+        CHECK(dec.allowed);
+        CHECK(dec.weight > m.policy_for(SemanticClass::Repetitive).sfm_weight);
+    }
+
+    // Conflicting InstanceIds must always be rejected
+    {
+        FeatureCorrespondenceCandidate c;
+        c.class_a = SemanticClass::Identified;
+        c.class_b = SemanticClass::Identified;
+        c.instance_id_a = "statue-01";
+        c.instance_id_b = "statue-02";
+        CHECK(!evaluate_correspondence(m, c, MatchContext::InterGroup).allowed);
+    }
+}
+
+void test_rule_r03_ai_provenance_protection() {
+    Photo ph;
+    ph.id = "p1";
+
+    CameraPose manual_pose = CameraPose::look_at({1.0, 2.0, 3.0}, {0.0, 0.0, 0.0}, Provenance::Manual, 1.0);
+    CHECK(ph.set_prior_pose_safe(manual_pose));
+    CHECK(ph.prior_pose.has_value());
+
+    // AI suggestion must NOT overwrite Manual pose
+    CameraPose ai_pose = CameraPose::look_at({9.0, 9.0, 9.0}, {0.0, 0.0, 0.0}, Provenance::AiSuggested, 0.9);
+    CHECK(!ph.set_prior_pose_safe(ai_pose));
+    CHECK(approx(ph.prior_pose->position.x, 1.0));
+
+    // Manual update CAN overwrite Manual pose
+    manual_pose.position.x = 4.5;
+    CHECK(ph.set_prior_pose_safe(manual_pose));
+    CHECK(approx(ph.prior_pose->position.x, 4.5));
+
+    // Same R-03 rule for semantic regions
+    SemanticRegion ai_reg{"r1", SemanticClass::Static, "", {}, "", Provenance::AiSuggested, 0.7};
+    CHECK(ph.upsert_region_safe(ai_reg));
+
+    SemanticRegion verified_reg = ai_reg;
+    verified_reg.provenance = Provenance::AiVerified;
+    CHECK(ph.upsert_region_safe(verified_reg));
+
+    SemanticRegion ai_overwrite = ai_reg;
+    ai_overwrite.semantic_class = SemanticClass::Dynamic;
+    CHECK(!ph.upsert_region_safe(ai_overwrite));
+    CHECK(ph.regions[0].semantic_class == SemanticClass::Static);
+}
+
+void test_non_destructive_group_merge_and_cycles() {
+    Project proj;
+
+    Photo p1;
+    p1.id = "p1";
+    p1.name = "P1.jpg";
+    p1.prior_pose = CameraPose::look_at({1.0, 1.0, 0.0}, {0.0, 1.0, 0.0}, Provenance::Manual);
+    p1.regions.push_back({"r1", SemanticClass::Identified, "anchor-A", {}, "", Provenance::Manual, 1.0});
+
+    Photo p2;
+    p2.id = "p2";
+    p2.name = "P2.jpg";
+    p2.prior_pose = CameraPose::look_at({0.0, 1.0, 2.0}, {0.0, 1.0, 0.0}, Provenance::Manual);
+    p2.regions.push_back({"r2", SemanticClass::Identified, "anchor-A", {}, "", Provenance::Manual, 1.0});
+
+    proj.photos = {p1, p2};
+
+    Group g1;
+    g1.id = "g1";
+    g1.name = "Group 1";
+    g1.kind = GroupKind::Atomic;
+    g1.photo_ids = {"p1"};
+    g1.environment.points.push_back({{1.0, 0.0, 0.0}, {1, 1, 1}, SemanticClass::Static, "", 1.0f, ""});
+
+    Group g2;
+    g2.id = "g2";
+    g2.name = "Group 2";
+    g2.kind = GroupKind::Atomic;
+    g2.photo_ids = {"p2"};
+    g2.environment.points.push_back({{2.0, 0.0, 0.0}, {1, 1, 1}, SemanticClass::Identified, "anchor-A", 1.0f, ""});
+
+    proj.groups = {g1, g2};
+
+    // Merge with child 2 translated by (+10, 0, 0)
+    MergedGroupChild ch1{"g1", Transform3D{}, true, Provenance::Manual};
+    MergedGroupChild ch2{"g2", Transform3D{{10.0, 0.0, 0.0}, glm::dquat(1, 0, 0, 0), {1.0, 1.0, 1.0}}, false, Provenance::Manual};
+
+    std::string err;
+    Group* merged = proj.create_merged_group("g-merged", "Merged 1+2", {ch1, ch2}, {}, &err);
+    CHECK(merged != nullptr);
+
+    // Original groups must remain completely untouched
+    CHECK(approx(proj.find_group("g2")->environment.points[0].position.x, 2.0));
+    CHECK(approx(proj.find_photo("p2")->prior_pose->position.x, 0.0));
+
+    // Resolved merged scene has transformed coordinates + shared InstanceId
+    auto scene = proj.resolve_group_scene("g-merged", &err);
+    CHECK(scene.has_value());
+    CHECK(scene->cameras.size() == 2);
+    CHECK(scene->environment_points.size() == 2);
+    CHECK(approx(scene->environment_points[1].position.x, 12.0));
+    CHECK(approx(scene->cameras[1].world_prior_pose->position.x, 10.0));
+    CHECK(scene->shared_instance_ids.size() == 1);
+    CHECK(scene->shared_instance_ids[0] == "anchor-A");
+
+    // Nested merge + dirty propagation
+    MergedGroupChild nested_ch{"g-merged", Transform3D{{0.0, 5.0, 0.0}, glm::dquat(1, 0, 0, 0), {1.0, 1.0, 1.0}}, false, Provenance::Manual};
+    Group* super_merged = proj.create_merged_group("g-super", "Super Merged", {nested_ch}, {}, &err);
+    CHECK(super_merged != nullptr);
+    CHECK(!proj.find_group("g-merged")->dirty);
+    CHECK(!proj.find_group("g-super")->dirty);
+
+    proj.mark_dependents_dirty("g1");
+    CHECK(proj.find_group("g-merged")->dirty);
+    CHECK(proj.find_group("g-super")->dirty);
+
+    // Cycle prevention checks
+    CHECK(proj.would_create_cycle("g-merged", "g-merged"));
+    CHECK(proj.would_create_cycle("g-merged", "g-super"));
+    CHECK(!proj.would_create_cycle("g-super", "g2"));
+}
+
+void test_group_policy_override() {
+    Project proj = create_demo_project();
+    CHECK(!proj.effective_policy("grp-north", SemanticClass::Intermittent).include_in_mesh);
+
+    SemanticClassPolicy custom = proj.policy_matrix.policy_for(SemanticClass::Intermittent);
+    custom.include_in_mesh = true;
+    proj.find_group("grp-north")->policy_overrides[SemanticClass::Intermittent] = custom;
+
+    CHECK(proj.effective_policy("grp-north", SemanticClass::Intermittent).include_in_mesh);
+    CHECK(!proj.effective_policy("grp-south", SemanticClass::Intermittent).include_in_mesh);
+}
+
+void test_json_serialization_roundtrip() {
+    const Project original = create_demo_project();
+    const std::string json = serialize_project_to_json(original);
+    CHECK(!json.empty());
+
+    std::string err;
+    auto parsed_opt = deserialize_project_from_json(json, &err);
+    CHECK(parsed_opt.has_value());
+    if (!parsed_opt) {
+        std::cerr << "Deserialize error: " << err << "\n";
+        return;
+    }
+
+    const Project& parsed = *parsed_opt;
+    CHECK(parsed.schema_version == original.schema_version);
+    CHECK(parsed.id == original.id);
+    CHECK(parsed.name == original.name);
+    CHECK(parsed.instances.size() == original.instances.size());
+    CHECK(parsed.photos.size() == original.photos.size());
+    CHECK(parsed.groups.size() == original.groups.size());
+
+    // Check deep fidelity of a photo, prior pose, regions, and merged group
+    const Photo* p_orig = original.find_photo("photo-n01");
+    const Photo* p_new = parsed.find_photo("photo-n01");
+    CHECK(p_orig != nullptr && p_new != nullptr);
+    CHECK(p_new->regions.size() == p_orig->regions.size());
+    CHECK(p_new->prior_pose.has_value() && p_orig->prior_pose.has_value());
+    CHECK(approx(p_new->prior_pose->position.x, p_orig->prior_pose->position.x));
+    CHECK(approx(p_new->prior_pose->orientation.w, p_orig->prior_pose->orientation.w));
+
+    const Group* m_orig = original.find_group("grp-merged");
+    const Group* m_new = parsed.find_group("grp-merged");
+    CHECK(m_orig != nullptr && m_new != nullptr);
+    CHECK(m_new->kind == GroupKind::Merged);
+    CHECK(m_new->merged_children.size() == m_orig->merged_children.size());
+    CHECK(m_new->alignment_constraints.size() == m_orig->alignment_constraints.size());
+
+    // Also test file save/load round-trip in temp directory
+    const auto temp_path = std::filesystem::temp_directory_path() / "observe_roundtrip_test.observe.json";
+    CHECK(save_project_file(original, temp_path, &err));
+    auto file_loaded = load_project_file(temp_path, &err);
+    CHECK(file_loaded.has_value());
+    std::error_code ec;
+    std::filesystem::remove(temp_path, ec);
+}
+
+void test_pipeline_validation_stage() {
+    Project proj = create_demo_project();
+    PipelineRunner runner;
+    runner.add_stage(std::make_unique<SemanticValidationStage>());
+
+    PipelineContext ctx;
+    ctx.project = &proj;
+    ctx.target_group_id = "grp-merged";
+
+    float last_progress = 0.0f;
+    const StageResult res = runner.run(ctx, [&](float p, std::string_view) { last_progress = p; });
+    CHECK(res.success);
+    CHECK(ctx.photos_with_priors == 9);
+    CHECK(ctx.identified_regions >= 9);
+    CHECK(ctx.excluded_regions >= 5);
+    CHECK(approx(static_cast<double>(last_progress), 1.0, 1e-3));
+}
+
+} // namespace
+
+int main() {
+    test_default_semantic_policy_matrix();
+    test_correspondence_rules();
+    test_rule_r03_ai_provenance_protection();
+    test_non_destructive_group_merge_and_cycles();
+    test_group_policy_override();
+    test_json_serialization_roundtrip();
+    test_pipeline_validation_stage();
+
+    if (g_failures == 0) {
+        std::cout << "[PASS] All Observe core tests passed!\n";
+        return 0;
+    }
+    std::cerr << "[FAIL] " << g_failures << " assertion(s) failed.\n";
+    return 1;
+}

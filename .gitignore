@@ -1,0 +1,30 @@
+# Build directories
+/build/
+/out/
+/cmake-build-*/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.filters
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.exe
+*.dll
+
+# vcpkg manifest local install
+/vcpkg_installed/
+
+# IDE & OS
+/.vs/
+/.vscode/
+/.idea/
+.DS_Store
+Thumbs.db
+
+# Runtime scratch / workspace saves
+*.observe.tmp
+observe_workspace.observe.json

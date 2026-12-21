@@ -1,0 +1,174 @@
+#include "observe/render/opengl_backend.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#include <GL/gl.h>
+
+#include <glm/gtc/type_ptr.hpp>
+
+#include <cmath>
+#include <vector>
+
+namespace observe::render {
+
+void OpenGLRenderBackend::begin_frame(int width, int height, const glm::vec4& clear_color) {
+    glViewport(0, 0, width > 0 ? width : 1, height > 0 ? height : 1);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_POINT_SMOOTH);
+    glEnable(GL_LINE_SMOOTH);
+
+    glClearColor(clear_color.r, clear_color.g, clear_color.b, clear_color.a);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+}
+
+void OpenGLRenderBackend::set_camera(const glm::mat4& view, const glm::mat4& proj) {
+    glMatrixMode(GL_PROJECTION);
+    glLoadMatrixf(glm::value_ptr(proj));
+
+    glMatrixMode(GL_MODELVIEW);
+    glLoadMatrixf(glm::value_ptr(view));
+}
+
+void OpenGLRenderBackend::draw_grid(float half_extent, float step, const glm::vec3& color) {
+    if (step <= 0.0f) return;
+
+    std::vector<RenderLineVertex> lines;
+    const int count = static_cast<int>(std::floor(half_extent / step));
+    lines.reserve(static_cast<std::size_t>((count * 2 + 1) * 4));
+
+    for (int i = -count; i <= count; ++i) {
+        const float p = static_cast<float>(i) * step;
+        const glm::vec3 c = (i == 0) ? glm::clamp(color * 1.6f, glm::vec3(0.0f), glm::vec3(1.0f)) : color;
+        lines.push_back({{-half_extent, 0.0f, p}, c});
+        lines.push_back({{half_extent, 0.0f, p}, c});
+        lines.push_back({{p, 0.0f, -half_extent}, c});
+        lines.push_back({{p, 0.0f, half_extent}, c});
+    }
+    draw_lines(lines, 1.0f);
+}
+
+void OpenGLRenderBackend::draw_axes(const glm::mat4& world_transform, float axis_length) {
+    const glm::vec3 o = glm::vec3(world_transform * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+    const glm::vec3 x = glm::vec3(world_transform * glm::vec4(axis_length, 0.0f, 0.0f, 1.0f));
+    const glm::vec3 y = glm::vec3(world_transform * glm::vec4(0.0f, axis_length, 0.0f, 1.0f));
+    const glm::vec3 z = glm::vec3(world_transform * glm::vec4(0.0f, 0.0f, axis_length, 1.0f));
+
+    const std::vector<RenderLineVertex> axes = {
+        {o, {0.95f, 0.25f, 0.25f}}, {x, {0.95f, 0.25f, 0.25f}},
+        {o, {0.25f, 0.92f, 0.35f}}, {y, {0.25f, 0.92f, 0.35f}},
+        {o, {0.30f, 0.55f, 0.98f}}, {z, {0.30f, 0.55f, 0.98f}},
+    };
+    draw_lines(axes, 2.2f);
+}
+
+void OpenGLRenderBackend::draw_point_cloud(const std::vector<RenderPoint>& points, float point_size) {
+    if (points.empty()) return;
+
+    glPointSize(point_size);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+
+    glVertexPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderPoint)), &points[0].position);
+    glColorPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderPoint)), &points[0].color);
+    glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(points.size()));
+
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+}
+
+void OpenGLRenderBackend::draw_lines(const std::vector<RenderLineVertex>& line_vertices, float line_width) {
+    if (line_vertices.size() < 2) return;
+
+    glLineWidth(line_width);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+
+    glVertexPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderLineVertex)), &line_vertices[0].position);
+    glColorPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderLineVertex)), &line_vertices[0].color);
+    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(line_vertices.size()));
+
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+}
+
+void OpenGLRenderBackend::draw_camera_frustum(const glm::mat4& camera_to_world,
+                                              float fov_y_deg,
+                                              float aspect_ratio,
+                                              float depth,
+                                              const glm::vec3& color,
+                                              bool highlight) {
+    const float half_h = depth * std::tan(glm::radians(fov_y_deg) * 0.5f);
+    const float half_w = half_h * (aspect_ratio > 0.1f ? aspect_ratio : 1.5f);
+
+    const auto xform = [&](float lx, float ly, float lz) {
+        return glm::vec3(camera_to_world * glm::vec4(lx, ly, lz, 1.0f));
+    };
+
+    const glm::vec3 origin = xform(0.0f, 0.0f, 0.0f);
+    const glm::vec3 tl = xform(-half_w,  half_h, -depth);
+    const glm::vec3 tr = xform( half_w,  half_h, -depth);
+    const glm::vec3 br = xform( half_w, -half_h, -depth);
+    const glm::vec3 bl = xform(-half_w, -half_h, -depth);
+    const glm::vec3 up_tip = xform(0.0f, half_h * 1.35f, -depth);
+    const glm::vec3 up_l = xform(-half_w * 0.25f, half_h, -depth);
+    const glm::vec3 up_r = xform( half_w * 0.25f, half_h, -depth);
+
+    const std::vector<RenderLineVertex> lines = {
+        {origin, color}, {tl, color},
+        {origin, color}, {tr, color},
+        {origin, color}, {br, color},
+        {origin, color}, {bl, color},
+        {tl, color}, {tr, color},
+        {tr, color}, {br, color},
+        {br, color}, {bl, color},
+        {bl, color}, {tl, color},
+        // Up-indicator triangle on top of frustum
+        {up_l, color}, {up_tip, color},
+        {up_r, color}, {up_tip, color},
+    };
+    draw_lines(lines, highlight ? 2.6f : 1.5f);
+
+    if (highlight) {
+        draw_axes(camera_to_world, depth * 0.9f);
+    }
+}
+
+void OpenGLRenderBackend::draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,
+                                              const std::vector<std::uint32_t>& indices,
+                                              const glm::mat4& world_transform,
+                                              const glm::vec3& color) {
+    if (vertices.empty() || indices.size() < 3) return;
+
+    std::vector<RenderLineVertex> edges;
+    edges.reserve((indices.size() / 3) * 6);
+
+    for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+        const auto i0 = indices[i];
+        const auto i1 = indices[i + 1];
+        const auto i2 = indices[i + 2];
+        if (i0 >= vertices.size() || i1 >= vertices.size() || i2 >= vertices.size()) continue;
+
+        const glm::vec3 v0 = glm::vec3(world_transform * glm::vec4(vertices[i0], 1.0f));
+        const glm::vec3 v1 = glm::vec3(world_transform * glm::vec4(vertices[i1], 1.0f));
+        const glm::vec3 v2 = glm::vec3(world_transform * glm::vec4(vertices[i2], 1.0f));
+
+        edges.push_back({v0, color}); edges.push_back({v1, color});
+        edges.push_back({v1, color}); edges.push_back({v2, color});
+        edges.push_back({v2, color}); edges.push_back({v0, color});
+    }
+
+    draw_lines(edges, 1.2f);
+}
+
+void OpenGLRenderBackend::end_frame() {
+    glFlush();
+}
+
+} // namespace observe::render

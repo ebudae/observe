@@ -1,0 +1,23 @@
+{
+  "name": "observe",
+  "version-string": "0.1.0",
+  "description": "Observe - Semantic & prior-guided photogrammetry application",
+  "license": "MIT",
+  "dependencies": [
+    "glm",
+    "rapidjson",
+    "sdl2",
+    "stb",
+    "assimp",
+    "vulkan-headers",
+    "vulkan-loader",
+    {
+      "name": "imgui",
+      "features": [
+        "sdl2-binding",
+        "opengl3-binding",
+        "docking-experimental"
+      ]
+    }
+  ]
+}

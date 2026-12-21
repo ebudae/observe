@@ -1,0 +1,415 @@
+#include "observe/core/project.hpp"
+
+#include <algorithm>
+#include <iterator>
+#include <set>
+#include <unordered_set>
+
+namespace observe::core {
+
+bool Photo::set_prior_pose_safe(const CameraPose& pose) {
+    if (prior_pose.has_value() && pose.provenance == Provenance::AiSuggested &&
+        !can_ai_overwrite(prior_pose->provenance)) {
+        return false;
+    }
+    prior_pose = pose;
+    return true;
+}
+
+bool Photo::upsert_region_safe(const SemanticRegion& region) {
+    for (auto& existing : regions) {
+        if (existing.id == region.id) {
+            if (region.provenance == Provenance::AiSuggested && !can_ai_overwrite(existing.provenance)) {
+                return false;
+            }
+            existing = region;
+            return true;
+        }
+    }
+    regions.push_back(region);
+    return true;
+}
+
+double Photo::aspect_ratio() const noexcept {
+    if (height <= 0 || width <= 0) {
+        return 16.0 / 9.0;
+    }
+    return static_cast<double>(width) / static_cast<double>(height);
+}
+
+std::string_view to_string(GroupKind k) noexcept {
+    switch (k) {
+        case GroupKind::Atomic: return "Atomic";
+        case GroupKind::Merged: return "Merged";
+    }
+    return "Atomic";
+}
+
+std::optional<GroupKind> group_kind_from_string(std::string_view s) noexcept {
+    if (s == "Atomic") return GroupKind::Atomic;
+    if (s == "Merged") return GroupKind::Merged;
+    return std::nullopt;
+}
+
+std::string_view to_string(AlignmentConstraintType t) noexcept {
+    switch (t) {
+        case AlignmentConstraintType::ManualTransform: return "ManualTransform";
+        case AlignmentConstraintType::SharedInstanceId: return "SharedInstanceId";
+        case AlignmentConstraintType::VisualBridgePhotos: return "VisualBridgePhotos";
+    }
+    return "ManualTransform";
+}
+
+std::optional<AlignmentConstraintType> alignment_constraint_type_from_string(std::string_view s) noexcept {
+    if (s == "ManualTransform") return AlignmentConstraintType::ManualTransform;
+    if (s == "SharedInstanceId") return AlignmentConstraintType::SharedInstanceId;
+    if (s == "VisualBridgePhotos") return AlignmentConstraintType::VisualBridgePhotos;
+    return std::nullopt;
+}
+
+Photo* Project::find_photo(std::string_view photo_id) {
+    for (auto& p : photos) {
+        if (p.id == photo_id) return &p;
+    }
+    return nullptr;
+}
+
+const Photo* Project::find_photo(std::string_view photo_id) const {
+    for (const auto& p : photos) {
+        if (p.id == photo_id) return &p;
+    }
+    return nullptr;
+}
+
+Group* Project::find_group(std::string_view group_id) {
+    for (auto& g : groups) {
+        if (g.id == group_id) return &g;
+    }
+    return nullptr;
+}
+
+const Group* Project::find_group(std::string_view group_id) const {
+    for (const auto& g : groups) {
+        if (g.id == group_id) return &g;
+    }
+    return nullptr;
+}
+
+InstanceDefinition* Project::find_instance(std::string_view instance_id) {
+    for (auto& inst : instances) {
+        if (inst.id == instance_id) return &inst;
+    }
+    return nullptr;
+}
+
+const InstanceDefinition* Project::find_instance(std::string_view instance_id) const {
+    for (const auto& inst : instances) {
+        if (inst.id == instance_id) return &inst;
+    }
+    return nullptr;
+}
+
+SemanticClassPolicy Project::effective_policy(std::string_view group_id, SemanticClass cls) const {
+    if (const Group* g = find_group(group_id)) {
+        const auto it = g->policy_overrides.find(cls);
+        if (it != g->policy_overrides.end()) {
+            return it->second;
+        }
+    }
+    return policy_matrix.policy_for(cls);
+}
+
+namespace {
+
+bool can_reach_group(const Project& project,
+                     std::string_view start_id,
+                     std::string_view target_id,
+                     std::unordered_set<std::string>& visited) {
+    if (start_id == target_id) {
+        return true;
+    }
+    if (!visited.insert(std::string(start_id)).second) {
+        return false;
+    }
+    const Group* g = project.find_group(start_id);
+    if (!g || g->kind != GroupKind::Merged) {
+        return false;
+    }
+    for (const auto& child : g->merged_children) {
+        if (can_reach_group(project, child.child_group_id, target_id, visited)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void collect_instance_ids_recursive(const Project& project,
+                                    std::string_view group_id,
+                                    std::unordered_set<std::string>& visited_groups,
+                                    std::set<std::string>& out_ids) {
+    if (!visited_groups.insert(std::string(group_id)).second) {
+        return;
+    }
+    const Group* g = project.find_group(group_id);
+    if (!g) return;
+
+    if (g->kind == GroupKind::Atomic) {
+        for (const auto& pid : g->photo_ids) {
+            if (const Photo* p = project.find_photo(pid)) {
+                for (const auto& reg : p->regions) {
+                    if (!reg.instance_id.empty()) {
+                        out_ids.insert(reg.instance_id);
+                    }
+                }
+            }
+        }
+        for (const auto& pt : g->environment.points) {
+            if (!pt.instance_id.empty()) {
+                out_ids.insert(pt.instance_id);
+            }
+        }
+    } else {
+        for (const auto& child : g->merged_children) {
+            collect_instance_ids_recursive(project, child.child_group_id, visited_groups, out_ids);
+        }
+    }
+}
+
+bool resolve_recursive(const Project& project,
+                       std::string_view group_id,
+                       const Transform3D& world_xform,
+                       std::unordered_set<std::string>& active_stack,
+                       ResolvedGroupScene& out_scene,
+                       std::map<std::string, std::set<std::string>>& instance_to_groups,
+                       std::string* error_out) {
+    if (!active_stack.insert(std::string(group_id)).second) {
+        if (error_out) {
+            *error_out = "Cycle detected in group merge graph involving group '" + std::string(group_id) + "'";
+        }
+        return false;
+    }
+
+    const Group* g = project.find_group(group_id);
+    if (!g) {
+        active_stack.erase(std::string(group_id));
+        if (error_out) {
+            *error_out = "Referenced group not found: '" + std::string(group_id) + "'";
+        }
+        return false;
+    }
+
+    if (g->kind == GroupKind::Atomic) {
+        out_scene.participating_group_ids.push_back(g->id);
+
+        for (const auto& pid : g->photo_ids) {
+            const Photo* photo = project.find_photo(pid);
+            if (!photo) continue;
+
+            ResolvedCamera cam;
+            cam.photo_id = photo->id;
+            cam.photo_name = photo->name;
+            cam.source_group_id = g->id;
+            cam.source_group_color = g->accent_color;
+            cam.fov_y_deg = photo->intrinsics.fov_y_deg;
+            cam.aspect_ratio = photo->aspect_ratio();
+            cam.region_count = photo->regions.size();
+
+            if (photo->prior_pose.has_value()) {
+                cam.world_prior_pose = photo->prior_pose->transformed_by(world_xform);
+            }
+            if (photo->computed_pose.has_value()) {
+                cam.world_computed_pose = photo->computed_pose->transformed_by(world_xform);
+            }
+
+            for (const auto& reg : photo->regions) {
+                if (!reg.instance_id.empty()) {
+                    instance_to_groups[reg.instance_id].insert(g->id);
+                }
+            }
+
+            out_scene.cameras.push_back(std::move(cam));
+        }
+
+        for (const auto& pt : g->environment.points) {
+            EnvironmentPoint transformed = pt;
+            transformed.position = world_xform.transform_point(pt.position);
+            transformed.source_group_id = g->id;
+            if (!transformed.instance_id.empty()) {
+                instance_to_groups[transformed.instance_id].insert(g->id);
+            }
+            out_scene.environment_points.push_back(std::move(transformed));
+        }
+
+        for (const auto& model : g->models) {
+            ResolvedModelInstance inst;
+            inst.asset = model;
+            inst.world_transform = world_xform;
+            inst.source_group_id = g->id;
+            inst.source_group_color = g->accent_color;
+            out_scene.models.push_back(std::move(inst));
+        }
+    } else {
+        for (const auto& child : g->merged_children) {
+            const Group* child_group = project.find_group(child.child_group_id);
+            if (!child_group) {
+                active_stack.erase(std::string(group_id));
+                if (error_out) {
+                    *error_out = "Merged group '" + g->id + "' references missing child '" + child.child_group_id + "'";
+                }
+                return false;
+            }
+            if (!child_group->visible) {
+                continue;
+            }
+            const Transform3D child_world = Transform3D::compose(world_xform, child.transform);
+            if (!resolve_recursive(project, child.child_group_id, child_world, active_stack,
+                                   out_scene, instance_to_groups, error_out)) {
+                active_stack.erase(std::string(group_id));
+                return false;
+            }
+        }
+    }
+
+    active_stack.erase(std::string(group_id));
+    return true;
+}
+
+} // namespace
+
+bool Project::would_create_cycle(std::string_view parent_group_id,
+                                 std::string_view candidate_child_id) const {
+    if (parent_group_id == candidate_child_id) {
+        return true;
+    }
+    std::unordered_set<std::string> visited;
+    return can_reach_group(*this, candidate_child_id, parent_group_id, visited);
+}
+
+Group* Project::create_merged_group(std::string group_id,
+                                    std::string group_name,
+                                    std::vector<MergedGroupChild> children,
+                                    std::vector<AlignmentConstraint> constraints,
+                                    std::string* error_out) {
+    if (group_id.empty()) {
+        if (error_out) *error_out = "Merged group id cannot be empty";
+        return nullptr;
+    }
+    if (find_group(group_id) != nullptr) {
+        if (error_out) *error_out = "Group id already exists: " + group_id;
+        return nullptr;
+    }
+    if (children.empty()) {
+        if (error_out) *error_out = "Merged group requires at least one child group";
+        return nullptr;
+    }
+
+    for (const auto& child : children) {
+        if (find_group(child.child_group_id) == nullptr) {
+            if (error_out) *error_out = "Child group does not exist: " + child.child_group_id;
+            return nullptr;
+        }
+        if (would_create_cycle(group_id, child.child_group_id)) {
+            if (error_out) *error_out = "Merging would introduce a cycle with child: " + child.child_group_id;
+            return nullptr;
+        }
+    }
+
+    Group merged;
+    merged.id = std::move(group_id);
+    merged.name = std::move(group_name);
+    merged.kind = GroupKind::Merged;
+    merged.visible = true;
+    merged.accent_color = {0.32f, 0.92f, 0.65f};
+    merged.merged_children = std::move(children);
+    merged.alignment_constraints = std::move(constraints);
+    merged.dirty = false;
+
+    groups.push_back(std::move(merged));
+    return &groups.back();
+}
+
+void Project::mark_dependents_dirty(std::string_view edited_group_id) {
+    std::unordered_set<std::string> dirty_set;
+    dirty_set.insert(std::string(edited_group_id));
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (auto& g : groups) {
+            if (g.kind != GroupKind::Merged) continue;
+            if (dirty_set.contains(g.id)) continue;
+
+            for (const auto& child : g.merged_children) {
+                if (dirty_set.contains(child.child_group_id)) {
+                    g.dirty = true;
+                    dirty_set.insert(g.id);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+std::optional<ResolvedGroupScene> Project::resolve_group_scene(std::string_view group_id,
+                                                               std::string* error_out) const {
+    const Group* root = find_group(group_id);
+    if (!root) {
+        if (error_out) *error_out = "Group not found: " + std::string(group_id);
+        return std::nullopt;
+    }
+
+    ResolvedGroupScene scene;
+    scene.group_id = root->id;
+    scene.group_name = root->name;
+    scene.kind = root->kind;
+
+    std::unordered_set<std::string> active_stack;
+    std::map<std::string, std::set<std::string>> instance_to_groups;
+
+    if (!resolve_recursive(*this, group_id, Transform3D{}, active_stack, scene, instance_to_groups, error_out)) {
+        return std::nullopt;
+    }
+
+    for (const auto& [inst_id, grp_set] : instance_to_groups) {
+        if (grp_set.size() >= 2) {
+            scene.shared_instance_ids.push_back(inst_id);
+        }
+    }
+
+    return scene;
+}
+
+std::vector<std::string> Project::find_photos_with_instance(std::string_view instance_id) const {
+    std::vector<std::string> result;
+    if (instance_id.empty()) return result;
+
+    for (const auto& p : photos) {
+        for (const auto& reg : p.regions) {
+            if (reg.instance_id == instance_id) {
+                result.push_back(p.id);
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+std::vector<std::string> Project::find_shared_instances(std::string_view group_a_id,
+                                                        std::string_view group_b_id) const {
+    std::unordered_set<std::string> vis_a;
+    std::unordered_set<std::string> vis_b;
+    std::set<std::string> ids_a;
+    std::set<std::string> ids_b;
+
+    collect_instance_ids_recursive(*this, group_a_id, vis_a, ids_a);
+    collect_instance_ids_recursive(*this, group_b_id, vis_b, ids_b);
+
+    std::vector<std::string> shared;
+    std::set_intersection(ids_a.begin(), ids_a.end(),
+                          ids_b.begin(), ids_b.end(),
+                          std::back_inserter(shared));
+    return shared;
+}
+
+} // namespace observe::core

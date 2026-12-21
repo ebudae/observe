@@ -1,0 +1,668 @@
+#include "observe/core/serialization.hpp"
+
+#include <rapidjson/document.h>
+#include <rapidjson/error/en.h>
+#include <rapidjson/prettywriter.h>
+#include <rapidjson/stringbuffer.h>
+
+#include <fstream>
+#include <sstream>
+
+namespace observe::core {
+
+namespace {
+
+using Writer = rapidjson::PrettyWriter<rapidjson::StringBuffer>;
+
+void write_str(Writer& w, std::string_view sv) {
+    w.String(sv.data(), static_cast<rapidjson::SizeType>(sv.size()));
+}
+
+void write_vec3(Writer& w, const glm::dvec3& v) {
+    w.StartArray();
+    w.Double(v.x);
+    w.Double(v.y);
+    w.Double(v.z);
+    w.EndArray();
+}
+
+void write_vec3f(Writer& w, const glm::vec3& v) {
+    w.StartArray();
+    w.Double(static_cast<double>(v.x));
+    w.Double(static_cast<double>(v.y));
+    w.Double(static_cast<double>(v.z));
+    w.EndArray();
+}
+
+void write_quat(Writer& w, const glm::dquat& q) {
+    w.StartArray();
+    w.Double(q.w);
+    w.Double(q.x);
+    w.Double(q.y);
+    w.Double(q.z);
+    w.EndArray();
+}
+
+void write_transform(Writer& w, const Transform3D& t) {
+    w.StartObject();
+    w.Key("position"); write_vec3(w, t.position);
+    w.Key("rotation"); write_quat(w, t.rotation);
+    w.Key("scale"); write_vec3(w, t.scale);
+    w.EndObject();
+}
+
+void write_pose(Writer& w, const CameraPose& p) {
+    w.StartObject();
+    w.Key("position"); write_vec3(w, p.position);
+    w.Key("orientation"); write_quat(w, p.orientation);
+    w.Key("provenance"); write_str(w, to_string(p.provenance));
+    w.Key("confidence"); w.Double(p.confidence);
+    w.Key("position_sigma_m"); w.Double(p.position_sigma_m);
+    w.Key("rotation_sigma_deg"); w.Double(p.rotation_sigma_deg);
+    w.Key("reprojection_error_px"); w.Double(p.reprojection_error_px);
+    w.EndObject();
+}
+
+void write_policy(Writer& w, const SemanticClassPolicy& p) {
+    w.StartObject();
+    w.Key("sfm_intra_group"); write_str(w, to_string(p.sfm_intra_group));
+    w.Key("sfm_inter_group"); write_str(w, to_string(p.sfm_inter_group));
+    w.Key("sfm_weight"); w.Double(p.sfm_weight);
+    w.Key("include_in_mesh"); w.Bool(p.include_in_mesh);
+    w.Key("separate_mesh_layer"); w.Bool(p.separate_mesh_layer);
+    w.Key("include_in_texture"); w.Bool(p.include_in_texture);
+    w.Key("environment_role"); write_str(w, to_string(p.environment_role));
+    w.Key("requires_prior_gating"); w.Bool(p.requires_prior_gating);
+    w.Key("supports_instance_id"); w.Bool(p.supports_instance_id);
+    w.Key("isolate_submesh_by_id"); w.Bool(p.isolate_submesh_by_id);
+    w.EndObject();
+}
+
+glm::dvec3 read_vec3(const rapidjson::Value& obj, const char* key, const glm::dvec3& def) {
+    if (!obj.IsObject() || !obj.HasMember(key) || !obj[key].IsArray() || obj[key].Size() != 3) {
+        return def;
+    }
+    const auto& a = obj[key];
+    return {a[0].GetDouble(), a[1].GetDouble(), a[2].GetDouble()};
+}
+
+glm::vec3 read_vec3f(const rapidjson::Value& obj, const char* key, const glm::vec3& def) {
+    const auto d = read_vec3(obj, key, glm::dvec3(def));
+    return {static_cast<float>(d.x), static_cast<float>(d.y), static_cast<float>(d.z)};
+}
+
+glm::dquat read_quat(const rapidjson::Value& obj, const char* key, const glm::dquat& def) {
+    if (!obj.IsObject() || !obj.HasMember(key) || !obj[key].IsArray() || obj[key].Size() != 4) {
+        return def;
+    }
+    const auto& a = obj[key];
+    return glm::normalize(glm::dquat(a[0].GetDouble(), a[1].GetDouble(), a[2].GetDouble(), a[3].GetDouble()));
+}
+
+std::string read_str(const rapidjson::Value& obj, const char* key, const std::string& def = "") {
+    if (obj.IsObject() && obj.HasMember(key) && obj[key].IsString()) {
+        return obj[key].GetString();
+    }
+    return def;
+}
+
+double read_double(const rapidjson::Value& obj, const char* key, double def = 0.0) {
+    if (obj.IsObject() && obj.HasMember(key) && obj[key].IsNumber()) {
+        return obj[key].GetDouble();
+    }
+    return def;
+}
+
+int read_int(const rapidjson::Value& obj, const char* key, int def = 0) {
+    if (obj.IsObject() && obj.HasMember(key) && obj[key].IsInt()) {
+        return obj[key].GetInt();
+    }
+    return def;
+}
+
+bool read_bool(const rapidjson::Value& obj, const char* key, bool def = false) {
+    if (obj.IsObject() && obj.HasMember(key) && obj[key].IsBool()) {
+        return obj[key].GetBool();
+    }
+    return def;
+}
+
+Transform3D read_transform(const rapidjson::Value& v) {
+    Transform3D t;
+    if (!v.IsObject()) return t;
+    t.position = read_vec3(v, "position", {0.0, 0.0, 0.0});
+    t.rotation = read_quat(v, "rotation", {1.0, 0.0, 0.0, 0.0});
+    t.scale = read_vec3(v, "scale", {1.0, 1.0, 1.0});
+    return t;
+}
+
+CameraPose read_pose(const rapidjson::Value& v) {
+    CameraPose p;
+    if (!v.IsObject()) return p;
+    p.position = read_vec3(v, "position", {0.0, 0.0, 0.0});
+    p.orientation = read_quat(v, "orientation", {1.0, 0.0, 0.0, 0.0});
+    if (auto prov = provenance_from_string(read_str(v, "provenance", "Manual"))) {
+        p.provenance = *prov;
+    }
+    p.confidence = read_double(v, "confidence", 1.0);
+    p.position_sigma_m = read_double(v, "position_sigma_m", 0.5);
+    p.rotation_sigma_deg = read_double(v, "rotation_sigma_deg", 10.0);
+    p.reprojection_error_px = read_double(v, "reprojection_error_px", 0.0);
+    return p;
+}
+
+SemanticClassPolicy read_policy(const rapidjson::Value& v) {
+    SemanticClassPolicy p;
+    if (!v.IsObject()) return p;
+    if (auto u = sfm_usage_from_string(read_str(v, "sfm_intra_group", "Full"))) p.sfm_intra_group = *u;
+    if (auto u = sfm_usage_from_string(read_str(v, "sfm_inter_group", "Full"))) p.sfm_inter_group = *u;
+    p.sfm_weight = read_double(v, "sfm_weight", 1.0);
+    p.include_in_mesh = read_bool(v, "include_in_mesh", true);
+    p.separate_mesh_layer = read_bool(v, "separate_mesh_layer", false);
+    p.include_in_texture = read_bool(v, "include_in_texture", true);
+    if (auto r = environment_role_from_string(read_str(v, "environment_role", "None"))) p.environment_role = *r;
+    p.requires_prior_gating = read_bool(v, "requires_prior_gating", false);
+    p.supports_instance_id = read_bool(v, "supports_instance_id", false);
+    p.isolate_submesh_by_id = read_bool(v, "isolate_submesh_by_id", false);
+    return p;
+}
+
+} // namespace
+
+std::string serialize_project_to_json(const Project& project) {
+    rapidjson::StringBuffer buffer;
+    Writer w(buffer);
+    w.SetIndent(' ', 2);
+
+    w.StartObject();
+    w.Key("schema_version"); write_str(w, project.schema_version);
+    w.Key("id"); write_str(w, project.id);
+    w.Key("name"); write_str(w, project.name);
+    w.Key("root_directory"); write_str(w, project.root_directory);
+
+    // Semantic Policy Matrix
+    w.Key("policy_matrix");
+    w.StartObject();
+    for (std::size_t i = 0; i < kSemanticClassCount; ++i) {
+        const auto cls = static_cast<SemanticClass>(i);
+        const auto name = to_string(cls);
+        w.Key(name.data(), static_cast<rapidjson::SizeType>(name.size()));
+        write_policy(w, project.policy_matrix.policy_for(cls));
+    }
+    w.EndObject();
+
+    // Instances catalog
+    w.Key("instances");
+    w.StartArray();
+    for (const auto& inst : project.instances) {
+        w.StartObject();
+        w.Key("id"); write_str(w, inst.id);
+        w.Key("label"); write_str(w, inst.label);
+        w.Key("semantic_class"); write_str(w, to_string(inst.semantic_class));
+        w.Key("color"); write_vec3f(w, inst.color);
+        w.Key("notes"); write_str(w, inst.notes);
+        w.EndObject();
+    }
+    w.EndArray();
+
+    // Photos
+    w.Key("photos");
+    w.StartArray();
+    for (const auto& photo : project.photos) {
+        w.StartObject();
+        w.Key("id"); write_str(w, photo.id);
+        w.Key("name"); write_str(w, photo.name);
+        w.Key("file_path"); write_str(w, photo.file_path);
+        w.Key("width"); w.Int(photo.width);
+        w.Key("height"); w.Int(photo.height);
+        w.Key("capture_session_id"); write_str(w, photo.capture_session_id);
+
+        w.Key("intrinsics");
+        w.StartObject();
+        w.Key("focal_length_px"); w.Double(photo.intrinsics.focal_length_px);
+        w.Key("cx"); w.Double(photo.intrinsics.cx);
+        w.Key("cy"); w.Double(photo.intrinsics.cy);
+        w.Key("fov_y_deg"); w.Double(photo.intrinsics.fov_y_deg);
+        w.Key("k1"); w.Double(photo.intrinsics.k1);
+        w.Key("k2"); w.Double(photo.intrinsics.k2);
+        w.Key("p1"); w.Double(photo.intrinsics.p1);
+        w.Key("p2"); w.Double(photo.intrinsics.p2);
+        w.EndObject();
+
+        if (photo.prior_pose.has_value()) {
+            w.Key("prior_pose");
+            write_pose(w, *photo.prior_pose);
+        }
+        if (photo.computed_pose.has_value()) {
+            w.Key("computed_pose");
+            write_pose(w, *photo.computed_pose);
+        }
+
+        w.Key("regions");
+        w.StartArray();
+        for (const auto& reg : photo.regions) {
+            w.StartObject();
+            w.Key("id"); write_str(w, reg.id);
+            w.Key("semantic_class"); write_str(w, to_string(reg.semantic_class));
+            w.Key("instance_id"); write_str(w, reg.instance_id);
+            w.Key("mask_file_path"); write_str(w, reg.mask_file_path);
+            w.Key("provenance"); write_str(w, to_string(reg.provenance));
+            w.Key("confidence"); w.Double(reg.confidence);
+            w.Key("polygon_uv");
+            w.StartArray();
+            for (const auto& uv : reg.polygon_uv) {
+                w.StartArray();
+                w.Double(static_cast<double>(uv.x));
+                w.Double(static_cast<double>(uv.y));
+                w.EndArray();
+            }
+            w.EndArray();
+            w.EndObject();
+        }
+        w.EndArray();
+
+        w.EndObject();
+    }
+    w.EndArray();
+
+    // Groups
+    w.Key("groups");
+    w.StartArray();
+    for (const auto& g : project.groups) {
+        w.StartObject();
+        w.Key("id"); write_str(w, g.id);
+        w.Key("name"); write_str(w, g.name);
+        w.Key("folder_path"); write_str(w, g.folder_path);
+        w.Key("kind"); write_str(w, to_string(g.kind));
+        w.Key("visible"); w.Bool(g.visible);
+        w.Key("accent_color"); write_vec3f(w, g.accent_color);
+        w.Key("dirty"); w.Bool(g.dirty);
+
+        w.Key("photo_ids");
+        w.StartArray();
+        for (const auto& pid : g.photo_ids) {
+            write_str(w, pid);
+        }
+        w.EndArray();
+
+        w.Key("policy_overrides");
+        w.StartObject();
+        for (const auto& [cls, pol] : g.policy_overrides) {
+            const auto name = to_string(cls);
+            w.Key(name.data(), static_cast<rapidjson::SizeType>(name.size()));
+            write_policy(w, pol);
+        }
+        w.EndObject();
+
+        // Environment
+        w.Key("environment");
+        w.StartObject();
+        w.Key("has_ground_plane"); w.Bool(g.environment.has_ground_plane);
+        w.Key("ground_plane_normal"); write_vec3(w, g.environment.ground_plane_normal);
+        w.Key("ground_plane_height"); w.Double(g.environment.ground_plane_height);
+        w.Key("sky_zenith_color"); write_vec3f(w, g.environment.sky_zenith_color);
+        w.Key("sky_horizon_color"); write_vec3f(w, g.environment.sky_horizon_color);
+        w.Key("sky_env_map_path"); write_str(w, g.environment.sky_env_map_path);
+        w.Key("points");
+        w.StartArray();
+        for (const auto& pt : g.environment.points) {
+            w.StartObject();
+            w.Key("position"); write_vec3(w, pt.position);
+            w.Key("color"); write_vec3f(w, pt.color);
+            w.Key("semantic_class"); write_str(w, to_string(pt.semantic_class));
+            if (!pt.instance_id.empty()) {
+                w.Key("instance_id"); write_str(w, pt.instance_id);
+            }
+            w.Key("confidence"); w.Double(static_cast<double>(pt.confidence));
+            w.EndObject();
+        }
+        w.EndArray();
+        w.EndObject();
+
+        // Models
+        w.Key("models");
+        w.StartArray();
+        for (const auto& m : g.models) {
+            w.StartObject();
+            w.Key("id"); write_str(w, m.id);
+            w.Key("name"); write_str(w, m.name);
+            w.Key("layer"); write_str(w, to_string(m.layer));
+            w.Key("instance_id"); write_str(w, m.instance_id);
+            w.Key("mesh_file_path"); write_str(w, m.mesh_file_path);
+            w.Key("preview_vertices");
+            w.StartArray();
+            for (const auto& v : m.preview.vertices) {
+                write_vec3f(w, v);
+            }
+            w.EndArray();
+            w.Key("preview_indices");
+            w.StartArray();
+            for (const auto idx : m.preview.indices) {
+                w.Uint(idx);
+            }
+            w.EndArray();
+            w.EndObject();
+        }
+        w.EndArray();
+
+        // Textures
+        w.Key("textures");
+        w.StartArray();
+        for (const auto& tx : g.textures) {
+            w.StartObject();
+            w.Key("id"); write_str(w, tx.id);
+            w.Key("name"); write_str(w, tx.name);
+            w.Key("albedo_path"); write_str(w, tx.albedo_path);
+            w.Key("normal_path"); write_str(w, tx.normal_path);
+            w.Key("roughness_path"); write_str(w, tx.roughness_path);
+            w.EndObject();
+        }
+        w.EndArray();
+
+        // Merged children
+        w.Key("merged_children");
+        w.StartArray();
+        for (const auto& ch : g.merged_children) {
+            w.StartObject();
+            w.Key("child_group_id"); write_str(w, ch.child_group_id);
+            w.Key("transform"); write_transform(w, ch.transform);
+            w.Key("locked"); w.Bool(ch.locked);
+            w.Key("provenance"); write_str(w, to_string(ch.provenance));
+            w.EndObject();
+        }
+        w.EndArray();
+
+        // Alignment constraints
+        w.Key("alignment_constraints");
+        w.StartArray();
+        for (const auto& c : g.alignment_constraints) {
+            w.StartObject();
+            w.Key("id"); write_str(w, c.id);
+            w.Key("type"); write_str(w, to_string(c.type));
+            w.Key("group_a_id"); write_str(w, c.group_a_id);
+            w.Key("group_b_id"); write_str(w, c.group_b_id);
+            w.Key("shared_instance_id"); write_str(w, c.shared_instance_id);
+            w.Key("photo_a_id"); write_str(w, c.photo_a_id);
+            w.Key("photo_b_id"); write_str(w, c.photo_b_id);
+            w.Key("weight"); w.Double(c.weight);
+            w.EndObject();
+        }
+        w.EndArray();
+
+        w.EndObject();
+    }
+    w.EndArray();
+
+    w.EndObject();
+    return buffer.GetString();
+}
+
+std::optional<Project> deserialize_project_from_json(const std::string& json_text, std::string* error_out) {
+    rapidjson::Document doc;
+    doc.Parse(json_text.c_str());
+    if (doc.HasParseError() || !doc.IsObject()) {
+        if (error_out) {
+            *error_out = std::string("JSON parse error: ") + rapidjson::GetParseError_En(doc.GetParseError());
+        }
+        return std::nullopt;
+    }
+
+    Project proj;
+    proj.schema_version = read_str(doc, "schema_version", "1.0.0");
+    proj.id = read_str(doc, "id", "project-01");
+    proj.name = read_str(doc, "name", "Untitled Observe Project");
+    proj.root_directory = read_str(doc, "root_directory", "");
+
+    if (doc.HasMember("policy_matrix") && doc["policy_matrix"].IsObject()) {
+        const auto& pm = doc["policy_matrix"];
+        for (auto it = pm.MemberBegin(); it != pm.MemberEnd(); ++it) {
+            if (auto cls = semantic_class_from_string(it->name.GetString())) {
+                proj.policy_matrix.set_policy(*cls, read_policy(it->value));
+            }
+        }
+    }
+
+    if (doc.HasMember("instances") && doc["instances"].IsArray()) {
+        for (const auto& iv : doc["instances"].GetArray()) {
+            if (!iv.IsObject()) continue;
+            InstanceDefinition inst;
+            inst.id = read_str(iv, "id");
+            inst.label = read_str(iv, "label");
+            if (auto cls = semantic_class_from_string(read_str(iv, "semantic_class", "Identified"))) {
+                inst.semantic_class = *cls;
+            }
+            inst.color = read_vec3f(iv, "color", default_color_for(inst.semantic_class));
+            inst.notes = read_str(iv, "notes");
+            proj.instances.push_back(std::move(inst));
+        }
+    }
+
+    if (doc.HasMember("photos") && doc["photos"].IsArray()) {
+        for (const auto& pv : doc["photos"].GetArray()) {
+            if (!pv.IsObject()) continue;
+            Photo photo;
+            photo.id = read_str(pv, "id");
+            photo.name = read_str(pv, "name");
+            photo.file_path = read_str(pv, "file_path");
+            photo.width = read_int(pv, "width", 1920);
+            photo.height = read_int(pv, "height", 1080);
+            photo.capture_session_id = read_str(pv, "capture_session_id", "default-session");
+
+            if (pv.HasMember("intrinsics") && pv["intrinsics"].IsObject()) {
+                const auto& intr = pv["intrinsics"];
+                photo.intrinsics.focal_length_px = read_double(intr, "focal_length_px", 1800.0);
+                photo.intrinsics.cx = read_double(intr, "cx", 960.0);
+                photo.intrinsics.cy = read_double(intr, "cy", 540.0);
+                photo.intrinsics.fov_y_deg = read_double(intr, "fov_y_deg", 50.0);
+                photo.intrinsics.k1 = read_double(intr, "k1", 0.0);
+                photo.intrinsics.k2 = read_double(intr, "k2", 0.0);
+                photo.intrinsics.p1 = read_double(intr, "p1", 0.0);
+                photo.intrinsics.p2 = read_double(intr, "p2", 0.0);
+            }
+
+            if (pv.HasMember("prior_pose") && pv["prior_pose"].IsObject()) {
+                photo.prior_pose = read_pose(pv["prior_pose"]);
+            }
+            if (pv.HasMember("computed_pose") && pv["computed_pose"].IsObject()) {
+                photo.computed_pose = read_pose(pv["computed_pose"]);
+            }
+
+            if (pv.HasMember("regions") && pv["regions"].IsArray()) {
+                for (const auto& rv : pv["regions"].GetArray()) {
+                    if (!rv.IsObject()) continue;
+                    SemanticRegion reg;
+                    reg.id = read_str(rv, "id");
+                    if (auto cls = semantic_class_from_string(read_str(rv, "semantic_class", "Static"))) {
+                        reg.semantic_class = *cls;
+                    }
+                    reg.instance_id = read_str(rv, "instance_id");
+                    reg.mask_file_path = read_str(rv, "mask_file_path");
+                    if (auto prov = provenance_from_string(read_str(rv, "provenance", "Manual"))) {
+                        reg.provenance = *prov;
+                    }
+                    reg.confidence = read_double(rv, "confidence", 1.0);
+                    if (rv.HasMember("polygon_uv") && rv["polygon_uv"].IsArray()) {
+                        for (const auto& uv : rv["polygon_uv"].GetArray()) {
+                            if (uv.IsArray() && uv.Size() == 2) {
+                                reg.polygon_uv.emplace_back(static_cast<float>(uv[0].GetDouble()),
+                                                            static_cast<float>(uv[1].GetDouble()));
+                            }
+                        }
+                    }
+                    photo.regions.push_back(std::move(reg));
+                }
+            }
+
+            proj.photos.push_back(std::move(photo));
+        }
+    }
+
+    if (doc.HasMember("groups") && doc["groups"].IsArray()) {
+        for (const auto& gv : doc["groups"].GetArray()) {
+            if (!gv.IsObject()) continue;
+            Group g;
+            g.id = read_str(gv, "id");
+            g.name = read_str(gv, "name");
+            g.folder_path = read_str(gv, "folder_path");
+            if (auto k = group_kind_from_string(read_str(gv, "kind", "Atomic"))) {
+                g.kind = *k;
+            }
+            g.visible = read_bool(gv, "visible", true);
+            g.accent_color = read_vec3f(gv, "accent_color", {0.35f, 0.72f, 0.95f});
+            g.dirty = read_bool(gv, "dirty", false);
+
+            if (gv.HasMember("photo_ids") && gv["photo_ids"].IsArray()) {
+                for (const auto& pid : gv["photo_ids"].GetArray()) {
+                    if (pid.IsString()) g.photo_ids.push_back(pid.GetString());
+                }
+            }
+
+            if (gv.HasMember("policy_overrides") && gv["policy_overrides"].IsObject()) {
+                const auto& po = gv["policy_overrides"];
+                for (auto it = po.MemberBegin(); it != po.MemberEnd(); ++it) {
+                    if (auto cls = semantic_class_from_string(it->name.GetString())) {
+                        g.policy_overrides[*cls] = read_policy(it->value);
+                    }
+                }
+            }
+
+            if (gv.HasMember("environment") && gv["environment"].IsObject()) {
+                const auto& env = gv["environment"];
+                g.environment.has_ground_plane = read_bool(env, "has_ground_plane", true);
+                g.environment.ground_plane_normal = read_vec3(env, "ground_plane_normal", {0.0, 1.0, 0.0});
+                g.environment.ground_plane_height = read_double(env, "ground_plane_height", 0.0);
+                g.environment.sky_zenith_color = read_vec3f(env, "sky_zenith_color", {0.10f, 0.18f, 0.34f});
+                g.environment.sky_horizon_color = read_vec3f(env, "sky_horizon_color", {0.25f, 0.36f, 0.50f});
+                g.environment.sky_env_map_path = read_str(env, "sky_env_map_path");
+
+                if (env.HasMember("points") && env["points"].IsArray()) {
+                    for (const auto& ptv : env["points"].GetArray()) {
+                        if (!ptv.IsObject()) continue;
+                        EnvironmentPoint pt;
+                        pt.position = read_vec3(ptv, "position", {0.0, 0.0, 0.0});
+                        pt.color = read_vec3f(ptv, "color", {0.8f, 0.8f, 0.8f});
+                        if (auto cls = semantic_class_from_string(read_str(ptv, "semantic_class", "Static"))) {
+                            pt.semantic_class = *cls;
+                        }
+                        pt.instance_id = read_str(ptv, "instance_id");
+                        pt.confidence = static_cast<float>(read_double(ptv, "confidence", 1.0));
+                        g.environment.points.push_back(std::move(pt));
+                    }
+                }
+            }
+
+            if (gv.HasMember("models") && gv["models"].IsArray()) {
+                for (const auto& mv : gv["models"].GetArray()) {
+                    if (!mv.IsObject()) continue;
+                    ModelAsset m;
+                    m.id = read_str(mv, "id");
+                    m.name = read_str(mv, "name");
+                    if (auto lay = model_layer_from_string(read_str(mv, "layer", "StaticMain"))) {
+                        m.layer = *lay;
+                    }
+                    m.instance_id = read_str(mv, "instance_id");
+                    m.mesh_file_path = read_str(mv, "mesh_file_path");
+                    if (mv.HasMember("preview_vertices") && mv["preview_vertices"].IsArray()) {
+                        for (const auto& vv : mv["preview_vertices"].GetArray()) {
+                            if (vv.IsArray() && vv.Size() == 3) {
+                                m.preview.vertices.emplace_back(static_cast<float>(vv[0].GetDouble()),
+                                                                static_cast<float>(vv[1].GetDouble()),
+                                                                static_cast<float>(vv[2].GetDouble()));
+                            }
+                        }
+                    }
+                    if (mv.HasMember("preview_indices") && mv["preview_indices"].IsArray()) {
+                        for (const auto& iv : mv["preview_indices"].GetArray()) {
+                            if (iv.IsUint()) {
+                                m.preview.indices.push_back(iv.GetUint());
+                            }
+                        }
+                    }
+                    g.models.push_back(std::move(m));
+                }
+            }
+
+            if (gv.HasMember("textures") && gv["textures"].IsArray()) {
+                for (const auto& tv : gv["textures"].GetArray()) {
+                    if (!tv.IsObject()) continue;
+                    TextureSet tx;
+                    tx.id = read_str(tv, "id");
+                    tx.name = read_str(tv, "name");
+                    tx.albedo_path = read_str(tv, "albedo_path");
+                    tx.normal_path = read_str(tv, "normal_path");
+                    tx.roughness_path = read_str(tv, "roughness_path");
+                    g.textures.push_back(std::move(tx));
+                }
+            }
+
+            if (gv.HasMember("merged_children") && gv["merged_children"].IsArray()) {
+                for (const auto& chv : gv["merged_children"].GetArray()) {
+                    if (!chv.IsObject()) continue;
+                    MergedGroupChild ch;
+                    ch.child_group_id = read_str(chv, "child_group_id");
+                    if (chv.HasMember("transform")) {
+                        ch.transform = read_transform(chv["transform"]);
+                    }
+                    ch.locked = read_bool(chv, "locked", false);
+                    if (auto prov = provenance_from_string(read_str(chv, "provenance", "Manual"))) {
+                        ch.provenance = *prov;
+                    }
+                    g.merged_children.push_back(std::move(ch));
+                }
+            }
+
+            if (gv.HasMember("alignment_constraints") && gv["alignment_constraints"].IsArray()) {
+                for (const auto& cv : gv["alignment_constraints"].GetArray()) {
+                    if (!cv.IsObject()) continue;
+                    AlignmentConstraint c;
+                    c.id = read_str(cv, "id");
+                    if (auto t = alignment_constraint_type_from_string(read_str(cv, "type", "ManualTransform"))) {
+                        c.type = *t;
+                    }
+                    c.group_a_id = read_str(cv, "group_a_id");
+                    c.group_b_id = read_str(cv, "group_b_id");
+                    c.shared_instance_id = read_str(cv, "shared_instance_id");
+                    c.photo_a_id = read_str(cv, "photo_a_id");
+                    c.photo_b_id = read_str(cv, "photo_b_id");
+                    c.weight = read_double(cv, "weight", 1.0);
+                    g.alignment_constraints.push_back(std::move(c));
+                }
+            }
+
+            proj.groups.push_back(std::move(g));
+        }
+    }
+
+    return proj;
+}
+
+bool save_project_file(const Project& project,
+                       const std::filesystem::path& file_path,
+                       std::string* error_out) {
+    std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        if (error_out) *error_out = "Unable to open file for writing: " + file_path.string();
+        return false;
+    }
+    const std::string json = serialize_project_to_json(project);
+    ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+    if (!ofs.good()) {
+        if (error_out) *error_out = "Write failed for file: " + file_path.string();
+        return false;
+    }
+    return true;
+}
+
+std::optional<Project> load_project_file(const std::filesystem::path& file_path,
+                                         std::string* error_out) {
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        if (error_out) *error_out = "Unable to open file for reading: " + file_path.string();
+        return std::nullopt;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return deserialize_project_from_json(oss.str(), error_out);
+}
+
+} // namespace observe::core
