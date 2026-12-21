@@ -246,6 +246,7 @@ struct ObservePataskBridge::Impl {
     double active_blur_threshold = kDefaultBlurThreshold;
     const std::function<void(const std::string&)>* active_log_fn = nullptr;
     bool* active_mutated_flag = nullptr;
+    std::function<bool(bool)> sfm_trigger_cb;
 
     std::unique_ptr<patask::core::Client> client;
 
@@ -562,6 +563,34 @@ struct ObservePataskBridge::Impl {
                 d.AddMember("valid_sfm_regions", static_cast<std::uint64_t>(ctx.valid_sfm_regions), a);
                 d.AddMember("excluded_regions", static_cast<std::uint64_t>(ctx.excluded_regions), a);
                 return patask::core::CommandResult::success(json_stringify(d));
+            });
+
+        // 8. pipeline.run_sfm (mutating: launches async background SfM reconstruction)
+        client->registerCommand(
+            {"pipeline.run_sfm", "Calcular Poses y Entorno (SfM)",
+             "Inicia el motor SfM en segundo plano para colocar las fotos y reconstruir el entorno 3D.",
+             true,
+             {{"additive", "boolean", "Si true, usa modo aditivo (R-09) para solo fotos nuevas", false}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!sfm_trigger_cb) {
+                    return patask::core::CommandResult::failure("SfM trigger not wired.");
+                }
+                bool additive = false;
+                rapidjson::Document pd;
+                if (!pd.Parse(params_json.c_str()).HasParseError() && pd.IsObject() &&
+                    pd.HasMember("additive") && pd["additive"].IsBool()) {
+                    additive = pd["additive"].GetBool();
+                }
+                const bool started = sfm_trigger_cb(additive);
+                if (!started) {
+                    return patask::core::CommandResult::failure("No se pudo iniciar SfM (ya en curso o faltan fotos activas).");
+                }
+                if (active_log_fn && *active_log_fn) {
+                    (*active_log_fn)(std::string("[PaTask] SfM iniciado en segundo plano (") +
+                                     (additive ? "aditivo" : "completo") + ").");
+                }
+                return patask::core::CommandResult::success(
+                    std::string("{\"started\":true,\"additive\":") + (additive ? "true}" : "false}"));
             });
     }
 
@@ -999,6 +1028,10 @@ void ObservePataskBridge::update_scene_telemetry(const observe::core::Project& p
     impl_->client->setMetric("observe:guides_3d", static_cast<double>(guides), "guides");
 }
 
+void ObservePataskBridge::set_sfm_trigger_callback(std::function<bool(bool additive)> cb) {
+    impl_->sfm_trigger_cb = std::move(cb);
+}
+
 void ObservePataskBridge::pump_main_thread_commands(observe::core::Project& project,
                                                     std::size_t active_group_idx,
                                                     double blur_threshold,
@@ -1107,6 +1140,7 @@ void ObservePataskBridge::disconnect() {}
 void ObservePataskBridge::set_api_base_url(const std::string&) {}
 void ObservePataskBridge::set_control_mode(const std::string&) {}
 void ObservePataskBridge::update_scene_telemetry(const observe::core::Project&, std::size_t, double) {}
+void ObservePataskBridge::set_sfm_trigger_callback(std::function<bool(bool)>) {}
 void ObservePataskBridge::pump_main_thread_commands(observe::core::Project&, std::size_t, double,
                                                     const std::function<void(const std::string&)>&, bool&) {}
 int ObservePataskBridge::apply_pending_suggestions(observe::core::Project&, std::size_t, double,

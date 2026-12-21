@@ -63,6 +63,9 @@ public:
                                 std::size_t active_group_idx,
                                 double blur_threshold);
 
+    // Optional callback invoked on the UI thread when PaTask requests `pipeline.run_sfm`.
+    void set_sfm_trigger_callback(std::function<bool(bool additive)> cb);
+
     // Executes any remote PaTask commands safely on the UI thread (call once per frame).
     void pump_main_thread_commands(observe::core::Project& project,
                                    std::size_t active_group_idx,

@@ -22,13 +22,14 @@ endif()
 
 find_package(glm CONFIG REQUIRED)
 find_package(RapidJSON CONFIG REQUIRED)
+find_package(Stb REQUIRED)
 
 add_subdirectory(libs/core)
+add_subdirectory(libs/sfm)
 
 if(OBSERVE_BUILD_APP)
     find_package(OpenGL REQUIRED)
     find_package(SDL2 CONFIG REQUIRED)
-    find_package(Stb REQUIRED)
     find_package(imgui CONFIG REQUIRED)
     find_package(assimp CONFIG REQUIRED)
 

@@ -6,6 +6,7 @@ add_executable(observe_app
     src/imgui_sdl2_bridge.cpp
     src/photo_layer_editor.cpp
     src/patask_bridge_controller.cpp
+    src/sfm_job_runner.cpp
 )
 
 target_include_directories(observe_app
@@ -17,6 +18,7 @@ target_include_directories(observe_app
 target_link_libraries(observe_app
     PRIVATE
         observe::core
+        observe::sfm
         observe::render
         SDL2::SDL2
         SDL2::SDL2main

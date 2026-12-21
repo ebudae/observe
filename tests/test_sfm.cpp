@@ -1,0 +1,455 @@
+#include "observe/core/project.hpp"
+#include "observe/sfm/feature_extractor.hpp"
+#include "observe/sfm/sfm_engine.hpp"
+#include "observe/sfm/sfm_math.hpp"
+
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace observe::core;
+using namespace observe::sfm;
+
+int g_failures = 0;
+
+void check(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_failures;
+    } else {
+        std::cout << "[PASS] " << msg << "\n";
+    }
+}
+
+struct AabbBox {
+    glm::dvec3 bmin;
+    glm::dvec3 bmax;
+    std::uint32_t seed;
+    glm::vec3 tint;
+};
+
+std::uint32_t hash_u32(std::uint32_t x) noexcept {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+// Non-repetitive, high-contrast procedural surface texture producing sharp multi-scale Harris corners
+// with unique local appearance across every 3D point on each box face.
+glm::vec3 eval_box_texture(double u, double v, int face_id, std::uint32_t seed, const glm::vec3& tint) {
+    const int gx = static_cast<int>(std::floor(u * 14.0));
+    const int gy = static_cast<int>(std::floor(v * 14.0));
+    const double fx = u * 14.0 - static_cast<double>(gx);
+    const double fy = v * 14.0 - static_cast<double>(gy);
+
+    const std::uint32_t h0 = hash_u32(static_cast<std::uint32_t>(gx * 73856093) ^
+                                      static_cast<std::uint32_t>(gy * 19349663) ^
+                                      static_cast<std::uint32_t>(face_id * 83492791) ^ seed);
+    const std::uint32_t h1 = hash_u32(h0 ^ 0xA5A55A5Au);
+
+    // Base cell color
+    const float r0 = 0.25f + 0.65f * static_cast<float>(h0 & 255u) / 255.0f;
+    const float g0 = 0.25f + 0.65f * static_cast<float>((h0 >> 8) & 255u) / 255.0f;
+    const float b0 = 0.25f + 0.65f * static_cast<float>((h0 >> 16) & 255u) / 255.0f;
+    glm::vec3 col(r0, g0, b0);
+    col = glm::mix(col, tint, 0.25f);
+
+    // Sharp nested geometric L-corners / squares inside each tile so Harris detector locks subpixel-cleanly
+    const double cx = 0.22 + 0.56 * static_cast<double>(h1 & 255u) / 255.0;
+    const double cy = 0.22 + 0.56 * static_cast<double>((h1 >> 8) & 255u) / 255.0;
+    const bool bright_mark = ((h1 >> 16) & 1u) != 0;
+    const bool in_square = (std::abs(fx - cx) < 0.22 && std::abs(fy - cy) < 0.22);
+    const bool in_border = (fx < 0.08 || fy < 0.08);
+    if (in_square) {
+        col = bright_mark ? glm::vec3(0.96f, 0.95f, 0.92f) : glm::vec3(0.06f, 0.07f, 0.09f);
+    } else if (in_border && ((h0 >> 24) & 1u)) {
+        col *= 0.25f;
+    }
+
+    // Secondary micro-corner for scale diversity
+    const int mx = static_cast<int>(std::floor(u * 31.0));
+    const int my = static_cast<int>(std::floor(v * 31.0));
+    const std::uint32_t hm = hash_u32(static_cast<std::uint32_t>(mx * 2654435761u) ^
+                                      static_cast<std::uint32_t>(my * 2246822519u) ^ seed);
+    if ((hm & 7u) == 0u) {
+        col = glm::mix(col, glm::vec3(0.98f, 0.85f, 0.22f), 0.75f);
+    }
+
+    return glm::clamp(col, glm::vec3(0.0f), glm::vec3(1.0f));
+}
+
+bool ray_intersect_aabb(const glm::dvec3& ro,
+                        const glm::dvec3& rd,
+                        const AabbBox& box,
+                        double& t_hit,
+                        int& face_id,
+                        double& out_u,
+                        double& out_v) {
+    double tmin = 1e-4;
+    double tmax = 1e9;
+    int hit_axis = -1;
+    int hit_sign = 0;
+
+    for (int a = 0; a < 3; ++a) {
+        const double inv_d = (std::abs(rd[a]) > 1e-12) ? (1.0 / rd[a]) : 1e12;
+        double t0 = (box.bmin[a] - ro[a]) * inv_d;
+        double t1 = (box.bmax[a] - ro[a]) * inv_d;
+        int s = -1;
+        if (t0 > t1) {
+            std::swap(t0, t1);
+            s = +1;
+        }
+        if (t0 > tmin) {
+            tmin = t0;
+            hit_axis = a;
+            hit_sign = s;
+        }
+        if (t1 < tmax) tmax = t1;
+        if (tmin > tmax) return false;
+    }
+
+    if (hit_axis < 0) return false;
+    t_hit = tmin;
+    const glm::dvec3 p = ro + rd * t_hit;
+    const glm::dvec3 size = box.bmax - box.bmin;
+    face_id = hit_axis * 2 + (hit_sign > 0 ? 1 : 0);
+    if (hit_axis == 0) {
+        out_u = (p.z - box.bmin.z) / std::max(1e-6, size.z);
+        out_v = (p.y - box.bmin.y) / std::max(1e-6, size.y);
+    } else if (hit_axis == 1) {
+        out_u = (p.x - box.bmin.x) / std::max(1e-6, size.x);
+        out_v = (p.z - box.bmin.z) / std::max(1e-6, size.z);
+    } else {
+        out_u = (p.x - box.bmin.x) / std::max(1e-6, size.x);
+        out_v = (p.y - box.bmin.y) / std::max(1e-6, size.y);
+    }
+    return true;
+}
+
+std::vector<unsigned char> render_synthetic_view(const std::vector<AabbBox>& scene,
+                                                 const CameraPose& pose,
+                                                 const IntrinsicsMatrix& K,
+                                                 int w,
+                                                 int h) {
+    std::vector<unsigned char> rgba(static_cast<std::size_t>(w) * h * 4, 255);
+    const glm::dmat3 R_c2w = glm::mat3_cast(glm::normalize(pose.orientation));
+    const glm::dvec3 ro = pose.position;
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const glm::dvec2 n = K.pixel_to_norm({static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5});
+            const glm::dvec3 rd = glm::normalize(R_c2w * glm::dvec3(n.x, n.y, -1.0));
+
+            double best_t = 1e9;
+            glm::vec3 color(0.14f, 0.16f, 0.20f); // clean sky/bg
+            for (const auto& box : scene) {
+                double th = 0.0, u = 0.0, v = 0.0;
+                int fid = 0;
+                if (ray_intersect_aabb(ro, rd, box, th, fid, u, v) && th < best_t) {
+                    best_t = th;
+                    color = eval_box_texture(u, v, fid, box.seed, box.tint);
+                }
+            }
+
+            const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4;
+            rgba[idx + 0] = static_cast<unsigned char>(std::clamp(color.r * 255.0f, 0.0f, 255.0f));
+            rgba[idx + 1] = static_cast<unsigned char>(std::clamp(color.g * 255.0f, 0.0f, 255.0f));
+            rgba[idx + 2] = static_cast<unsigned char>(std::clamp(color.b * 255.0f, 0.0f, 255.0f));
+            rgba[idx + 3] = 255;
+        }
+    }
+    return rgba;
+}
+
+void test_math_primitives() {
+    // 1. Jacobi SVD reconstruction check
+    const double A[12] = {
+        3.0, 2.0, 2.0,
+        2.0, 3.0, -2.0,
+        1.0, 0.5, 4.0,
+        -1.0, 2.0, 1.0
+    };
+    const SmallSvd svd = compute_small_svd(A, 4, 3);
+    check(svd.ok && svd.S.size() == 3, "Jacobi SVD succeeds on 4x3 matrix");
+    double max_recon_err = 0.0;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            double val = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                val += svd.U[r * 3 + k] * svd.S[k] * svd.V[c * 3 + k];
+            }
+            max_recon_err = std::max(max_recon_err, std::abs(val - A[r * 3 + c]));
+        }
+    }
+    check(max_recon_err < 1e-8, "Jacobi SVD reconstructs U*S*V^T within 1e-8");
+
+    // 2. Two-view Essential Matrix RANSAC + Triangulation + PnP RANSAC + Umeyama Sim(3)
+    const IntrinsicsMatrix K{620.0, 620.0, 320.0, 240.0};
+    const CameraPose p1 = CameraPose::look_at({-1.5, 1.0, 4.0}, {0.0, 0.4, 0.0});
+    const CameraPose p2 = CameraPose::look_at({1.5, 1.2, 3.8}, {0.0, 0.4, 0.0});
+    const CameraPose p3 = CameraPose::look_at({0.2, 2.0, 4.4}, {0.0, 0.4, 0.0});
+    const Extrinsics e1 = camera_pose_to_extrinsics(p1);
+    const Extrinsics e2 = camera_pose_to_extrinsics(p2);
+    const Extrinsics e3 = camera_pose_to_extrinsics(p3);
+
+    // Verify pose <-> extrinsics roundtrip
+    const CameraPose p1_rt = extrinsics_to_camera_pose(e1, 0.25);
+    check(glm::length(p1_rt.position - p1.position) < 1e-9, "CameraPose <-> Extrinsics position roundtrip exact");
+    check(glm::length(p1_rt.forward() - p1.forward()) < 1e-9, "CameraPose <-> Extrinsics forward vector roundtrip exact");
+
+    std::vector<glm::dvec3> pts3d;
+    std::vector<glm::dvec2> obs1, obs2, obs3;
+    std::vector<double> wts;
+    std::uint32_t rng = 123456u;
+    auto rand_d = [&]() -> double {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return static_cast<double>(rng) / 4294967296.0;
+    };
+    for (int i = 0; i < 60; ++i) {
+        glm::dvec3 X((rand_d() - 0.5) * 3.0, (rand_d() - 0.5) * 2.0 + 0.4, (rand_d() - 0.5) * 2.0);
+        pts3d.push_back(X);
+        // Add tiny 0.2px noise
+        obs1.push_back(K.project_cam(e1.world_to_cam(X)) + glm::dvec2((rand_d() - 0.5) * 0.4, (rand_d() - 0.5) * 0.4));
+        obs2.push_back(K.project_cam(e2.world_to_cam(X)) + glm::dvec2((rand_d() - 0.5) * 0.4, (rand_d() - 0.5) * 0.4));
+        obs3.push_back(K.project_cam(e3.world_to_cam(X)) + glm::dvec2((rand_d() - 0.5) * 0.4, (rand_d() - 0.5) * 0.4));
+        wts.push_back(1.0);
+    }
+    // Inject 10 gross outliers to verify RANSAC robustness
+    for (int i = 0; i < 10; ++i) {
+        obs2[static_cast<std::size_t>(i)] = {rand_d() * 640.0, rand_d() * 480.0};
+        obs3[static_cast<std::size_t>(i)] = {rand_d() * 640.0, rand_d() * 480.0};
+    }
+
+    const auto eres = estimate_essential_ransac(obs1, obs2, K, K, 3.0, 500, 42u);
+    check(eres.ok && eres.inliers.size() >= 45, "Essential Matrix RANSAC recovers pose with outliers (" +
+                                              std::to_string(eres.inliers.size()) + "/50 clean inliers)");
+
+    // Check relative rotation accuracy
+    const glm::dmat3 R_gt_rel = e2.R * glm::transpose(e1.R);
+    const glm::dmat3 R_diff = glm::transpose(R_gt_rel) * eres.cam2_rel.R;
+    const double trace_val = std::clamp((R_diff[0][0] + R_diff[1][1] + R_diff[2][2] - 1.0) * 0.5, -1.0, 1.0);
+    const double rot_err_deg = glm::degrees(std::acos(trace_val));
+    check(rot_err_deg < 1.5, "Essential Matrix relative rotation error < 1.5 deg (got " + std::to_string(rot_err_deg) + " deg)");
+
+    // Test PnP RANSAC on cam3 against ground truth 3D points (with 10 outliers)
+    const auto pnp = estimate_pnp_ransac(pts3d, obs3, wts, K, PosePriorTerm{}, 4.0, 500, 99u);
+    check(pnp.ok && pnp.inliers.size() >= 45, "PnP RANSAC recovers camera pose under 16% outliers");
+    const double pos_err = glm::length(pnp.pose.camera_center() - p3.position);
+    check(pos_err < 0.05 && pnp.mean_error_px < 1.0,
+          "PnP RANSAC + LM camera center accurate < 0.05m (got " + std::to_string(pos_err) + "m, " +
+          std::to_string(pnp.mean_error_px) + "px)");
+
+    // Test Umeyama Sim(3)
+    const glm::dmat3 R_sim_gt = so3_exp(glm::dvec3(0.3, -0.7, 0.2));
+    const double s_gt = 2.75;
+    const glm::dvec3 t_gt(1.5, -0.8, 3.2);
+    std::vector<glm::dvec3> src_u, dst_u;
+    for (int i = 0; i < 8; ++i) {
+        src_u.push_back(pts3d[static_cast<std::size_t>(i)]);
+        dst_u.push_back(s_gt * (R_sim_gt * pts3d[static_cast<std::size_t>(i)]) + t_gt);
+    }
+    const Sim3Alignment sim = estimate_sim3_umeyama(src_u, dst_u);
+    check(sim.ok && std::abs(sim.scale - s_gt) < 1e-6 && glm::length(sim.t - t_gt) < 1e-6,
+          "Umeyama Sim(3) recovers exact similarity transform");
+}
+
+void test_end_to_end_multiview_sfm_and_additive() {
+    // Build a rich 3D multi-box tabletop/room scene (desk + monitor + left/right blocks + back wall)
+    const std::vector<AabbBox> scene = {
+        {{-2.2, 0.0, -1.6}, {2.2, 0.15, 0.8}, 101u, {0.72f, 0.56f, 0.40f}},   // Tabletop
+        {{-0.75, 0.15, -0.9}, {0.75, 1.15, -0.45}, 202u, {0.25f, 0.35f, 0.55f}}, // Center block/monitor
+        {{-1.7, 0.15, -0.5}, {-1.05, 0.85, 0.25}, 303u, {0.78f, 0.32f, 0.28f}},  // Left box
+        {{1.05, 0.15, -0.5}, {1.75, 0.92, 0.20}, 404u, {0.28f, 0.72f, 0.44f}},   // Right box
+        {{-2.6, 0.0, -2.1}, {2.6, 2.2, -1.75}, 505u, {0.65f, 0.68f, 0.72f}},    // Back wall
+    };
+
+    const int W = 640;
+    const int H = 480;
+    const IntrinsicsMatrix K_gt{560.0, 560.0, 320.0, 240.0};
+
+    // 7 ground-truth camera poses orbiting around the desk scene (6 initial + 1 additive)
+    const std::vector<CameraPose> gt_poses = {
+        CameraPose::look_at({-2.3, 1.55, 2.3}, {0.0, 0.55, -0.4}),
+        CameraPose::look_at({-1.4, 1.65, 2.8}, {0.0, 0.55, -0.4}),
+        CameraPose::look_at({-0.5, 1.45, 3.0}, {0.0, 0.55, -0.4}),
+        CameraPose::look_at({ 0.4, 1.60, 2.95}, {0.0, 0.55, -0.4}),
+        CameraPose::look_at({ 1.3, 1.70, 2.7}, {0.0, 0.55, -0.4}),
+        CameraPose::look_at({ 2.2, 1.50, 2.2}, {0.0, 0.55, -0.4}),
+        CameraPose::look_at({ 0.0, 2.25, 2.5}, {0.0, 0.50, -0.4}), // 7th camera for Additive R-09 test
+    };
+
+    Project proj;
+    proj.id = "sfm-synth-test";
+    proj.name = "Synthetic Desk SfM";
+    proj.default_unassigned_class = SemanticClass::Static;
+
+    CameraProfile cp;
+    cp.id = "cam-synth";
+    cp.make_model = "Synthetic 640x480";
+    cp.focal_mm = 28.0;
+    cp.sensor_width_mm = 36.0;
+    cp.ref_width = W;
+    cp.ref_height = H;
+    cp.intrinsics.focal_length_px = 560.0;
+    cp.intrinsics.cx = 320.0;
+    cp.intrinsics.cy = 240.0;
+    cp.shared_calibration = true;
+    proj.camera_profiles.push_back(cp);
+
+    Group grp;
+    grp.id = "grp-desk";
+    grp.name = "Desk";
+    grp.kind = GroupKind::Atomic;
+
+    std::vector<std::vector<unsigned char>> rendered_buffers;
+    rendered_buffers.reserve(gt_poses.size());
+
+    for (std::size_t i = 0; i < gt_poses.size(); ++i) {
+        rendered_buffers.push_back(render_synthetic_view(scene, gt_poses[i], K_gt, W, H));
+    }
+
+    // Add first 6 photos to group (no ground-truth poses given to SfM!)
+    const CameraPose manual_prior_photo0 = CameraPose::look_at({-5.0, 2.0, 5.0}, {0.0, 0.0, 0.0}, Provenance::Manual, 1.0);
+    for (std::size_t i = 0; i < 6; ++i) {
+        Photo ph;
+        ph.id = "photo-" + std::to_string(i);
+        ph.name = "DESK_00" + std::to_string(i) + ".png";
+        ph.width = W;
+        ph.height = H;
+        ph.camera_profile_id = cp.id;
+        ph.intrinsics = cp.intrinsics;
+
+        // Place a manual prior ONLY on photo-0 to verify Rule R-03 (never overwritten by SfM)
+        if (i == 0) {
+            ph.prior_pose = manual_prior_photo0;
+            // Paint a Dynamic semantic mask on top-left quadrant (0..180, 0..160) to verify Rule R-05 exclusion
+            ph.ensure_bitmap_mask(640);
+            ph.bitmap_mask.paint_rect(0, 0, 180, 160, encode_semantic_label(SemanticClass::Dynamic), 0, false);
+            ph.sync_mask_summary();
+        }
+
+        grp.photo_ids.push_back(ph.id);
+        proj.photos.push_back(std::move(ph));
+    }
+    proj.groups.push_back(std::move(grp));
+
+    // Verify Rule R-05: ZERO keypoints extracted inside the Dynamic semantic mask on photo-0
+    {
+        FeatureExtractOptions fopts;
+        fopts.max_image_dim = 640;
+        fopts.max_keypoints = 1000;
+        const ImageFeatures f0 = extract_features_from_rgba(
+            rendered_buffers[0].data(), W, H, proj, *proj.find_photo("photo-0"), "grp-desk", fopts);
+        std::size_t leaked = 0;
+        for (const auto& kp : f0.keypoints) {
+            if (kp.px.x < 178.0 && kp.px.y < 158.0) ++leaked;
+        }
+        check(f0.keypoints.size() >= 150 && leaked == 0,
+              "Semantic R-05 gating extracts " + std::to_string(f0.keypoints.size()) +
+              " keypoints with 0 leaked in Dynamic mask");
+    }
+
+    // Run FULL blind SfM on the 6 synthetic RGBA views
+    std::vector<InMemoryImageView> views6;
+    for (std::size_t i = 0; i < 6; ++i) {
+        views6.push_back({"photo-" + std::to_string(i), rendered_buffers[i].data(), W, H});
+    }
+
+    SfmOptions opts;
+    opts.max_image_dim = 640;
+    opts.max_keypoints = 1100;
+    opts.enable_focal_refinement = true;
+    opts.ba_iterations = 14;
+
+    const SfmResult res = SfmEngine::reconstruct_from_rgba(proj, "grp-desk", views6, opts);
+    std::cout << "    [Info] " << res.summary << "\n";
+
+    check(res.success, "Blind 6-view SfM reconstruction succeeded");
+    check(res.registered_photos >= 5, "Registered >= 5/6 synthetic views (got " + std::to_string(res.registered_photos) + ")");
+    check(res.triangulated_points >= 40, "Triangulated >= 40 3D points (got " + std::to_string(res.triangulated_points) + ")");
+    check(res.mean_reprojection_error_px < 2.0,
+          "Mean reprojection error < 2.0 px (got " + std::to_string(res.mean_reprojection_error_px) + " px)");
+
+    // Measure accuracy of recovered camera trajectory against ground truth via Sim(3) Umeyama
+    std::vector<glm::dvec3> rec_c, gt_c;
+    for (std::size_t i = 0; i < 6; ++i) {
+        auto it = res.computed_poses.find("photo-" + std::to_string(i));
+        if (it != res.computed_poses.end()) {
+            rec_c.push_back(it->second.position);
+            gt_c.push_back(gt_poses[i].position);
+        }
+    }
+    const Sim3Alignment align = estimate_sim3_umeyama(rec_c, gt_c);
+    double rms_pos = 1e9;
+    if (align.ok && !rec_c.empty()) {
+        double sq = 0.0;
+        for (std::size_t k = 0; k < rec_c.size(); ++k) {
+            const glm::dvec3 p = align.scale * (align.R * rec_c[k]) + align.t;
+            sq += glm::dot(p - gt_c[k], p - gt_c[k]);
+        }
+        rms_pos = std::sqrt(sq / static_cast<double>(rec_c.size()));
+    }
+    check(align.ok && rms_pos < 0.12,
+          "Sim(3)-aligned camera center RMS vs ground truth < 0.12m (got " + std::to_string(rms_pos) + "m)");
+
+    // Apply result to Project and verify Rule R-03 (manual prior_pose untouched)
+    apply_sfm_result_to_project(proj, "grp-desk", res, false);
+    const Photo* p0_after = proj.find_photo("photo-0");
+    check(p0_after != nullptr && p0_after->prior_pose.has_value() &&
+          p0_after->prior_pose->provenance == Provenance::Manual &&
+          glm::length(p0_after->prior_pose->position - manual_prior_photo0.position) < 1e-9,
+          "Rule R-03 preserved: apply_sfm_result_to_project never overwrote manual prior_pose");
+    check(p0_after != nullptr && p0_after->computed_pose.has_value() &&
+          p0_after->computed_pose->provenance == Provenance::Computed,
+          "apply_sfm_result_to_project wrote Provenance::Computed pose");
+    check(proj.find_group("grp-desk")->environment.points.size() == res.triangulated_points,
+          "Group environment populated with reconstructed 3D point cloud");
+
+    // Now test Additive SfM mode (Rule R-09): add 7th camera photo-6 and run additive_only = true!
+    Photo ph6;
+    ph6.id = "photo-6";
+    ph6.name = "DESK_006.png";
+    ph6.width = W;
+    ph6.height = H;
+    ph6.camera_profile_id = cp.id;
+    ph6.intrinsics = cp.intrinsics;
+    proj.photos.push_back(std::move(ph6));
+    proj.find_group("grp-desk")->photo_ids.push_back("photo-6");
+
+    std::vector<InMemoryImageView> views7 = views6;
+    views7.push_back({"photo-6", rendered_buffers[6].data(), W, H});
+
+    SfmOptions add_opts = opts;
+    add_opts.additive_only = true;
+    add_opts.ba_iterations = 8;
+
+    const SfmResult res_add = SfmEngine::reconstruct_from_rgba(proj, "grp-desk", views7, add_opts);
+    std::cout << "    [Info Additive] " << res_add.summary << "\n";
+    check(res_add.success && res_add.additive_used, "Additive SfM (Rule R-09) reused existing computed poses");
+    check(res_add.computed_poses.count("photo-6") == 1, "Additive SfM registered newly added camera photo-6");
+    check(res_add.mean_reprojection_error_px < 2.2,
+          "Additive SfM mean reprojection error < 2.2 px (got " + std::to_string(res_add.mean_reprojection_error_px) + " px)");
+}
+
+} // namespace
+
+int main() {
+    std::cout << "=== Observe SfM Test Suite ===\n";
+    test_math_primitives();
+    test_end_to_end_multiview_sfm_and_additive();
+    std::cout << "=== Finished with " << g_failures << " failure(s) ===\n";
+    return g_failures == 0 ? 0 : 1;
+}

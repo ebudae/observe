@@ -4,6 +4,7 @@
 #include "logger.hpp"
 #include "patask_bridge_controller.hpp"
 #include "photo_layer_editor.hpp"
+#include "sfm_job_runner.hpp"
 
 #include "observe/core/demo_project.hpp"
 #include "observe/core/path_utf8.hpp"
@@ -12,6 +13,7 @@
 #include "observe/core/serialization.hpp"
 #include "observe/render/camera.hpp"
 #include "observe/render/opengl_backend.hpp"
+#include "observe/sfm/sfm_engine.hpp"
 
 #include <SDL2/SDL.h>
 #include <glm/gtc/quaternion.hpp>
@@ -82,6 +84,8 @@ struct AppState {
     PhotoTextureCache tex_cache;
     PhotoLayerEditorState layer_editor;
     ObservePataskBridge patask_bridge;
+    SfmJobRunner sfm_runner;
+    std::string sfm_job_project_id;
 
     // 3D viewport layer toggles
     bool show_priors = true;
@@ -122,6 +126,8 @@ struct AppState {
     char new_group_name[128] = "Grupo Nuevo";
 
     bool open_new_guide_modal = false;
+    bool open_confirm_exit_modal = false;
+    std::uint64_t saved_state_hash = 0;
     bool focus_guide_inspector_tab = false;
     char new_guide_name[64] = "Mesa PC";
     char new_guide_instance_id[64] = "mesa-pc";
@@ -311,10 +317,46 @@ Group* resolve_editable_atomic_group(AppState& state) {
     return nullptr;
 }
 
+std::uint64_t compute_project_state_hash(const Project& project) {
+    const std::string json = serialize_project_to_json(project);
+    // 64-bit FNV-1a over serialized JSON ignoring transient background-computed "sharpness_score" lines
+    std::uint64_t h = 14695981039346656037ULL;
+    std::size_t pos = 0;
+    while (pos < json.size()) {
+        std::size_t end = json.find('\n', pos);
+        if (end == std::string::npos) end = json.size();
+        const std::string_view line(json.data() + pos, end - pos);
+        if (line.find("\"sharpness_score\"") == std::string_view::npos) {
+            for (unsigned char c : line) {
+                h ^= static_cast<std::uint64_t>(c);
+                h *= 1099511628211ULL;
+            }
+            h ^= static_cast<std::uint64_t>('\n');
+            h *= 1099511628211ULL;
+        }
+        pos = (end < json.size()) ? (end + 1) : json.size();
+    }
+    return h;
+}
+
+bool has_unsaved_changes(const AppState& state) {
+    if (state.sfm_runner.is_running()) return true;
+    for (const auto& ph : state.project.photos) {
+        if (ph.mask_dirty) return true;
+    }
+    return compute_project_state_hash(state.project) != state.saved_state_hash;
+}
+
+void mark_project_saved_baseline(AppState& state) {
+    state.saved_state_hash = compute_project_state_hash(state.project);
+}
+
 void action_open_project(AppState& state) {
     if (auto path = open_project_dialog()) {
         std::string err;
         if (auto loaded = load_project_file(*path, &err)) {
+            state.sfm_runner.request_cancel();
+            state.sfm_job_project_id.clear();
             state.project = std::move(*loaded);
             state.current_project_path = *path;
             state.project.root_directory = path_to_utf8(path->parent_path());
@@ -330,6 +372,7 @@ void action_open_project(AppState& state) {
             state.layer_editor.draft_polygon_uv.clear();
             state.tex_cache.clear();
             state.tex_cache.enqueue_background_analysis(state.project.photos, path_from_utf8(state.project.root_directory));
+            mark_project_saved_baseline(state);
             state.log("Proyecto abierto: " + path_to_utf8(path->filename()));
         } else {
             state.log("Error al abrir proyecto: " + err);
@@ -337,12 +380,12 @@ void action_open_project(AppState& state) {
     }
 }
 
-void action_save_project(AppState& state, bool force_dialog) {
+bool action_save_project(AppState& state, bool force_dialog) {
     std::filesystem::path target = state.current_project_path;
     if (force_dialog || target.empty()) {
         const std::string def_name = state.project.id + ".observe.json";
         auto picked = save_project_dialog(def_name);
-        if (!picked) return;
+        if (!picked) return false;
         target = *picked;
     }
 
@@ -367,10 +410,13 @@ void action_save_project(AppState& state, bool force_dialog) {
     if (save_project_file(state.project, target, &err)) {
         state.current_project_path = target;
         state.project.root_directory = path_to_utf8(proj_dir);
+        mark_project_saved_baseline(state);
         std::string extra = (saved_masks > 0) ? (" (+" + std::to_string(saved_masks) + " máscaras PNG)") : "";
         state.log("Proyecto guardado: " + path_to_utf8(target) + extra);
+        return true;
     } else {
         state.log("Error al guardar: " + err);
+        return false;
     }
 }
 
@@ -698,6 +744,64 @@ void action_run_validation_pipeline(AppState& state) {
     }
 }
 
+void auto_frame_camera_to_sfm(AppState& state, const observe::sfm::SfmResult& res) {
+    glm::dvec3 bmin(1e9), bmax(-1e9);
+    std::size_t cnt = 0;
+    for (const auto& [_, pose] : res.computed_poses) {
+        bmin = glm::min(bmin, pose.position);
+        bmax = glm::max(bmax, pose.position);
+        ++cnt;
+    }
+    for (const auto& pt : res.points) {
+        bmin = glm::min(bmin, pt.position);
+        bmax = glm::max(bmax, pt.position);
+        ++cnt;
+    }
+    if (cnt == 0) return;
+    const glm::vec3 center = glm::vec3((bmin + bmax) * 0.5);
+    const float radius = std::max(1.2f, glm::length(glm::vec3(bmax - bmin)) * 0.5f);
+    state.camera.target = center;
+    state.camera.distance = std::clamp(radius * 1.9f, 2.5f, 80.0f);
+}
+
+bool action_start_sfm(AppState& state, bool additive_only) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Ya hay un cálculo SfM en curso. Pulsa 'Cancelar' para detenerlo.");
+        return false;
+    }
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Selecciona un grupo atómico antes de ejecutar SfM.");
+        return false;
+    }
+    std::size_t active_photos = 0;
+    for (const auto& pid : target_group->photo_ids) {
+        if (const Photo* ph = state.project.find_photo(pid)) {
+            if (!ph->excluded_blurry) ++active_photos;
+        }
+    }
+    if (active_photos < 2) {
+        state.log("SfM requiere al menos 2 fotos activas (no excluidas) en '" + target_group->name + "'.");
+        return false;
+    }
+
+    observe::sfm::SfmOptions opts;
+    opts.additive_only = additive_only;
+    opts.enable_focal_refinement = true;
+
+    state.sfm_job_project_id = state.project.id;
+    const bool started = state.sfm_runner.start(
+        state.project,
+        target_group->id,
+        path_from_utf8(state.project.root_directory),
+        opts);
+    if (started) {
+        state.log(std::string("Iniciando SfM ") + (additive_only ? "Aditivo (R-09)" : "Completo") +
+                  " sobre '" + target_group->name + "' (" + std::to_string(active_photos) + " fotos activas)...");
+    }
+    return started;
+}
+
 void move_selected_object_3d(AppState& state,
                              const ResolvedGroupScene& scene,
                              const glm::dvec3& delta_pos,
@@ -856,6 +960,7 @@ int main(int argc, char* argv[]) {
         state.active_group_idx = first_visible_group_index(state.project);
         state.log("Demo cargada: Plaza del Reloj (grupos Plaza Norte y Plaza Sur).");
     }
+    mark_project_saved_baseline(state);
 
     if (smoke_test) {
         const int rc = run_headless_smoke_test(state.project);
@@ -863,6 +968,9 @@ int main(int argc, char* argv[]) {
         return rc;
     }
 
+    state.patask_bridge.set_sfm_trigger_callback([&](bool additive) -> bool {
+        return action_start_sfm(state, additive);
+    });
     if (!ui_test) {
         state.patask_bridge.start();
     }
@@ -881,7 +989,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 0.1 — Fotogrametría Guiada por Semántica y Priors",
+        "Observe 0.4 — Fotogrametría Guiada por Semántica, Priors y SfM",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -928,8 +1036,28 @@ int main(int argc, char* argv[]) {
 
     while (running) {
         ++frame_counter;
-        // Apply background-computed sharpness scores & incoming PaTask remote commands cleanly on main thread
+        // Apply background-computed sharpness scores, SfM results & incoming PaTask remote commands cleanly on main thread
         state.tex_cache.drain_completed_sharpness(state.project);
+        if (auto sfm_res = state.sfm_runner.take_finished_result()) {
+            if (!state.sfm_job_project_id.empty() && state.sfm_job_project_id == state.project.id) {
+                for (const auto& l : sfm_res->logs) {
+                    state.log("[SfM] " + l);
+                }
+                if (sfm_res->success) {
+                    observe::sfm::apply_sfm_result_to_project(state.project, sfm_res->group_id, *sfm_res, false);
+                    state.show_computed = true;
+                    state.show_point_cloud = true;
+                    auto_frame_camera_to_sfm(state, *sfm_res);
+                    state.log(sfm_res->summary);
+                } else if (sfm_res->cancelled) {
+                    state.log(sfm_res->summary.empty() ? "SfM cancelado por el usuario." : sfm_res->summary);
+                } else {
+                    state.log("[SfM ERROR] " + sfm_res->error);
+                    state.bottom_tab = 1;
+                }
+            }
+            state.sfm_job_project_id.clear();
+        }
         bool patask_mutated = false;
         state.patask_bridge.pump_main_thread_commands(
             state.project, state.active_group_idx, state.blur_threshold,
@@ -1039,7 +1167,11 @@ int main(int argc, char* argv[]) {
             imgui_bridge.process_event(ev);
 
             if (ev.type == SDL_QUIT) {
-                running = false;
+                if (!ui_test && has_unsaved_changes(state)) {
+                    state.open_confirm_exit_modal = true;
+                } else {
+                    running = false;
+                }
                 continue;
             }
             if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
@@ -1384,6 +1516,8 @@ int main(int argc, char* argv[]) {
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Cargar proyecto Demo (Plaza del Reloj)")) {
+                    state.sfm_runner.request_cancel();
+                    state.sfm_job_project_id.clear();
                     state.project = create_demo_project();
                     state.current_project_path.clear();
                     state.active_group_idx = 0;
@@ -1397,11 +1531,16 @@ int main(int argc, char* argv[]) {
                     state.layer_editor.draft_polygon_uv.clear();
                     state.tex_cache.clear();
                     state.camera.reset();
+                    mark_project_saved_baseline(state);
                     state.log("Proyecto Demo recargado.");
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Salir", "Alt+F4")) {
-                    running = false;
+                    if (!ui_test && has_unsaved_changes(state)) {
+                        state.open_confirm_exit_modal = true;
+                    } else {
+                        running = false;
+                    }
                 }
                 ImGui::EndMenu();
             }
@@ -1431,6 +1570,18 @@ int main(int argc, char* argv[]) {
             }
 
             if (ImGui::BeginMenu("Pipeline")) {
+                const bool sfm_busy = state.sfm_runner.is_running();
+                if (ImGui::MenuItem("Calcular Poses y Entorno (SfM Completo)", nullptr, false, !sfm_busy)) {
+                    action_start_sfm(state, false);
+                }
+                if (ImGui::MenuItem("Actualizar Aditivo (Solo fotos nuevas)", nullptr, false, !sfm_busy)) {
+                    action_start_sfm(state, true);
+                }
+                if (ImGui::MenuItem("Cancelar cálculo SfM", nullptr, false, sfm_busy)) {
+                    state.sfm_runner.request_cancel();
+                    state.log("Solicitando cancelación de SfM...");
+                }
+                ImGui::Separator();
                 if (ImGui::MenuItem("Validar semántica y priors del grupo")) {
                     action_run_validation_pipeline(state);
                 }
@@ -1739,6 +1890,45 @@ int main(int argc, char* argv[]) {
 
             ImGui::SameLine();
             ImGui::TextDisabled("|  Grupo: %s", state.project.groups.empty() ? "-" : state.project.groups[state.active_group_idx].name.c_str());
+
+            ImGui::SameLine();
+            if (state.sfm_runner.is_running()) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.30f, 0.18f, 1.0f));
+                if (ImGui::Button(" Cancelar SfM ")) {
+                    state.sfm_runner.request_cancel();
+                    state.log("Solicitando cancelación de SfM...");
+                }
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.62f, 0.34f, 1.0f));
+                if (ImGui::Button(" Calcular SfM ")) {
+                    action_start_sfm(state, false);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Coloca las fotos automáticamente y reconstruye la nube 3D (poses verdes, respeta priors manuales)");
+                }
+                ImGui::PopStyleColor();
+
+                bool has_existing_computed = false;
+                if (resolved_opt) {
+                    std::size_t comp_n = 0;
+                    for (const auto& cam : resolved_opt->cameras) {
+                        if (cam.world_computed_pose.has_value()) ++comp_n;
+                    }
+                    has_existing_computed = (comp_n >= 2);
+                }
+                if (has_existing_computed) {
+                    ImGui::SameLine();
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.48f, 0.68f, 1.0f));
+                    if (ImGui::Button("+ Aditivo")) {
+                        action_start_sfm(state, true);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Registra solo fotos nuevas sobre las poses SfM ya calculadas (Regla R-09)");
+                    }
+                    ImGui::PopStyleColor();
+                }
+            }
 
             if (is_3d) {
                 // Row 2: Interactive 3D Gizmo controls (Translate / Rotate / Scale + free Alt+Drag rotation)
@@ -2321,12 +2511,31 @@ int main(int argc, char* argv[]) {
             ImGui::PopStyleColor();
 
             ImGui::SameLine();
-            const std::size_t pending_thumbs = state.tex_cache.pending_thumbnail_count();
-            if (pending_thumbs > 0) {
-                ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "|  Miniaturas: %zu pendientes...", pending_thumbs);
+            const SfmProgressSnapshot sfm_prog = state.sfm_runner.progress();
+            if (sfm_prog.running) {
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.24f, 0.78f, 0.44f, 1.0f));
+                char pbuf[64];
+                std::snprintf(pbuf, sizeof(pbuf), "SfM %.0f%%", sfm_prog.fraction * 100.0f);
+                ImGui::ProgressBar(sfm_prog.fraction, ImVec2(140.0f, 16.0f), pbuf);
+                ImGui::PopStyleColor();
                 ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.38f, 0.92f, 0.56f, 1.0f), "%s: %s",
+                                   sfm_prog.stage.c_str(), sfm_prog.detail.c_str());
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.24f, 0.20f, 1.0f));
+                if (ImGui::SmallButton("Cancelar")) {
+                    state.sfm_runner.request_cancel();
+                    state.log("Solicitando cancelación de SfM...");
+                }
+                ImGui::PopStyleColor();
+            } else {
+                const std::size_t pending_thumbs = state.tex_cache.pending_thumbnail_count();
+                if (pending_thumbs > 0) {
+                    ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "|  Miniaturas: %zu pendientes...", pending_thumbs);
+                    ImGui::SameLine();
+                }
+                ImGui::TextDisabled("|  %s", state.status_message.c_str());
             }
-            ImGui::TextDisabled("|  %s", state.status_message.c_str());
             ImGui::Separator();
 
             if (state.bottom_tab == 0) {
@@ -2595,6 +2804,8 @@ int main(int argc, char* argv[]) {
             ImGui::Checkbox("Iniciar con escena demo (Plaza del Reloj)", &state.new_project_use_demo);
             ImGui::Separator();
             if (ImGui::Button("Crear", ImVec2(110.0f, 0.0f))) {
+                state.sfm_runner.request_cancel();
+                state.sfm_job_project_id.clear();
                 if (state.new_project_use_demo) {
                     state.project = create_demo_project();
                     state.project.name = state.new_project_name;
@@ -2621,6 +2832,7 @@ int main(int argc, char* argv[]) {
                 state.layer_editor.draft_polygon_uv.clear();
                 state.tex_cache.clear();
                 state.camera.reset();
+                mark_project_saved_baseline(state);
                 state.log(std::string("Nuevo proyecto creado: ") + state.project.name);
                 ImGui::CloseCurrentPopup();
             }
@@ -2706,6 +2918,41 @@ int main(int argc, char* argv[]) {
             }
             ImGui::SameLine();
             if (ImGui::Button("Cancelar", ImVec2(110.0f, 0.0f))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        if (state.open_confirm_exit_modal) {
+            ImGui::OpenPopup("¿Guardar cambios antes de salir?");
+            state.open_confirm_exit_modal = false;
+        }
+        if (ImGui::BeginPopupModal("¿Guardar cambios antes de salir?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::Text("Tienes cambios sin guardar en el proyecto '%s'.", state.project.name.c_str());
+            if (state.sfm_runner.is_running()) {
+                ImGui::TextColored(ImVec4(0.98f, 0.65f, 0.22f, 1.0f),
+                                   "Aviso: hay un cálculo SfM en curso; si sales ahora se cancelará.");
+            }
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.62f, 0.34f, 1.0f));
+            if (ImGui::Button("Guardar y salir", ImVec2(135.0f, 0.0f))) {
+                if (action_save_project(state, false)) {
+                    running = false;
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.24f, 0.20f, 1.0f));
+            if (ImGui::Button("Salir sin guardar", ImVec2(135.0f, 0.0f))) {
+                running = false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            if (ImGui::Button("Cancelar", ImVec2(100.0f, 0.0f))) {
                 ImGui::CloseCurrentPopup();
             }
             ImGui::EndPopup();
@@ -2871,6 +3118,7 @@ int main(int argc, char* argv[]) {
         SDL_GL_SwapWindow(window);
     }
 
+    state.sfm_runner.cancel_and_join();
     state.patask_bridge.stop();
     state.layer_editor.release_gpu_resources();
     state.tex_cache.shutdown();
