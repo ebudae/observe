@@ -101,6 +101,12 @@ Project create_demo_project() {
     proj.root_directory = ".";
     proj.policy_matrix = SemanticPolicyMatrix::make_default();
 
+    // Heterogeneous camera profiles (Rule R-10: mixing mirrorless + phone/drone inside project)
+    proj.camera_profiles = {
+        {"cam-mirrorless-28", "Camara Full-Frame 28mm", 28.0, 36.0, CameraIntrinsics{2100.0, 2000.0, 1500.0, 48.0}, true},
+        {"cam-phone-wide", "Movil Gran Angular 24mm", 24.0, 8.0, CameraIntrinsics{1650.0, 2000.0, 1500.0, 56.0}, false}
+    };
+
     // Global InstanceId catalog (used across photos and for non-destructive group merging)
     proj.instances = {
         {"statue-01", "Estatua Central", SemanticClass::Identified, {0.98f, 0.82f, 0.18f},
@@ -118,6 +124,12 @@ Project create_demo_project() {
     grp_north.folder_path = "photos/plaza_norte";
     grp_north.kind = GroupKind::Atomic;
     grp_north.accent_color = {0.28f, 0.74f, 0.98f};
+    grp_north.environment.scale_preset = ScalePreset::RoomOrBuilding;
+    grp_north.environment.chunk_size_m = 4.0;
+    grp_north.environment.chunks = {
+        {"chk-n-west", {-1, 0, -1}, {-6.5, 0.0, -5.5}, {0.0, 4.5, 3.5}, 0.02, ChunkState::Clean, 0.90f, {"photo-n01", "photo-n02"}},
+        {"chk-n-east", {0, 0, -1}, {0.0, 0.0, -5.5}, {6.5, 4.5, 3.5}, 0.02, ChunkState::Clean, 0.85f, {"photo-n03", "photo-n04", "photo-n05"}}
+    };
 
     // Ground plane points
     for (int i = 0; i < 240; ++i) {
@@ -195,6 +207,9 @@ Project create_demo_project() {
         ph.width = 4000;
         ph.height = 3000;
         ph.capture_session_id = "session-north-morning";
+        ph.camera_profile_id = (i < 3) ? "cam-mirrorless-28" : "cam-phone-wide";
+        ph.additive_mode = AdditiveMode::FillAndRefine;
+        ph.integrated_in_model = true;
         ph.intrinsics.fov_y_deg = 48.0;
         ph.prior_pose = CameraPose::look_at(prior_pos, {0.0, 1.5, -1.2}, Provenance::Manual, 0.78);
         ph.prior_pose->position_sigma_m = 0.6;
@@ -278,6 +293,9 @@ Project create_demo_project() {
         ph.width = 4000;
         ph.height = 3000;
         ph.capture_session_id = "session-south-afternoon";
+        ph.camera_profile_id = "cam-phone-wide";
+        ph.additive_mode = AdditiveMode::FillAndRefine;
+        ph.integrated_in_model = (i < 3); // Photo 4 pending additive integration
         ph.intrinsics.fov_y_deg = 48.0;
         ph.prior_pose = CameraPose::look_at(prior_pos, {0.0, 1.6, 2.0}, Provenance::Manual, 0.80);
 

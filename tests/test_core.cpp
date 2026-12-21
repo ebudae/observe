@@ -289,6 +289,7 @@ void test_json_serialization_roundtrip() {
     CHECK(parsed.schema_version == original.schema_version);
     CHECK(parsed.id == original.id);
     CHECK(parsed.name == original.name);
+    CHECK(parsed.camera_profiles.size() == original.camera_profiles.size());
     CHECK(parsed.instances.size() == original.instances.size());
     CHECK(parsed.photos.size() == original.photos.size());
     CHECK(parsed.groups.size() == original.groups.size());
@@ -309,6 +310,8 @@ void test_json_serialization_roundtrip() {
     CHECK(g_new->photo_ids.size() == g_orig->photo_ids.size());
     CHECK(g_new->models.size() == g_orig->models.size());
     CHECK(g_new->textures.size() == g_orig->textures.size());
+    CHECK(g_new->environment.chunks.size() == g_orig->environment.chunks.size());
+    CHECK(g_new->environment.scale_preset == g_orig->environment.scale_preset);
 
     // Also test file save/load round-trip in temp directory
     const auto temp_path = std::filesystem::temp_directory_path() / "observe_roundtrip_test.observe.json";
@@ -337,6 +340,51 @@ void test_pipeline_validation_stage() {
     CHECK(approx(static_cast<double>(last_progress), 1.0, 1e-3));
 }
 
+void test_additive_chunks_and_camera_profiles() {
+    Project proj = create_demo_project();
+
+    // Heterogeneous camera profiles preserved (Rule R-10)
+    CHECK(proj.camera_profiles.size() == 2);
+    CHECK(proj.find_camera_profile("cam-mirrorless-28") != nullptr);
+    CHECK(proj.find_camera_profile("cam-phone-wide") != nullptr);
+
+    // Demo south group has 1 photo pending additive integration (photo-s04)
+    const auto south_pending = proj.pending_additive_photos("grp-south");
+    CHECK(south_pending.size() == 1);
+    CHECK(south_pending[0] == "photo-s04");
+
+    // Add a new photo in FillGapsOnly mode vs FillAndRefine mode on grp-north chunks
+    Group* north = proj.find_group("grp-north");
+    CHECK(north != nullptr && north->environment.chunks.size() == 2);
+    // Lower confidence on east chunk to simulate a gap, lock west chunk? First test FillGapsOnly with high confidence
+    north->environment.chunks[0].coverage_confidence = 0.92f; // Consolidated
+    north->environment.chunks[1].coverage_confidence = 0.20f; // Gap / low confidence
+
+    Photo new_ph;
+    new_ph.id = "photo-additive-1";
+    new_ph.name = "ADD_001.jpg";
+    new_ph.camera_profile_id = "cam-phone-wide";
+    new_ph.additive_mode = AdditiveMode::FillGapsOnly;
+    new_ph.integrated_in_model = false;
+    new_ph.prior_pose = CameraPose::look_at({0.0, 1.8, 5.5}, {0.0, 1.5, -2.0}, Provenance::Manual, 0.9);
+    proj.photos.push_back(new_ph);
+    north->photo_ids.push_back(new_ph.id);
+
+    // FillGapsOnly must skip high-confidence clean chunk 0 and only dirty low-confidence chunk 1
+    const std::size_t marked_gaps = proj.mark_chunks_dirty_for_photo("grp-north", new_ph.id);
+    CHECK(marked_gaps == 1);
+    CHECK(north->environment.chunks[0].state == ChunkState::Clean);
+    CHECK(north->environment.chunks[1].state == ChunkState::DirtyGeometry);
+
+    // FillAndRefine marks chunk 0 dirty too unless Locked
+    proj.find_photo(new_ph.id)->additive_mode = AdditiveMode::FillAndRefine;
+    north->environment.chunks[1].state = ChunkState::Locked;
+    const std::size_t marked_refine = proj.mark_chunks_dirty_for_photo("grp-north", new_ph.id);
+    CHECK(marked_refine == 1);
+    CHECK(north->environment.chunks[0].state == ChunkState::DirtyGeometry);
+    CHECK(north->environment.chunks[1].state == ChunkState::Locked);
+}
+
 } // namespace
 
 int main() {
@@ -347,6 +395,7 @@ int main() {
     test_group_policy_override();
     test_json_serialization_roundtrip();
     test_pipeline_validation_stage();
+    test_additive_chunks_and_camera_profiles();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All Observe core tests passed!\n";

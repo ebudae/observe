@@ -19,6 +19,9 @@ struct Photo {
     int width = 1920;
     int height = 1080;
     std::string capture_session_id = "default-session";
+    std::string camera_profile_id; // Optional reference into Project::camera_profiles (Rule R-10)
+    AdditiveMode additive_mode = AdditiveMode::FillAndRefine;
+    bool integrated_in_model = false;
     CameraIntrinsics intrinsics;
     std::optional<CameraPose> prior_pose;
     std::optional<CameraPose> computed_pose;
@@ -129,9 +132,13 @@ struct Project {
     std::string root_directory;
 
     SemanticPolicyMatrix policy_matrix = SemanticPolicyMatrix::make_default();
+    std::vector<CameraProfile> camera_profiles;
     std::vector<InstanceDefinition> instances;
     std::vector<Photo> photos;
     std::vector<Group> groups;
+
+    [[nodiscard]] CameraProfile* find_camera_profile(std::string_view profile_id);
+    [[nodiscard]] const CameraProfile* find_camera_profile(std::string_view profile_id) const;
 
     [[nodiscard]] Photo* find_photo(std::string_view photo_id);
     [[nodiscard]] const Photo* find_photo(std::string_view photo_id) const;
@@ -158,6 +165,12 @@ struct Project {
 
     [[nodiscard]] std::optional<ResolvedGroupScene> resolve_group_scene(std::string_view group_id,
                                                                         std::string* error_out = nullptr) const;
+
+    // Additive / incremental spatial chunk helpers (Rule R-09)
+    [[nodiscard]] std::vector<std::string> pending_additive_photos(std::string_view group_id) const;
+    std::size_t mark_chunks_dirty_for_photo(std::string_view group_id,
+                                            std::string_view photo_id,
+                                            double max_range_m = 18.0);
 
     // Cross-photo and cross-group InstanceId helpers
     [[nodiscard]] std::vector<std::string> find_photos_with_instance(std::string_view instance_id) const;

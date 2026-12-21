@@ -73,6 +73,18 @@
       "title": "Verificación continua y asincronía",
       "severity": "hard",
       "rule": "Compilación limpia C++20 MSVC + CTest verde en cada hito; cálculos pesados siempre fuera del hilo principal."
+    },
+    {
+      "id": "R-09",
+      "title": "Reconstrucción aditiva por bloques espaciales (chunks)",
+      "severity": "hard",
+      "rule": "Añadir fotos a un grupo reconstruido actualiza solo poses vecinas (PnP + BA local) y chunks espaciales intersectados respetando FillAndRefine o FillGapsOnly; el refinamiento global es opcional bajo demanda."
+    },
+    {
+      "id": "R-10",
+      "title": "Cámaras heterogéneas y escala métrica",
+      "severity": "hard",
+      "rule": "Un grupo soporta múltiples perfiles de cámara/lente (CameraProfile) y exportación con escala métrica real (glTF/FBX/OBJ/PLY/STL watertight)."
     }
   ],
   "versions": [
@@ -95,8 +107,8 @@
       "status": "planned",
       "tasks": [
         { "id": "T-0201", "title": "Paneles acoplables Dear ImGui", "status": "todo" },
-        { "id": "T-0202", "title": "Importador real de carpetas de fotos y EXIF/GPS", "status": "todo" },
-        { "id": "T-0203", "title": "Gizmos 3D interactivos para priors y grupos fusionados", "status": "todo" },
+        { "id": "T-0202", "title": "Lector EXIF/GPS/focal y catálogo CameraProfile heterogéneo", "status": "todo" },
+        { "id": "T-0203", "title": "Pre-posicionamiento manual: Gizmo 3D + Trazado de ruta + Vista en planta 2D", "status": "todo" },
         { "id": "T-0204", "title": "Selección por raycasting 3D en viewport", "status": "todo" },
         { "id": "T-0205", "title": "Diálogos nativos de archivo y Undo/Redo", "status": "todo" }
       ]
@@ -121,8 +133,8 @@
         { "id": "T-0401", "title": "Job Runner asíncrono con progreso y cancelación", "status": "todo" },
         { "id": "T-0402", "title": "Extracción de features filtrada por máscaras semánticas", "status": "todo" },
         { "id": "T-0403", "title": "Matcher semántico (Intermittent, InstanceId, Repetitive)", "status": "todo" },
-        { "id": "T-0404", "title": "Adaptador COLMAP/Ceres con priors y plano de suelo", "status": "todo" },
-        { "id": "T-0405", "title": "Actualización en vivo de poses y entorno disperso", "status": "todo" }
+        { "id": "T-0404", "title": "Adaptador COLMAP/Ceres multi-cámara con priors y plano de suelo", "status": "todo" },
+        { "id": "T-0405", "title": "Registro incremental aditivo (PnP + BA local) y Refinamiento Global bajo demanda", "status": "todo" }
       ]
     },
     {
@@ -130,11 +142,11 @@
       "name": "Reconstrucción Densa, Mallado por Capas y Texturas",
       "status": "planned",
       "tasks": [
-        { "id": "T-0501", "title": "Reconstrucción densa excluyendo clases no-modelo", "status": "todo" },
+        { "id": "T-0501", "title": "Reconstrucción densa y mallado aditivo por chunks (FillAndRefine / FillGapsOnly)", "status": "todo" },
         { "id": "T-0502", "title": "Separación en malla estática, vegetación y sub-mallas ID", "status": "todo" },
-        { "id": "T-0503", "title": "Texturizado limpio sin fantasmas de objetos intermitentes/dinámicos", "status": "todo" },
+        { "id": "T-0503", "title": "Texturizado localizado por chunk sin fantasmas de objetos intermitentes/dinámicos", "status": "todo" },
         { "id": "T-0504", "title": "Entorno de cielo/iluminación desde regiones Sky", "status": "todo" },
-        { "id": "T-0505", "title": "Exportación PLY/OBJ/glTF", "status": "todo" }
+        { "id": "T-0505", "title": "Exportación multi-destino: glTF/GLB, FBX, OBJ, PLY y STL watertight métrico", "status": "todo" }
       ]
     },
     {

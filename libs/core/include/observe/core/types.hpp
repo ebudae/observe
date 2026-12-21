@@ -22,6 +22,25 @@ enum class Provenance {
 // Enforces Brain Rule R-03: AI inference must never silently overwrite Manual or AiVerified user work.
 [[nodiscard]] bool can_ai_overwrite(Provenance existing) noexcept;
 
+enum class AdditiveMode {
+    FillAndRefine, // Default: fill empty regions and improve existing geometry/textures
+    FillGapsOnly   // Only fill gaps or low-confidence zones without altering consolidated geometry
+};
+
+[[nodiscard]] std::string_view to_string(AdditiveMode m) noexcept;
+[[nodiscard]] std::optional<AdditiveMode> additive_mode_from_string(std::string_view s) noexcept;
+
+enum class ScalePreset {
+    SmallObject,    // ~0.2m - 2m (30 - 200 photos)
+    RoomOrBuilding, // ~2m - 50m (100 - 2000+ photos)
+    LargeOutdoor    // ~50m+ drone + ground (thousands of photos)
+};
+
+[[nodiscard]] std::string_view to_string(ScalePreset p) noexcept;
+[[nodiscard]] std::optional<ScalePreset> scale_preset_from_string(std::string_view s) noexcept;
+[[nodiscard]] double default_chunk_size_m(ScalePreset p) noexcept;
+[[nodiscard]] double default_voxel_size_m(ScalePreset p) noexcept;
+
 struct Transform3D {
     glm::dvec3 position{0.0, 0.0, 0.0};
     glm::dquat rotation{1.0, 0.0, 0.0, 0.0}; // Unit quaternion (w, x, y, z)
@@ -41,6 +60,15 @@ struct CameraIntrinsics {
     double k2 = 0.0;
     double p1 = 0.0;
     double p2 = 0.0;
+};
+
+struct CameraProfile {
+    std::string id;
+    std::string make_model;       // e.g. "Sony A7 IV 28mm", "iPhone 15 Pro Main", "DJI Mavic 3"
+    double focal_mm = 28.0;
+    double sensor_width_mm = 36.0;
+    CameraIntrinsics intrinsics;
+    bool shared_calibration = true;
 };
 
 struct CameraPose {

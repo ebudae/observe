@@ -259,6 +259,8 @@ void action_add_photos(AppState& state) {
         ph.name = fp.filename().string();
         ph.file_path = fp.string();
         ph.capture_session_id = "session-" + target_group->id;
+        ph.additive_mode = AdditiveMode::FillAndRefine;
+        ph.integrated_in_model = false; // Pending additive update (Rule R-09)
 
         int w = 1920, h = 1080;
         if (probe_photo_dimensions(fp, w, h)) {
@@ -277,10 +279,13 @@ void action_add_photos(AppState& state) {
 
         target_group->photo_ids.push_back(ph.id);
         state.project.photos.push_back(std::move(ph));
+        state.project.mark_chunks_dirty_for_photo(target_group->id, target_group->photo_ids.back());
     }
 
     state.project.mark_dependents_dirty(target_group->id);
-    state.log("Añadidas " + std::to_string(files.size()) + " foto(s) al grupo '" + target_group->name + "'.");
+    const auto pending = state.project.pending_additive_photos(target_group->id);
+    state.log("Añadidas " + std::to_string(files.size()) + " foto(s) a '" + target_group->name +
+              "' (" + std::to_string(pending.size()) + " pendientes de integración aditiva).");
 }
 
 void action_import_model(AppState& state) {
@@ -881,6 +886,19 @@ int main(int argc, char* argv[]) {
                         ImGui::Text("Foto: %s", selected_photo->name.c_str());
                         ImGui::TextDisabled("Sesión: %s  (%dx%d)", selected_photo->capture_session_id.c_str(),
                                             selected_photo->width, selected_photo->height);
+                        if (!selected_photo->camera_profile_id.empty()) {
+                            const auto* cp = state.project.find_camera_profile(selected_photo->camera_profile_id);
+                            ImGui::TextDisabled("Cámara: %s", cp ? cp->make_model.c_str() : selected_photo->camera_profile_id.c_str());
+                        }
+                        ImGui::TextColored(
+                            selected_photo->integrated_in_model ? ImVec4(0.35f, 0.90f, 0.50f, 1.0f) : ImVec4(0.95f, 0.68f, 0.24f, 1.0f),
+                            selected_photo->integrated_in_model ? "Estado: Integrada en el modelo" : "Estado: Pendiente de actualización aditiva");
+
+                        int am_idx = (selected_photo->additive_mode == AdditiveMode::FillAndRefine) ? 0 : 1;
+                        const char* am_items[] = {"Rellenar y mejorar detalle", "Solo rellenar huecos"};
+                        if (ImGui::Combo("Modo aditivo", &am_idx, am_items, 2)) {
+                            selected_photo->additive_mode = (am_idx == 0) ? AdditiveMode::FillAndRefine : AdditiveMode::FillGapsOnly;
+                        }
                         ImGui::Separator();
 
                         ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "Pose Previa (Prior)");

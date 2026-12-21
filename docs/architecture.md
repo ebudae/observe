@@ -56,6 +56,26 @@ flowchart LR
 
 ---
 
+## 2.1 Motor Aditivo / Incremental por Bloques Espaciales (*Chunks*)
+
+Para soportar la adición dinámica de fotos sin reconstruir toda la escena (**R-09**) y escalar desde objetos de 30 fotos hasta exteriores de miles de fotos:
+
+```mermaid
+flowchart LR
+    NEW["Fotos nuevas\n(FillAndRefine / FillGapsOnly)"] --> FEAT["Features solo\nde fotos nuevas"]
+    FEAT --> NEIGH["Matching local\n(Priors + InstanceId)"]
+    NEIGH --> PNP["PnP + BA Local\n(Resto anclado)"]
+    PNP --> CHUNK["Detección de Chunks\nintersectados por frustum"]
+    CHUNK --> UPDATE["Actualizar solo Chunks Dirty\n(TSDF/Malla + Textura local)"]
+    UPDATE --> OPT["Refinamiento Global\n(Opcional bajo demanda)"]
+```
+
+- **Particionado espacial adaptativo**: cada `Group` declara un `ScalePreset` (`SmallObject`, `RoomOrBuilding`, `LargeOutdoor`) que define el tamaño de *chunk* y *voxel* base (p. ej. 0.25 m / 1 m / 4 m).
+- **Marcado selectivo de *dirty***: cada foto nueva solo marca `DirtyGeometry` / `DirtyTexture` en los *chunks* que caen dentro de su volumen de visión, omitiendo *chunks* `Locked` o ya consolidados cuando la foto está en modo `FillGapsOnly`.
+- **Perfiles heterogéneos (`CameraProfile`)**: el solver soporta múltiples modelos intrínsecos simultáneos (móvil, réflex, dron, zooms) dentro del mismo grupo.
+
+---
+
 ## 3. Contratos preparados para la capa de IA (fase futura)
 
 Para garantizar que la IA pueda enchufarse más adelante sin refactorizar el modelo de datos ni la UI, `observe_core` expone interfaces limpias en `include/observe/core/ai_interfaces.hpp`:

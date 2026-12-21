@@ -64,3 +64,20 @@ Toda foto soporta segmentación por clases semánticas gobernadas por políticas
 
 - Cada hito o tarea cerrada en el repositorio debe compilar sin errores en Windows MSVC (C++20) y pasar el 100% de la suite `ctest`.
 - Ningún módulo del pipeline fotogramétrico puede bloquear el hilo principal de la UI: los cálculos pesados deben diseñarse para ejecución asíncrona con progreso y cancelación.
+
+## R-09 · Reconstrucción aditiva por bloques espaciales (*chunks*)
+
+- Añadir nuevas fotos a un grupo ya reconstruido **nunca debe obligar a reconstruir todo el proyecto desde cero**.
+- El entorno/modelo de cada grupo se particiona internamente en **bloques espaciales (*chunks*)** con resolución adaptativa según la escala de la escena (*Objeto pequeño*, *Edificio/Interior*, *Exterior extenso*).
+- Cada foto registra su modo aditivo (`FillAndRefine` por defecto o `FillGapsOnly`) y su estado de integración (`integrated_in_model`).
+- Al ejecutar una actualización aditiva:
+  1. Solo se extraen *features* de las fotos nuevas, emparejando contra cámaras vecinas guiadas por *priors* e `InstanceId`.
+  2. Se calculan poses nuevas por registro incremental (*PnP*) + *Bundle Adjustment* local.
+  3. Solo se marcan *dirty* y se actualizan (geometría/textura) los *chunks* intersectados por las fotos nuevas (respetando *chunks* bloqueados y el modo `FillGapsOnly`).
+- El **Refinamiento Global** (BA completo / cierre de bucles / consolidación de costuras) existe siempre como acción separada bajo demanda.
+
+## R-10 · Cámaras heterogéneas y escala métrica
+
+- Un mismo grupo debe poder mezclar fotografías de distintas cámaras, móviles, drones y longitudes focales mediante perfiles de cámara (`CameraProfile`) con calibración intrínseca independiente o compartida.
+- Los flujos de exportación deben preservar las unidades métricas reales (calibrables por plano de suelo o referencias de distancia) para compatibilidad con motores 3D, VFX y CAD/impresión 3D.
+

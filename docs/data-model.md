@@ -34,6 +34,7 @@ erDiagram
 - `name`: nombre del proyecto
 - `root_directory`: ruta base opcional para resolver rutas relativas
 - `policy_matrix`: `SemanticPolicyMatrix` (políticas por defecto para las 9 clases)
+- `camera_profiles`: catálogo de perfiles de cámara/lente (`CameraProfile`: `id`, `make_model`, `focal_mm`, `sensor_width_mm`, `intrinsics`, `shared_calibration`) para soportar mezcla de cámaras y zooms
 - `instances`: lista de `InstanceDefinition` (catálogo de IDs del proyecto: `id`, `label`, `semantic_class`, `color_rgb`, `notes`)
 - `photos`: colección de `Photo`
 - `groups`: colección de `Group` (tanto `Atomic` como `Merged`)
@@ -44,7 +45,10 @@ erDiagram
 - `file_path`: ruta relativa al proyecto (o absoluta si es externa)
 - `width`, `height`: dimensiones en píxeles
 - `intrinsics`: modelo de cámara (`focal_length_px`, `cx`, `cy`, `fov_y_deg`, distorsión radial/tangencial)
+- `camera_profile_id`: referencia opcional a un `CameraProfile` compartido del proyecto
 - `capture_session_id`: identificador de sesión temporal (clave para decidir si los objetos `Intermittent` pertenecen a la misma toma)
+- `additive_mode`: `FillAndRefine | FillGapsOnly` (comportamiento al integrarse sobre geometría ya construida)
+- `integrated_in_model`: `bool` (indica si esta foto ya fue integrada en el entorno/chunks del grupo o está pendiente de actualización aditiva)
 - `prior_pose`: `std::optional<CameraPose>` (estimación manual o IA previa al cálculo)
 - `computed_pose`: `std::optional<CameraPose>` (pose calculada por SfM)
 - `regions`: vector de `SemanticRegion`
@@ -89,6 +93,9 @@ Cada clase de `SemanticPolicyMatrix` declara:
 - `photo_ids`: lista de IDs de fotos (usado en grupos `Atomic`)
 - `policy_overrides`: mapa opcional `SemanticClass -> SemanticClassPolicy` a nivel de grupo
 - `environment`: `Environment`
+  - `scale_preset`: `SmallObject | RoomOrBuilding | LargeOutdoor` (determina tamaño base de *chunk* / *voxel*)
+  - `chunk_size_m`: tamaño espacial de bloque en metros
+  - `chunks`: vector de `SpatialChunk` (`id`, `grid_coord`, `bbox_min`, `bbox_max`, `voxel_size_m`, `state`: `Clean | DirtyGeometry | DirtyTexture | Locked`, `coverage_confidence`, `contributing_photo_ids`)
   - `points`: nube de puntos de geometría (`position`, `color`, `semantic_class`, `instance_id`, `confidence`)
   - `has_ground_plane`, `ground_plane_normal`, `ground_plane_height`
   - `sky_zenith_color`, `sky_horizon_color`, `sky_env_map_path`

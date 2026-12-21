@@ -70,10 +70,10 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
 
 ## 3. Requisitos funcionales
 
-### RF-01 · Gestión de proyectos y fotografías
+### RF-01 · Gestión de proyectos, fotografías y perfiles de cámara
 - Crear, abrir y guardar proyectos en formato `.observe.json`.
-- Importar carpetas de fotos creando automáticamente grupos o añadiendo fotos a un grupo existente.
-- Leer dimensiones de imagen y metadatos básicos (con soporte progresivo de EXIF/GPS/focal).
+- Importar fotos sueltas o carpetas creando grupos o añadiéndolas dinámicamente a un grupo existente (incluso cuando el modelo ya esté construido).
+- Gestionar perfiles de cámara/lente (`CameraProfile`) a partir de EXIF (fabricante, modelo, distancia focal, zoom, GPS) permitiendo mezclar móviles, cámaras réflex y drones dentro de un mismo grupo.
 
 ### RF-02 · Gestión de grupos (y fusión futura en `v0.6`)
 - Listar, crear, renombrar y seleccionar grupos atómicos en el panel izquierdo; cada foto pertenece a un único grupo activo a la vez.
@@ -88,10 +88,11 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
 - Filtros de visualización por clase semántica (ej. ocultar clases excluidas del modelo para previsualizar el resultado limpio).
 - Selección interactiva de fotos y grupos desde paneles y tira inferior.
 
-### RF-04 · Pre-posicionamiento manual de cámaras (priors)
-- Mover y rotar la pose previa de cualquier foto en 3D mediante controles directos y gizmos (traslación/rotación).
+### RF-04 · Pre-posicionamiento manual de cámaras (*priors*)
+- **Gizmo 3D interactivo** en el visor (traslación X/Y/Z y rotación por ejes sobre la cámara seleccionada) + controles numéricos en el Inspector.
+- **Trazado de ruta / curva aproximada** en el visor para repartir automáticamente un lote de fotos a lo largo de un recorrido (apuntando a un objetivo o en tangente).
+- **Vista en planta (mapa 2D superior)** para arrastrar, organizar y orientar rápidamente decenas o cientos de fotos antes de calcular.
 - Ajustar el radio de incertidumbre/confianza del prior (`position_sigma_m`, `rotation_sigma_deg`).
-- Permitir colocar fotos en lote (ej. trayectoria aproximada o rejilla alrededor del objeto) en fases posteriores.
 
 ### RF-05 · Editor 2D de segmentación semántica e IDs
 - Abrir cualquier foto en un editor 2D con zoom/pan.
@@ -117,8 +118,21 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
   - Asociar instancias con el mismo `InstanceId` entre fotos (`IA Instance Tracker`).
 - Flujo de revisión humana: aceptar (`AiVerified`), corregir (`Manual`) o descartar propuestas sin sobrescribir trabajo manual.
 
-### RF-08 · Importación y exportación
-- Exportar nube de puntos (PLY) y modelos/sub-mallas 3D (OBJ, glTF/GLB) por grupo, por capa semántica o por `InstanceId` (apoyado en Assimp / escritores nativos).
+### RF-08 · Importación y exportación multi-destino
+- Importar modelos 3D o nubes de puntos existentes (`.obj`, `.ply`, `.gltf`, `.glb`, `.fbx`, `.stl`, `.dae`) en un grupo.
+- Exportar modelos y entornos adaptados a cuatro destinos principales:
+  - **Motores 3D / videojuegos**: `glTF/GLB`, `FBX`, `OBJ` con texturas PBR limpias.
+  - **Blender / VFX**: `OBJ`/`glTF`/`PLY` preservando sub-mallas separadas por `InstanceId` y capa independiente de árboles/vegetación.
+  - **Gemelo digital / archivo**: nube de puntos `PLY` y proyecto `.observe.json` autocontenido.
+  - **CAD / impresión 3D**: `STL` / malla cerrada (*watertight*) con escala métrica calibrada estricta.
+
+### RF-09 · Reconstrucción aditiva / incremental en caliente
+- Permitir añadir fotos nuevas dinámicamente a un grupo cuyo entorno/modelo ya esté construido sin recalcular todo el grupo.
+- Configurar por foto o por lote el modo aditivo:
+  - **`FillAndRefine`** *(por defecto)*: rellena huecos y mejora geometría/texturas donde las nuevas fotos aporten mayor detalle o mejor ángulo.
+  - **`FillGapsOnly`**: rellena únicamente zonas vacías o de baja confianza sin alterar geometría ni texturas ya consolidadas.
+- Dividir el entorno/modelo del grupo en **bloques espaciales (*chunks*)** adaptativos a la escala de la escena (objeto pequeño, interior/edificio, exterior extenso), actualizando solo los *chunks* intersectados por las fotos nuevas.
+- Ofrecer por separado una acción de **Refinamiento Global** bajo demanda (BA completo, cierre de bucles y consolidación de costuras).
 
 ---
 

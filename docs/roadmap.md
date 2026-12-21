@@ -18,8 +18,8 @@ Este roadmap organiza el desarrollo en versiones incrementales y tareas concreta
 ## `v0.2` · UI Desktop Completa (Dear ImGui), Importación de Fotos y Gizmos 3D
 
 - [ ] **T-0201** Integrar paneles acoplables con **Dear ImGui (docking)**: explorador de proyecto/grupos, inspector de foto/cámara, inspector de políticas semánticas y consola de pipeline.
-- [ ] **T-0202** Añadir importador real de carpetas de fotos (`stb_image` + miniaturas en GPU + lector EXIF/GPS/focal para estimar intrínsecos iniciales).
-- [ ] **T-0203** Implementar gizmos 3D interactivos (traslación/rotación/escala) para colocar priors de cámara y transformar grupos hijos dentro de una fusión no destructiva.
+- [ ] **T-0202** Añadir lector EXIF/GPS/focal completo generando automáticamente perfiles `CameraProfile` (soporte para mezclar móviles, réflex, drones y zooms en un mismo grupo).
+- [ ] **T-0203** Implementar las tres herramientas de pre-posicionamiento manual: **gizmo 3D interactivo** (traslación/rotación), **trazado de ruta/curva** para repartir lotes de fotos y **vista en planta 2D**.
 - [ ] **T-0204** Añadir selección por raycasting 3D de cámaras, grupos y puntos de geometría en el viewport.
 - [ ] **T-0205** Incorporar diálogos nativos de archivo (abrir/guardar proyecto, importar carpetas de fotos) y soporte *Undo/Redo* (Command Pattern).
 
@@ -44,18 +44,18 @@ Este roadmap organiza el desarrollo en versiones incrementales y tareas concreta
   - Permitir `Intermittent` únicamente dentro de la misma `capture_session_id` / grupo,
   - Priorizar anclas con el mismo `InstanceId`,
   - Restringir `Repetitive` usando los priors de cámara y verificación geométrica vecina.
-- [ ] **T-0404** Integrar adaptador **COLMAP / Ceres** para SfM y *Bundle Adjustment* incorporando términos de prior de cámara (`position_sigma_m`, `rotation_sigma_deg`) y restricción de plano de suelo (`Ground`).
-- [ ] **T-0405** Actualizar poses calculadas y nube de puntos dispersa (entorno) en tiempo real al finalizar el cálculo.
+- [ ] **T-0404** Integrar adaptador **COLMAP / Ceres** para SfM con múltiples perfiles de cámara (`CameraProfile`), términos de prior (`position_sigma_m`, `rotation_sigma_deg`) y restricción de plano de suelo (`Ground`).
+- [ ] **T-0405** Implementar **registro incremental aditivo** (PnP + Bundle Adjustment local para fotos añadidas dinámicamente) y botón separado de **Refinamiento Global** bajo demanda.
 
 ---
 
 ## `v0.5` · Reconstrucción Densa, Mallado por Capas y Texturizado
 
-- [ ] **T-0501** Integrar reconstrucción densa (adaptador **OpenMVS** / módulo MVS propio) respetando exclusiones de modelo (`Intermittent`, `Dynamic`, `Person`, `Sky`).
+- [ ] **T-0501** Implementar reconstrucción densa y mallado **aditivo por bloques espaciales (*chunks* / TSDF adaptativo)** soportando `FillAndRefine` y `FillGapsOnly`, excluyendo clases no-modelo (`Intermittent`, `Dynamic`, `Person`, `Sky`).
 - [ ] **T-0502** Separar geometría reconstruida por capas: malla estática principal, capa de vegetación (`Tree`) y sub-mallas aisladas por `InstanceId`.
-- [ ] **T-0503** Implementar proyección y mezcla de texturas excluyendo píxeles de regiones prohibidas (`Intermittent`, `Dynamic`, `Person`, `Sky`) para evitar fantasmas (*ghosting*).
+- [ ] **T-0503** Implementar texturizado localizado por *chunk* excluyendo píxeles prohibidos (`Intermittent`, `Dynamic`, `Person`, `Sky`) y compensando variaciones de exposición entre sesiones.
 - [ ] **T-0504** Extraer entorno de cielo/iluminación básica desde regiones `Sky` para el visor del grupo.
-- [ ] **T-0505** Exportación de entornos y modelos (PLY, OBJ, glTF/GLB) vía Assimp y escritores nativos.
+- [ ] **T-0505** Exportación multi-destino: `glTF/GLB`, `FBX`, `OBJ` (PBR / Blender con sub-mallas por ID), `PLY` (nube de puntos) y `STL` cerrado (*watertight*) con calibración de escala métrica estricta.
 
 ---
 

@@ -283,4 +283,22 @@ std::optional<ModelLayer> model_layer_from_string(std::string_view s) noexcept {
     return std::nullopt;
 }
 
+std::string_view to_string(ChunkState s) noexcept {
+    switch (s) {
+        case ChunkState::Clean: return "Clean";
+        case ChunkState::DirtyGeometry: return "DirtyGeometry";
+        case ChunkState::DirtyTexture: return "DirtyTexture";
+        case ChunkState::Locked: return "Locked";
+    }
+    return "Clean";
+}
+
+std::optional<ChunkState> chunk_state_from_string(std::string_view s) noexcept {
+    if (s == "Clean") return ChunkState::Clean;
+    if (s == "DirtyGeometry") return ChunkState::DirtyGeometry;
+    if (s == "DirtyTexture") return ChunkState::DirtyTexture;
+    if (s == "Locked") return ChunkState::Locked;
+    return std::nullopt;
+}
+
 } // namespace observe::core

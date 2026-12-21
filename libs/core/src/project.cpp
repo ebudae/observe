@@ -67,6 +67,20 @@ std::optional<AlignmentConstraintType> alignment_constraint_type_from_string(std
     return std::nullopt;
 }
 
+CameraProfile* Project::find_camera_profile(std::string_view profile_id) {
+    for (auto& cp : camera_profiles) {
+        if (cp.id == profile_id) return &cp;
+    }
+    return nullptr;
+}
+
+const CameraProfile* Project::find_camera_profile(std::string_view profile_id) const {
+    for (const auto& cp : camera_profiles) {
+        if (cp.id == profile_id) return &cp;
+    }
+    return nullptr;
+}
+
 Photo* Project::find_photo(std::string_view photo_id) {
     for (auto& p : photos) {
         if (p.id == photo_id) return &p;
@@ -385,6 +399,60 @@ std::optional<ResolvedGroupScene> Project::resolve_group_scene(std::string_view 
     }
 
     return scene;
+}
+
+std::vector<std::string> Project::pending_additive_photos(std::string_view group_id) const {
+    std::vector<std::string> pending;
+    const Group* g = find_group(group_id);
+    if (!g) return pending;
+    for (const auto& pid : g->photo_ids) {
+        if (const Photo* p = find_photo(pid)) {
+            if (!p->integrated_in_model) {
+                pending.push_back(p->id);
+            }
+        }
+    }
+    return pending;
+}
+
+std::size_t Project::mark_chunks_dirty_for_photo(std::string_view group_id,
+                                                 std::string_view photo_id,
+                                                 double max_range_m) {
+    Group* g = find_group(group_id);
+    const Photo* photo = find_photo(photo_id);
+    if (!g || !photo) return 0;
+
+    const auto& pose_opt = photo->computed_pose.has_value() ? photo->computed_pose : photo->prior_pose;
+    if (!pose_opt.has_value()) return 0;
+
+    const glm::dvec3 cam_pos = pose_opt->position;
+    const glm::dvec3 cam_fwd = pose_opt->forward();
+
+    std::size_t marked = 0;
+    for (auto& chunk : g->environment.chunks) {
+        if (chunk.state == ChunkState::Locked) {
+            continue;
+        }
+        // In FillGapsOnly mode, skip already consolidated high-confidence clean chunks
+        if (photo->additive_mode == AdditiveMode::FillGapsOnly &&
+            chunk.state == ChunkState::Clean &&
+            chunk.coverage_confidence >= 0.75f) {
+            continue;
+        }
+
+        const glm::dvec3 center = (chunk.bbox_min + chunk.bbox_max) * 0.5;
+        const double radius = glm::length(chunk.bbox_max - chunk.bbox_min) * 0.5;
+        const glm::dvec3 to_chunk = center - cam_pos;
+        const double dist = glm::length(to_chunk);
+        const double proj_fwd = glm::dot(to_chunk, cam_fwd);
+
+        // Coarse frustum sphere test: chunk is within range and in front of camera plane
+        if (dist <= (max_range_m + radius) && proj_fwd >= -radius) {
+            chunk.state = ChunkState::DirtyGeometry;
+            ++marked;
+        }
+    }
+    return marked;
 }
 
 std::vector<std::string> Project::find_photos_with_instance(std::string_view instance_id) const {

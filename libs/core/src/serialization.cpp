@@ -191,6 +191,31 @@ std::string serialize_project_to_json(const Project& project) {
     }
     w.EndObject();
 
+    // Camera profiles catalog (heterogeneous cameras/lenses - Rule R-10)
+    w.Key("camera_profiles");
+    w.StartArray();
+    for (const auto& cp : project.camera_profiles) {
+        w.StartObject();
+        w.Key("id"); write_str(w, cp.id);
+        w.Key("make_model"); write_str(w, cp.make_model);
+        w.Key("focal_mm"); w.Double(cp.focal_mm);
+        w.Key("sensor_width_mm"); w.Double(cp.sensor_width_mm);
+        w.Key("shared_calibration"); w.Bool(cp.shared_calibration);
+        w.Key("intrinsics");
+        w.StartObject();
+        w.Key("focal_length_px"); w.Double(cp.intrinsics.focal_length_px);
+        w.Key("cx"); w.Double(cp.intrinsics.cx);
+        w.Key("cy"); w.Double(cp.intrinsics.cy);
+        w.Key("fov_y_deg"); w.Double(cp.intrinsics.fov_y_deg);
+        w.Key("k1"); w.Double(cp.intrinsics.k1);
+        w.Key("k2"); w.Double(cp.intrinsics.k2);
+        w.Key("p1"); w.Double(cp.intrinsics.p1);
+        w.Key("p2"); w.Double(cp.intrinsics.p2);
+        w.EndObject();
+        w.EndObject();
+    }
+    w.EndArray();
+
     // Instances catalog
     w.Key("instances");
     w.StartArray();
@@ -216,6 +241,9 @@ std::string serialize_project_to_json(const Project& project) {
         w.Key("width"); w.Int(photo.width);
         w.Key("height"); w.Int(photo.height);
         w.Key("capture_session_id"); write_str(w, photo.capture_session_id);
+        w.Key("camera_profile_id"); write_str(w, photo.camera_profile_id);
+        w.Key("additive_mode"); write_str(w, to_string(photo.additive_mode));
+        w.Key("integrated_in_model"); w.Bool(photo.integrated_in_model);
 
         w.Key("intrinsics");
         w.StartObject();
@@ -297,6 +325,29 @@ std::string serialize_project_to_json(const Project& project) {
         // Environment
         w.Key("environment");
         w.StartObject();
+        w.Key("scale_preset"); write_str(w, to_string(g.environment.scale_preset));
+        w.Key("chunk_size_m"); w.Double(g.environment.chunk_size_m);
+        w.Key("chunks");
+        w.StartArray();
+        for (const auto& ch : g.environment.chunks) {
+            w.StartObject();
+            w.Key("id"); write_str(w, ch.id);
+            w.Key("grid_coord");
+            w.StartArray();
+            w.Int(ch.grid_coord.x); w.Int(ch.grid_coord.y); w.Int(ch.grid_coord.z);
+            w.EndArray();
+            w.Key("bbox_min"); write_vec3(w, ch.bbox_min);
+            w.Key("bbox_max"); write_vec3(w, ch.bbox_max);
+            w.Key("voxel_size_m"); w.Double(ch.voxel_size_m);
+            w.Key("state"); write_str(w, to_string(ch.state));
+            w.Key("coverage_confidence"); w.Double(static_cast<double>(ch.coverage_confidence));
+            w.Key("contributing_photo_ids");
+            w.StartArray();
+            for (const auto& pid : ch.contributing_photo_ids) write_str(w, pid);
+            w.EndArray();
+            w.EndObject();
+        }
+        w.EndArray();
         w.Key("has_ground_plane"); w.Bool(g.environment.has_ground_plane);
         w.Key("ground_plane_normal"); write_vec3(w, g.environment.ground_plane_normal);
         w.Key("ground_plane_height"); w.Double(g.environment.ground_plane_height);
@@ -422,6 +473,30 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
         }
     }
 
+    if (doc.HasMember("camera_profiles") && doc["camera_profiles"].IsArray()) {
+        for (const auto& cv : doc["camera_profiles"].GetArray()) {
+            if (!cv.IsObject()) continue;
+            CameraProfile cp;
+            cp.id = read_str(cv, "id");
+            cp.make_model = read_str(cv, "make_model");
+            cp.focal_mm = read_double(cv, "focal_mm", 28.0);
+            cp.sensor_width_mm = read_double(cv, "sensor_width_mm", 36.0);
+            cp.shared_calibration = read_bool(cv, "shared_calibration", true);
+            if (cv.HasMember("intrinsics") && cv["intrinsics"].IsObject()) {
+                const auto& intr = cv["intrinsics"];
+                cp.intrinsics.focal_length_px = read_double(intr, "focal_length_px", 1800.0);
+                cp.intrinsics.cx = read_double(intr, "cx", 960.0);
+                cp.intrinsics.cy = read_double(intr, "cy", 540.0);
+                cp.intrinsics.fov_y_deg = read_double(intr, "fov_y_deg", 50.0);
+                cp.intrinsics.k1 = read_double(intr, "k1", 0.0);
+                cp.intrinsics.k2 = read_double(intr, "k2", 0.0);
+                cp.intrinsics.p1 = read_double(intr, "p1", 0.0);
+                cp.intrinsics.p2 = read_double(intr, "p2", 0.0);
+            }
+            proj.camera_profiles.push_back(std::move(cp));
+        }
+    }
+
     if (doc.HasMember("instances") && doc["instances"].IsArray()) {
         for (const auto& iv : doc["instances"].GetArray()) {
             if (!iv.IsObject()) continue;
@@ -447,6 +522,11 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
             photo.width = read_int(pv, "width", 1920);
             photo.height = read_int(pv, "height", 1080);
             photo.capture_session_id = read_str(pv, "capture_session_id", "default-session");
+            photo.camera_profile_id = read_str(pv, "camera_profile_id", "");
+            if (auto am = additive_mode_from_string(read_str(pv, "additive_mode", "FillAndRefine"))) {
+                photo.additive_mode = *am;
+            }
+            photo.integrated_in_model = read_bool(pv, "integrated_in_model", false);
 
             if (pv.HasMember("intrinsics") && pv["intrinsics"].IsObject()) {
                 const auto& intr = pv["intrinsics"];
@@ -528,6 +608,33 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
 
             if (gv.HasMember("environment") && gv["environment"].IsObject()) {
                 const auto& env = gv["environment"];
+                if (auto sp = scale_preset_from_string(read_str(env, "scale_preset", "RoomOrBuilding"))) {
+                    g.environment.scale_preset = *sp;
+                }
+                g.environment.chunk_size_m = read_double(env, "chunk_size_m", default_chunk_size_m(g.environment.scale_preset));
+                if (env.HasMember("chunks") && env["chunks"].IsArray()) {
+                    for (const auto& chv : env["chunks"].GetArray()) {
+                        if (!chv.IsObject()) continue;
+                        SpatialChunk ch;
+                        ch.id = read_str(chv, "id");
+                        if (chv.HasMember("grid_coord") && chv["grid_coord"].IsArray() && chv["grid_coord"].Size() == 3) {
+                            ch.grid_coord = {chv["grid_coord"][0].GetInt(), chv["grid_coord"][1].GetInt(), chv["grid_coord"][2].GetInt()};
+                        }
+                        ch.bbox_min = read_vec3(chv, "bbox_min", {0.0, 0.0, 0.0});
+                        ch.bbox_max = read_vec3(chv, "bbox_max", {2.0, 2.0, 2.0});
+                        ch.voxel_size_m = read_double(chv, "voxel_size_m", 0.02);
+                        if (auto st = chunk_state_from_string(read_str(chv, "state", "Clean"))) {
+                            ch.state = *st;
+                        }
+                        ch.coverage_confidence = static_cast<float>(read_double(chv, "coverage_confidence", 0.0));
+                        if (chv.HasMember("contributing_photo_ids") && chv["contributing_photo_ids"].IsArray()) {
+                            for (const auto& pid : chv["contributing_photo_ids"].GetArray()) {
+                                if (pid.IsString()) ch.contributing_photo_ids.push_back(pid.GetString());
+                            }
+                        }
+                        g.environment.chunks.push_back(std::move(ch));
+                    }
+                }
                 g.environment.has_ground_plane = read_bool(env, "has_ground_plane", true);
                 g.environment.ground_plane_normal = read_vec3(env, "ground_plane_normal", {0.0, 1.0, 0.0});
                 g.environment.ground_plane_height = read_double(env, "ground_plane_height", 0.0);

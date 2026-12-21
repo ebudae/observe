@@ -26,6 +26,9 @@
       "description": "Fast Ninja build using MSVC (Developer Command Prompt / vcvars64) and local vcpkg packages.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/windows-ninja-local",
+      "environment": {
+        "VSLANG": "1033"
+      },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_POLICY_DEFAULT_CMP0141": "NEW",

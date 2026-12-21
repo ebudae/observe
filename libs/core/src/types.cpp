@@ -30,6 +30,54 @@ bool can_ai_overwrite(Provenance existing) noexcept {
     return existing != Provenance::Manual && existing != Provenance::AiVerified;
 }
 
+std::string_view to_string(AdditiveMode m) noexcept {
+    switch (m) {
+        case AdditiveMode::FillAndRefine: return "FillAndRefine";
+        case AdditiveMode::FillGapsOnly: return "FillGapsOnly";
+    }
+    return "FillAndRefine";
+}
+
+std::optional<AdditiveMode> additive_mode_from_string(std::string_view s) noexcept {
+    if (s == "FillAndRefine") return AdditiveMode::FillAndRefine;
+    if (s == "FillGapsOnly") return AdditiveMode::FillGapsOnly;
+    return std::nullopt;
+}
+
+std::string_view to_string(ScalePreset p) noexcept {
+    switch (p) {
+        case ScalePreset::SmallObject: return "SmallObject";
+        case ScalePreset::RoomOrBuilding: return "RoomOrBuilding";
+        case ScalePreset::LargeOutdoor: return "LargeOutdoor";
+    }
+    return "RoomOrBuilding";
+}
+
+std::optional<ScalePreset> scale_preset_from_string(std::string_view s) noexcept {
+    if (s == "SmallObject") return ScalePreset::SmallObject;
+    if (s == "RoomOrBuilding") return ScalePreset::RoomOrBuilding;
+    if (s == "LargeOutdoor") return ScalePreset::LargeOutdoor;
+    return std::nullopt;
+}
+
+double default_chunk_size_m(ScalePreset p) noexcept {
+    switch (p) {
+        case ScalePreset::SmallObject: return 0.25;
+        case ScalePreset::RoomOrBuilding: return 2.0;
+        case ScalePreset::LargeOutdoor: return 8.0;
+    }
+    return 2.0;
+}
+
+double default_voxel_size_m(ScalePreset p) noexcept {
+    switch (p) {
+        case ScalePreset::SmallObject: return 0.002;
+        case ScalePreset::RoomOrBuilding: return 0.02;
+        case ScalePreset::LargeOutdoor: return 0.08;
+    }
+    return 0.02;
+}
+
 glm::dmat4 Transform3D::to_matrix() const noexcept {
     const glm::dmat4 t = glm::translate(glm::dmat4(1.0), position);
     const glm::dmat4 r = glm::toMat4(glm::normalize(rotation));

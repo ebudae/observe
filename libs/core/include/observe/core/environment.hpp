@@ -17,7 +17,31 @@ struct EnvironmentPoint {
     std::string source_group_id; // Filled when composing merged groups
 };
 
+enum class ChunkState {
+    Clean,
+    DirtyGeometry,
+    DirtyTexture,
+    Locked
+};
+
+[[nodiscard]] std::string_view to_string(ChunkState s) noexcept;
+[[nodiscard]] std::optional<ChunkState> chunk_state_from_string(std::string_view s) noexcept;
+
+struct SpatialChunk {
+    std::string id;
+    glm::ivec3 grid_coord{0, 0, 0};
+    glm::dvec3 bbox_min{0.0, 0.0, 0.0};
+    glm::dvec3 bbox_max{2.0, 2.0, 2.0};
+    double voxel_size_m = 0.02;
+    ChunkState state = ChunkState::Clean;
+    float coverage_confidence = 0.0f; // 0 = empty/gap, 1 = dense well-covered geometry
+    std::vector<std::string> contributing_photo_ids;
+};
+
 struct Environment {
+    ScalePreset scale_preset = ScalePreset::RoomOrBuilding;
+    double chunk_size_m = 2.0;
+    std::vector<SpatialChunk> chunks;
     std::vector<EnvironmentPoint> points;
     bool has_ground_plane = true;
     glm::dvec3 ground_plane_normal{0.0, 1.0, 0.0};
