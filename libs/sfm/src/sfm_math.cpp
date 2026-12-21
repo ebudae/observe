@@ -172,6 +172,99 @@ bool solve_pnp_dlt(const std::vector<glm::dvec3>& Xw,
     return true;
 }
 
+// Planar Homography PnP solver from >= 4 coplanar (or near-coplanar) 3D-2D correspondences.
+// Completely immune to the planar degeneracy that breaks 6-point linear DLT on flat walls, shelves, and desks!
+bool solve_pnp_planar_homography(const std::vector<glm::dvec3>& Xw,
+                                 const std::vector<glm::dvec2>& obs_norm,
+                                 Extrinsics& out_pose) {
+    const std::size_t n = Xw.size();
+    if (n < 4 || obs_norm.size() != n) return false;
+
+    glm::dvec3 mean(0.0);
+    for (const auto& p : Xw) mean += p;
+    mean /= static_cast<double>(n);
+
+    // Fit local orthonormal plane basis [e1, e2, e3] via SVD of centered 3D points
+    std::vector<double> D(n * 3, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        const glm::dvec3 d = Xw[i] - mean;
+        D[i * 3 + 0] = d.x;
+        D[i * 3 + 1] = d.y;
+        D[i * 3 + 2] = d.z;
+    }
+    const SmallSvd psvd = compute_small_svd(D.data(), static_cast<int>(n), 3);
+    if (!psvd.ok || psvd.S[0] < 1e-8 || psvd.S[1] < 1e-8) return false;
+
+    glm::dvec3 e1(psvd.V[0 * 3 + 0], psvd.V[1 * 3 + 0], psvd.V[2 * 3 + 0]);
+    glm::dvec3 e2(psvd.V[0 * 3 + 1], psvd.V[1 * 3 + 1], psvd.V[2 * 3 + 1]);
+    glm::dvec3 e3 = glm::cross(e1, e2);
+    const double e3_len = glm::length(e3);
+    if (e3_len < 1e-6) return false;
+    e3 /= e3_len;
+    const glm::dmat3 R_plane(e1, e2, e3); // columns are e1, e2, e3 (det = +1)
+
+    // Project onto local 2D plane coords (u, v) and normalize scale for numerical stability
+    std::vector<glm::dvec2> uv(n);
+    double avg_r = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const glm::dvec3 d = Xw[i] - mean;
+        uv[i] = {glm::dot(d, e1), glm::dot(d, e2)};
+        avg_r += glm::length(uv[i]);
+    }
+    avg_r /= static_cast<double>(n);
+    if (avg_r < 1e-8) return false;
+    const double s_p = std::sqrt(2.0) / avg_r;
+
+    // Solve 2n x 9 homography DLT: lambda * [x_std, y_std, 1]^T = H_n * [s_p*u, s_p*v, 1]^T
+    std::vector<double> A(n * 18, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        const double u = uv[i].x * s_p;
+        const double v = uv[i].y * s_p;
+        const glm::dvec2 p = to_std_norm(obs_norm[i]);
+        const std::size_t r0 = (2 * i) * 9;
+        const std::size_t r1 = (2 * i + 1) * 9;
+        A[r0 + 0] = -u; A[r0 + 1] = -v; A[r0 + 2] = -1.0;
+        A[r0 + 6] = p.x * u; A[r0 + 7] = p.x * v; A[r0 + 8] = p.x;
+        A[r1 + 3] = -u; A[r1 + 4] = -v; A[r1 + 5] = -1.0;
+        A[r1 + 6] = p.y * u; A[r1 + 7] = p.y * v; A[r1 + 8] = p.y;
+    }
+
+    const SmallSvd hsv = compute_small_svd(A.data(), static_cast<int>(n * 2), 9);
+    if (!hsv.ok) return false;
+
+    double h[9];
+    for (int j = 0; j < 9; ++j) h[j] = hsv.V[static_cast<std::size_t>(j) * 9 + 8];
+    // Un-normalize columns 0 and 1 by s_p: H = H_n * diag(s_p, s_p, 1)
+    glm::dvec3 h1(h[0] * s_p, h[3] * s_p, h[6] * s_p);
+    glm::dvec3 h2(h[1] * s_p, h[4] * s_p, h[7] * s_p);
+    glm::dvec3 h3(h[2], h[5], h[8]);
+
+    // Enforce positive depth at plane centroid (h3.z > 0 in +Z std camera)
+    if (h3.z < 0.0) {
+        h1 = -h1;
+        h2 = -h2;
+        h3 = -h3;
+    }
+    const double n1 = glm::length(h1);
+    const double n2 = glm::length(h2);
+    const double alpha = 0.5 * (n1 + n2);
+    if (alpha < 1e-10 || n1 < 1e-10 || n2 < 1e-10) return false;
+
+    const glm::dvec3 c1 = h1 / n1;
+    const glm::dvec3 c2 = h2 / n2;
+    const glm::dvec3 c3 = glm::cross(c1, c2);
+    const glm::dmat3 R_local = project_to_so3(glm::dmat3(c1, c2, c3));
+    const glm::dvec3 t_plane = h3 / alpha;
+
+    const glm::dmat3 R_std = R_local * glm::transpose(R_plane);
+    const glm::dvec3 t_std = t_plane - R_std * mean;
+
+    const glm::dmat3 S(1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0);
+    out_pose.R = S * R_std;
+    out_pose.t = S * t_std;
+    return std::isfinite(out_pose.t.x) && std::isfinite(out_pose.t.y) && std::isfinite(out_pose.t.z);
+}
+
 } // namespace
 
 // One-sided Jacobi SVD on M x N matrix (robust, accurate, zero external dependencies)
@@ -869,7 +962,7 @@ RansacPnpResult estimate_pnp_ransac(const std::vector<glm::dvec3>& world_pts,
                                     std::uint32_t seed) {
     RansacPnpResult best;
     const std::size_t n = world_pts.size();
-    if (n < 6 || obs_px.size() != n) return best;
+    if (n < 4 || obs_px.size() != n) return best;
 
     std::vector<glm::dvec2> norms(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -878,17 +971,31 @@ RansacPnpResult estimate_pnp_ransac(const std::vector<glm::dvec3>& world_pts,
 
     FastRng rng{seed};
     std::vector<std::size_t> sample;
-    std::vector<glm::dvec3> s_pts(6);
-    std::vector<glm::dvec2> s_norms(6);
+    std::vector<glm::dvec3> s_pts6(6);
+    std::vector<glm::dvec2> s_norms6(6);
+    std::vector<glm::dvec3> s_pts4(4);
+    std::vector<glm::dvec2> s_norms4(4);
 
     for (int iter = 0; iter < max_iterations; ++iter) {
-        if (!pick_distinct_indices(rng, n, 6, sample)) break;
-        for (std::size_t k = 0; k < 6; ++k) {
-            s_pts[k] = world_pts[sample[k]];
-            s_norms[k] = norms[sample[k]];
-        }
         Extrinsics cand;
-        if (!solve_pnp_dlt(s_pts, s_norms, cand)) continue;
+        bool solved = false;
+        const bool use_planar = (n < 6) || ((iter & 1) == 1);
+        if (use_planar) {
+            if (!pick_distinct_indices(rng, n, 4, sample)) break;
+            for (std::size_t k = 0; k < 4; ++k) {
+                s_pts4[k] = world_pts[sample[k]];
+                s_norms4[k] = norms[sample[k]];
+            }
+            solved = solve_pnp_planar_homography(s_pts4, s_norms4, cand);
+        } else {
+            if (!pick_distinct_indices(rng, n, 6, sample)) break;
+            for (std::size_t k = 0; k < 6; ++k) {
+                s_pts6[k] = world_pts[sample[k]];
+                s_norms6[k] = norms[sample[k]];
+            }
+            solved = solve_pnp_dlt(s_pts6, s_norms6, cand);
+        }
+        if (!solved) continue;
 
         std::vector<std::size_t> inliers;
         inliers.reserve(n);
@@ -900,13 +1007,13 @@ RansacPnpResult estimate_pnp_ransac(const std::vector<glm::dvec3>& world_pts,
         if (inliers.size() > best.inliers.size()) {
             best.inliers = std::move(inliers);
             best.pose = cand;
-            if (static_cast<double>(best.inliers.size()) / static_cast<double>(n) > 0.70 && iter > 100) {
+            if (static_cast<double>(best.inliers.size()) / static_cast<double>(n) > 0.72 && iter > 120) {
                 break;
             }
         }
     }
 
-    if (best.inliers.size() < 8) return best;
+    if (best.inliers.size() < 4) return best;
 
     // Refine pose on all inliers using Levenberg-Marquardt + Huber + soft prior
     std::vector<glm::dvec3> in_pts;

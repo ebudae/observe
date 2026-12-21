@@ -1899,20 +1899,17 @@ int main(int argc, char* argv[]) {
             // Mode Switcher Bar (Modelo 3D <-> Capas de la Foto 2D)
             const bool is_3d = (state.center_mode == CenterViewMode::Model3D);
             ImGui::PushStyleColor(ImGuiCol_Button, is_3d ? ImVec4(0.86f, 0.54f, 0.16f, 1.0f) : ImVec4(0.20f, 0.22f, 0.26f, 1.0f));
-            if (ImGui::Button("  Modelo 3D y Entorno  ")) {
+            if (ImGui::Button(" Modelo 3D ")) {
                 state.center_mode = CenterViewMode::Model3D;
             }
             ImGui::PopStyleColor();
 
             ImGui::SameLine();
             ImGui::PushStyleColor(ImGuiCol_Button, !is_3d ? ImVec4(0.22f, 0.62f, 0.86f, 1.0f) : ImVec4(0.20f, 0.22f, 0.26f, 1.0f));
-            if (ImGui::Button("  Capas de la Foto (2D)  ")) {
+            if (ImGui::Button(" Capas 2D ")) {
                 state.center_mode = CenterViewMode::PhotoLayers2D;
             }
             ImGui::PopStyleColor();
-
-            ImGui::SameLine();
-            ImGui::TextDisabled("|  Grupo: %s", state.project.groups.empty() ? "-" : state.project.groups[state.active_group_idx].name.c_str());
 
             ImGui::SameLine();
             if (state.sfm_runner.is_running()) {
@@ -1952,6 +1949,9 @@ int main(int argc, char* argv[]) {
                     ImGui::PopStyleColor();
                 }
             }
+
+            ImGui::SameLine();
+            ImGui::TextDisabled("|  %s", state.project.groups.empty() ? "-" : state.project.groups[state.active_group_idx].name.c_str());
 
             if (is_3d) {
                 // Row 2: Interactive 3D Gizmo controls (Translate / Rotate / Scale + free Alt+Drag rotation)

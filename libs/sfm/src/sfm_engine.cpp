@@ -573,20 +573,122 @@ std::vector<std::vector<std::array<std::uint64_t, 4>>> build_coarse_signatures(
 
 int coarse_visual_overlap_score(const std::vector<std::array<std::uint64_t, 4>>& a,
                                 const std::vector<std::array<std::uint64_t, 4>>& b,
-                                int max_hamming = 44) noexcept {
+                                int max_hamming = 56) noexcept {
+    // Ratio-filtered coarse match count rejects repetitive-wall false positives so true bridges surface!
     int hits = 0;
     for (const auto& da : a) {
-        int best = 256;
+        int d1 = 257, d2 = 257;
         for (const auto& db : b) {
             const int d = hamming_distance_256(da, db);
-            if (d < best) {
-                best = d;
-                if (best <= max_hamming) break;
+            if (d < d1) {
+                d2 = d1;
+                d1 = d;
+            } else if (d < d2) {
+                d2 = d;
             }
         }
-        if (best <= max_hamming) ++hits;
+        if (d1 <= max_hamming && d1 * 100 <= d2 * 86) {
+            ++hits;
+        }
     }
     return hits;
+}
+
+// Planar-immune 1-Point Scale RANSAC + 6-DOF LM registration using an already-verified relative pose edge (r -> u).
+// Even with 3 coplanar 3D points on a flat wall/shelf, R_u and unit direction t_ru are already known from E,
+// leaving only 1 positive scalar baseline s!
+RansacPnpResult estimate_pose_from_relative_edge(const Extrinsics& cam_r,
+                                                 const Extrinsics& rel_r_to_u,
+                                                 const std::vector<glm::dvec3>& world_pts,
+                                                 const std::vector<glm::dvec2>& obs_px,
+                                                 const std::vector<double>& obs_w,
+                                                 const IntrinsicsMatrix& K_u,
+                                                 double inlier_thresh_px) {
+    RansacPnpResult res;
+    const std::size_t m = world_pts.size();
+    if (m < 3 || obs_px.size() != m) return res;
+
+    const glm::dmat3 R_u = rel_r_to_u.R * cam_r.R;
+    const glm::dvec3 t0 = rel_r_to_u.R * cam_r.t;
+    const glm::dvec3 v = rel_r_to_u.t;
+    if (glm::length(v) < 1e-8) return res;
+
+    std::vector<glm::dvec2> norms(m);
+    for (std::size_t i = 0; i < m; ++i) {
+        norms[i] = K_u.pixel_to_norm(obs_px[i]);
+    }
+
+    const double coarse_thresh = inlier_thresh_px * 2.2;
+    std::vector<std::size_t> best_inliers;
+    Extrinsics best_pose;
+    double best_err_sum = 1e18;
+
+    for (std::size_t k = 0; k < m; ++k) {
+        const glm::dvec3 p = R_u * world_pts[k] + t0;
+        const double ax = v.x + norms[k].x * v.z;
+        const double bx = -(p.x + norms[k].x * p.z);
+        const double ay = v.y + norms[k].y * v.z;
+        const double by = -(p.y + norms[k].y * p.z);
+        const double denom = ax * ax + ay * ay;
+        if (denom < 1e-10) continue;
+        const double s = (ax * bx + ay * by) / denom;
+        if (!std::isfinite(s) || s <= 1e-4 || s > 200.0) continue;
+
+        Extrinsics cand{R_u, t0 + s * v};
+        std::vector<std::size_t> inl;
+        inl.reserve(m);
+        double esum = 0.0;
+        for (std::size_t i = 0; i < m; ++i) {
+            const double e = reprojection_error_px(cand, K_u, world_pts[i], obs_px[i]);
+            if (e <= coarse_thresh) {
+                inl.push_back(i);
+                esum += e;
+            }
+        }
+        if (inl.size() > best_inliers.size() ||
+            (inl.size() == best_inliers.size() && !inl.empty() && esum < best_err_sum)) {
+            best_inliers = std::move(inl);
+            best_pose = cand;
+            best_err_sum = esum;
+        }
+    }
+
+    if (best_inliers.size() < 3) return res;
+
+    // Full 6-DOF Huber Levenberg-Marquardt polish (2 passes to pull in tighter inliers)
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<glm::dvec3> in_pts;
+        std::vector<glm::dvec2> in_px;
+        std::vector<double> in_w;
+        in_pts.reserve(best_inliers.size());
+        in_px.reserve(best_inliers.size());
+        in_w.reserve(best_inliers.size());
+        for (std::size_t idx : best_inliers) {
+            in_pts.push_back(world_pts[idx]);
+            in_px.push_back(obs_px[idx]);
+            in_w.push_back(idx < obs_w.size() ? obs_w[idx] : 1.0);
+        }
+        (void)refine_pose_lm(best_pose, K_u, in_pts, in_px, in_w, PosePriorTerm{}, 18);
+
+        std::vector<std::size_t> refreshed;
+        refreshed.reserve(m);
+        double sum_e = 0.0;
+        for (std::size_t i = 0; i < m; ++i) {
+            const double e = reprojection_error_px(best_pose, K_u, world_pts[i], obs_px[i]);
+            if (e <= inlier_thresh_px) {
+                refreshed.push_back(i);
+                sum_e += e;
+            }
+        }
+        if (refreshed.size() < 3) return res;
+        best_inliers = std::move(refreshed);
+        res.mean_error_px = sum_e / static_cast<double>(best_inliers.size());
+    }
+
+    res.ok = true;
+    res.pose = best_pose;
+    res.inliers = std::move(best_inliers);
+    return res;
 }
 
 } // namespace
@@ -927,8 +1029,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 std::vector<std::pair<int, int>> scored;
                 for (std::size_t j = 0; j < N; ++j) {
                     if (i == j || sigs[j].size() < 12) continue;
-                    const int hits = coarse_visual_overlap_score(sigs[i], sigs[j], 52);
-                    if (hits >= 8) {
+                    const int hits = coarse_visual_overlap_score(sigs[i], sigs[j], 56);
+                    if (hits >= 4) {
                         scored.emplace_back(hits, static_cast<int>(j));
                     }
                 }
@@ -1307,6 +1409,31 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
     }
 
     // ==================== 4. Incremental Camera Registration Loop ====================
+    // Spatial 2.5px cross-scale track lookup: bridges tracks when A-B matched pyramid lvl 0 and B-C matched lvl 1!
+    auto lookup_track_with_spatial_snap = [&](std::size_t cam_idx, std::uint32_t kp_idx) -> int {
+        const int direct = kp_to_track[cam_idx][kp_idx];
+        if (direct >= 0 && tracks[static_cast<std::size_t>(direct)].valid) return direct;
+        const glm::dvec2 qpx = features[cam_idx].keypoints[kp_idx].px;
+        int best_tid = -1;
+        double best_d2 = 2.5 * 2.5;
+        const auto& kps = features[cam_idx].keypoints;
+        const auto& map_v = kp_to_track[cam_idx];
+        for (std::size_t k = 0; k < map_v.size(); ++k) {
+            const int tid = map_v[k];
+            if (tid < 0 || !tracks[static_cast<std::size_t>(tid)].valid) continue;
+            const glm::dvec2 d = kps[k].px - qpx;
+            const double d2 = d.x * d.x + d.y * d.y;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_tid = tid;
+            }
+        }
+        return best_tid;
+    };
+
+    std::size_t reg_via_rel_scale = 0;
+    std::size_t reg_via_pnp = 0;
+
     auto run_incremental_pass = [&](bool second_pass) -> std::size_t {
         std::vector<bool> failed_recently(N, false);
         std::size_t newly_registered = 0;
@@ -1325,8 +1452,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                     const bool u_is_i = (eg.i == static_cast<int>(u));
                     for (const auto& m : eg.inliers) {
                         const std::uint32_t kp_nbr = u_is_i ? m.idx_b : m.idx_a;
-                        const int tid = kp_to_track[static_cast<std::size_t>(nbr)][kp_nbr];
-                        if (tid >= 0 && tracks[static_cast<std::size_t>(tid)].valid) {
+                        const int tid = lookup_track_with_spatial_snap(static_cast<std::size_t>(nbr), kp_nbr);
+                        if (tid >= 0) {
                             seen_tracks.insert(tid);
                         }
                     }
@@ -1337,10 +1464,10 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 }
             }
 
-            if (best_cam < 0 || best_obs_cnt < 6) break;
+            // Even 3 shared 3D tracks suffices when an Essential-verified relative edge gives exact R_u & direction!
+            if (best_cam < 0 || best_obs_cnt < 3) break;
 
             const std::size_t u = static_cast<std::size_t>(best_cam);
-            // Collect deduplicated 2D-3D correspondences for camera u (best match weight per keypoint & track)
             struct Corr2D3D {
                 std::uint32_t kp_u = 0;
                 int track_id = -1;
@@ -1348,15 +1475,17 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 int hamming = 256;
             };
             std::unordered_map<std::uint32_t, Corr2D3D> by_kp;
+            std::vector<std::pair<std::size_t, std::size_t>> reg_edges; // (inlier_count, edge_idx)
             for (const auto& [eidx, nbr] : adj[u]) {
                 if (!registered[static_cast<std::size_t>(nbr)]) continue;
                 const auto& eg = edges[eidx];
+                reg_edges.emplace_back(eg.inliers.size(), eidx);
                 const bool u_is_i = (eg.i == best_cam);
                 for (const auto& m : eg.inliers) {
                     const std::uint32_t kp_u = u_is_i ? m.idx_a : m.idx_b;
                     const std::uint32_t kp_nbr = u_is_i ? m.idx_b : m.idx_a;
-                    const int tid = kp_to_track[static_cast<std::size_t>(nbr)][kp_nbr];
-                    if (tid < 0 || !tracks[static_cast<std::size_t>(tid)].valid) continue;
+                    const int tid = lookup_track_with_spatial_snap(static_cast<std::size_t>(nbr), kp_nbr);
+                    if (tid < 0) continue;
                     auto it = by_kp.find(kp_u);
                     if (it == by_kp.end() || m.hamming_distance < it->second.hamming) {
                         by_kp[kp_u] = Corr2D3D{kp_u, tid, m.semantic_weight, m.hamming_distance};
@@ -1364,7 +1493,6 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 }
             }
 
-            // Deduplicate by track_id as well
             std::unordered_map<int, Corr2D3D> by_track;
             for (const auto& [_, c] : by_kp) {
                 auto it = by_track.find(c.track_id);
@@ -1389,35 +1517,74 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 obs_w.push_back(c.weight);
             }
 
-            if (corrs.size() < 6) {
+            if (corrs.size() < 3) {
                 failed_recently[u] = true;
                 continue;
             }
 
-            const std::uint32_t seed = 1337u + static_cast<std::uint32_t>(u * 7919 + (second_pass ? 555 : 0));
-            const auto pnp = estimate_pnp_ransac(
-                world_pts, obs_px, obs_w, Ks[u], PosePriorTerm{},
-                opts.reproj_thresh_px * 1.6, 600, seed);
+            const double pnp_thresh = opts.reproj_thresh_px * 1.6;
+            RansacPnpResult best_reg;
+            bool used_rel = false;
 
-            const std::size_t req_inliers = std::min<std::size_t>(
-                static_cast<std::size_t>(std::max(6, opts.min_pnp_inliers)),
-                std::max<std::size_t>(6, corrs.size() / 2));
+            // Candidate A: Planar-immune 1-Point Scale RANSAC + 6-DOF LM from top verified relative edges!
+            std::sort(reg_edges.begin(), reg_edges.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first;
+            });
+            for (std::size_t k = 0; k < std::min<std::size_t>(4, reg_edges.size()); ++k) {
+                const auto& eg = edges[reg_edges[k].second];
+                const bool r_is_i = (eg.j == best_cam);
+                const std::size_t r_idx = static_cast<std::size_t>(r_is_i ? eg.i : eg.j);
+                Extrinsics rel_r_to_u;
+                if (r_is_i) {
+                    rel_r_to_u = eg.rel_pose;
+                } else {
+                    rel_r_to_u.R = glm::transpose(eg.rel_pose.R);
+                    rel_r_to_u.t = -(rel_r_to_u.R * eg.rel_pose.t);
+                }
+                const auto cand = estimate_pose_from_relative_edge(
+                    cams[r_idx], rel_r_to_u, world_pts, obs_px, obs_w, Ks[u], pnp_thresh);
+                if (cand.ok && (cand.inliers.size() > best_reg.inliers.size() ||
+                                (cand.inliers.size() == best_reg.inliers.size() && cand.mean_error_px < best_reg.mean_error_px))) {
+                    best_reg = cand;
+                    used_rel = true;
+                }
+            }
 
-            if (!pnp.ok || pnp.inliers.size() < req_inliers ||
-                !is_finite_mat3(pnp.pose.R) || !is_finite_vec3(pnp.pose.t)) {
+            // Candidate B: Full hybrid Planar-Homography + 6-Point DLT PnP RANSAC
+            if (corrs.size() >= 4) {
+                const std::uint32_t seed = 1337u + static_cast<std::uint32_t>(u * 7919 + (second_pass ? 555 : 0));
+                const auto pnp = estimate_pnp_ransac(
+                    world_pts, obs_px, obs_w, Ks[u], PosePriorTerm{}, pnp_thresh, 600, seed);
+                if (pnp.ok && (pnp.inliers.size() > best_reg.inliers.size() ||
+                               (pnp.inliers.size() == best_reg.inliers.size() && pnp.mean_error_px < best_reg.mean_error_px))) {
+                    best_reg = pnp;
+                    used_rel = false;
+                }
+            }
+
+            const std::size_t req_inliers = used_rel
+                ? std::min<std::size_t>(static_cast<std::size_t>(std::max(3, opts.min_pnp_inliers / 2)),
+                                        std::max<std::size_t>(3, corrs.size() / 2))
+                : std::min<std::size_t>(static_cast<std::size_t>(std::max(5, opts.min_pnp_inliers)),
+                                        std::max<std::size_t>(5, corrs.size() / 2));
+
+            if (!best_reg.ok || best_reg.inliers.size() < req_inliers ||
+                best_reg.mean_error_px > pnp_thresh * 1.1 ||
+                !is_finite_mat3(best_reg.pose.R) || !is_finite_vec3(best_reg.pose.t)) {
                 failed_recently[u] = true;
                 continue;
             }
 
             // Accept camera u!
-            cams[u] = pnp.pose;
+            cams[u] = best_reg.pose;
             registered[u] = true;
             ++registered_count;
             ++newly_registered;
             ++since_last_ba;
+            if (used_rel) ++reg_via_rel_scale; else ++reg_via_pnp;
 
             // Attach inlier 2D-3D observations to existing tracks
-            for (std::size_t ci : pnp.inliers) {
+            for (std::size_t ci : best_reg.inliers) {
                 const auto& c = corrs[ci];
                 Track3D& tr = tracks[static_cast<std::size_t>(c.track_id)];
                 if (tr.valid && !tr.has_photo(best_cam) && kp_to_track[u][c.kp_u] < 0) {
@@ -1667,6 +1834,9 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
     // Final outlier cleanup
     prune_outliers(tracks, kp_to_track, cams, Ks, features, registered,
                    opts.reproj_thresh_px, opts.min_triangulation_angle_deg * 0.75);
+
+    result.logs.push_back("Detalle registro incremental: " + std::to_string(reg_via_rel_scale) +
+                          " via pose-relativa+escala1D, " + std::to_string(reg_via_pnp) + " via PnP hibrido.");
 
     // ==================== 6. Post-Alignment (Prior Sim(3) or Auto-Upright Scene Framing) ====================
     report_progress(progress, 0.94f, "Alineando escena 3D", "Orientando suelo y escala");

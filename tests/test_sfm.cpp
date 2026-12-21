@@ -254,6 +254,25 @@ void test_math_primitives() {
           "PnP RANSAC + LM camera center accurate < 0.05m (got " + std::to_string(pos_err) + "m, " +
           std::to_string(pnp.mean_error_px) + "px)");
 
+    // Test 100% STRICTLY COPLANAR flat-wall PnP (breaks pure 6-point DLT; solved by Planar Homography PnP!)
+    std::vector<glm::dvec3> flat_pts;
+    std::vector<glm::dvec2> flat_obs;
+    std::vector<double> flat_w;
+    for (int i = 0; i < 40; ++i) {
+        glm::dvec3 X((rand_d() - 0.5) * 3.2, (rand_d() - 0.5) * 2.2 + 0.5, 0.0); // Exact z = 0 plane!
+        flat_pts.push_back(X);
+        flat_obs.push_back(K.project_cam(e3.world_to_cam(X)) + glm::dvec2((rand_d() - 0.5) * 0.3, (rand_d() - 0.5) * 0.3));
+        flat_w.push_back(1.0);
+    }
+    for (int i = 0; i < 6; ++i) {
+        flat_obs[static_cast<std::size_t>(i)] = {rand_d() * 640.0, rand_d() * 480.0};
+    }
+    const auto pnp_flat = estimate_pnp_ransac(flat_pts, flat_obs, flat_w, K, PosePriorTerm{}, 4.0, 400, 777u);
+    const double flat_pos_err = pnp_flat.ok ? glm::length(pnp_flat.pose.camera_center() - p3.position) : 1e9;
+    check(pnp_flat.ok && pnp_flat.inliers.size() >= 30 && flat_pos_err < 0.05,
+          "Strictly coplanar flat-wall PnP recovers pose < 0.05m (inliers=" + std::to_string(pnp_flat.inliers.size()) +
+          ", err=" + std::to_string(flat_pos_err) + "m)");
+
     // Test Umeyama Sim(3)
     const glm::dmat3 R_sim_gt = so3_exp(glm::dvec3(0.3, -0.7, 0.2));
     const double s_gt = 2.75;
@@ -492,6 +511,44 @@ void test_end_to_end_multiview_sfm_and_additive() {
     check(res_scr.success && res_scr.registered_photos >= 5,
           "Scrambled + rolled + scale-varying handheld sequence registers >= 5/6 (got " +
           std::to_string(res_scr.registered_photos) + ")");
+
+    // Near-planar flat shelf/wall test (simulates indoor wall + plushie shelf geometry)
+    const std::vector<AabbBox> wall_scene = {
+        {{-2.8, -0.4, -0.05}, {2.8, 2.4, 0.05}, 808u, {0.72f, 0.68f, 0.62f}},   // Flat wall
+        {{-1.1, 0.3, 0.05},   {1.1, 1.35, 0.22}, 909u, {0.42f, 0.56f, 0.78f}},  // Shallow 17cm shelf
+    };
+    Project proj_wall;
+    proj_wall.id = "sfm-wall";
+    proj_wall.camera_profiles.push_back(cp);
+    Group g_wall;
+    g_wall.id = "grp-wall";
+    g_wall.name = "Wall";
+    g_wall.kind = GroupKind::Atomic;
+    std::vector<std::vector<unsigned char>> wall_bufs;
+    std::vector<InMemoryImageView> wall_views;
+    for (int i = 0; i < 6; ++i) {
+        const double x = -1.7 + 0.68 * static_cast<double>(i);
+        const CameraPose wp = CameraPose::look_at({x, 0.95 + 0.08 * (i % 2), 2.75}, {x * 0.35, 0.9, 0.05});
+        wall_bufs.push_back(render_synthetic_view(wall_scene, wp, K_gt, W, H));
+        Photo ph;
+        ph.id = "wall-" + std::to_string(i);
+        ph.name = "WALL_00" + std::to_string(i) + ".jpg";
+        ph.width = W;
+        ph.height = H;
+        ph.camera_profile_id = cp.id;
+        ph.intrinsics = cp.intrinsics;
+        g_wall.photo_ids.push_back(ph.id);
+        proj_wall.photos.push_back(std::move(ph));
+    }
+    proj_wall.groups.push_back(std::move(g_wall));
+    for (int i = 0; i < 6; ++i) {
+        wall_views.push_back({"wall-" + std::to_string(i), wall_bufs[static_cast<std::size_t>(i)].data(), W, H});
+    }
+    const SfmResult res_wall = SfmEngine::reconstruct_from_rgba(proj_wall, "grp-wall", wall_views, opts);
+    std::cout << "    [Info Flat Wall/Shelf] " << res_wall.summary << "\n";
+    check(res_wall.success && res_wall.registered_photos >= 5 && res_wall.mean_reprojection_error_px < 1.8,
+          "Near-planar flat wall/shelf 6-view SfM registers >= 5/6 (got " +
+          std::to_string(res_wall.registered_photos) + ", err=" + std::to_string(res_wall.mean_reprojection_error_px) + "px)");
 }
 
 } // namespace
