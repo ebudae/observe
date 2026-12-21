@@ -82,12 +82,13 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
 - Registrar restricciones de fusión por `InstanceId` compartido y por pares de fotos puente.
 - Validar ausencia de ciclos en la jerarquía de grupos.
 
-### RF-03 · Visor espacial 3D
-- Visualizar el **entorno** (nube de puntos de geometría) y el **modelo/texturas** del grupo activo o de la fusión activa.
+### RF-03 · Interfaz de paneles fijos (estilo Ableton) y visor espacial 3D
+- Layout desktop de **paneles fijos acoplados (*tiled panes*)** con divisores redimensionables sin ventanas flotantes accidentales: barra de menú superior, explorador izquierdo (grupos y fotos), área central con conmutador rápido entre **Modelo 3D / Entorno** y **Capas de la Foto (2D)**, inspector derecho (pose, capas, modelos, políticas) y panel inferior (tira de fotos con miniaturas y consola de pipeline).
+- Visualizar el **entorno** (nube de puntos de geometría) y el **modelo/texturas** (incluyendo modelos 3D importados `.obj/.ply/.gltf/.glb/.fbx`) del grupo activo o de la fusión activa.
 - Visualizar la posición y orientación de todas las fotos del grupo mediante frustums 3D (diferenciando *prior* vs. *calculada* y foto seleccionada).
-- Cámara orbital fluida (orbitar, pan, zoom, enfocar selección, vista superior/lateral).
+- Cámara orbital fluida (orbitar, pan, zoom, enfocar modelos importados).
 - Filtros de visualización por clase semántica (ej. ocultar clases excluidas del modelo para previsualizar el resultado limpio).
-- Selección interactiva de fotos y grupos en 3D y desde paneles.
+- Selección interactiva de fotos y grupos desde paneles y tira inferior.
 
 ### RF-04 · Pre-posicionamiento manual de cámaras (priors)
 - Mover y rotar la pose previa de cualquier foto en 3D mediante controles directos y gizmos (traslación/rotación).

@@ -1,6 +1,9 @@
 add_executable(observe_app
     src/main.cpp
-    src/hud_overlay.cpp
+    src/file_dialogs.cpp
+    src/asset_importers.cpp
+    src/imgui_sdl2_bridge.cpp
+    src/photo_layer_editor.cpp
 )
 
 target_include_directories(observe_app
@@ -15,12 +18,10 @@ target_link_libraries(observe_app
         SDL2::SDL2
         SDL2::SDL2main
         OpenGL::GL
+        imgui::imgui
+        assimp::assimp
 )
 
-if(TARGET imgui::imgui)
-    target_link_libraries(observe_app PRIVATE imgui::imgui)
-    target_compile_definitions(observe_app PRIVATE OBSERVE_HAS_IMGUI=1)
-    message(STATUS "Observe: Dear ImGui detected and enabled in observe_app")
-else()
-    message(STATUS "Observe: Dear ImGui not installed locally; using built-in OpenGL HUD (install imgui via vcpkg to enable docking panels)")
+if(WIN32)
+    target_link_libraries(observe_app PRIVATE comdlg32)
 endif()

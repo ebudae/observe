@@ -10,15 +10,18 @@
 
 #include <glm/gtc/type_ptr.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace observe::render {
 
 void OpenGLRenderBackend::begin_frame(int width, int height, const glm::vec4& clear_color) {
+    glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, width > 0 ? width : 1, height > 0 ? height : 1);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
+    glDisable(GL_TEXTURE_2D);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_POINT_SMOOTH);
@@ -26,6 +29,29 @@ void OpenGLRenderBackend::begin_frame(int width, int height, const glm::vec4& cl
 
     glClearColor(clear_color.r, clear_color.g, clear_color.b, clear_color.a);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+}
+
+void OpenGLRenderBackend::begin_viewport(const ViewportRect& rect, int window_height, const glm::vec4& clear_color) {
+    const int w = std::max(1, rect.width);
+    const int h = std::max(1, rect.height);
+    const int gl_y = std::max(0, window_height - (rect.y + h));
+
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(rect.x, gl_y, w, h);
+    glViewport(rect.x, gl_y, w, h);
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    glClearColor(clear_color.r, clear_color.g, clear_color.b, clear_color.a);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+}
+
+void OpenGLRenderBackend::end_viewport() {
+    glDisable(GL_SCISSOR_TEST);
 }
 
 void OpenGLRenderBackend::set_camera(const glm::mat4& view, const glm::mat4& proj) {
@@ -129,7 +155,6 @@ void OpenGLRenderBackend::draw_camera_frustum(const glm::mat4& camera_to_world,
         {tr, color}, {br, color},
         {br, color}, {bl, color},
         {bl, color}, {tl, color},
-        // Up-indicator triangle on top of frustum
         {up_l, color}, {up_tip, color},
         {up_r, color}, {up_tip, color},
     };
@@ -138,6 +163,40 @@ void OpenGLRenderBackend::draw_camera_frustum(const glm::mat4& camera_to_world,
     if (highlight) {
         draw_axes(camera_to_world, depth * 0.9f);
     }
+}
+
+void OpenGLRenderBackend::draw_mesh_shaded(const std::vector<glm::vec3>& vertices,
+                                           const std::vector<std::uint32_t>& indices,
+                                           const glm::mat4& world_transform,
+                                           const glm::vec3& base_color,
+                                           float alpha) {
+    if (vertices.empty() || indices.size() < 3) return;
+
+    const glm::vec3 light_dir = glm::normalize(glm::vec3(0.45f, 0.80f, 0.35f));
+
+    glBegin(GL_TRIANGLES);
+    for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+        const auto i0 = indices[i];
+        const auto i1 = indices[i + 1];
+        const auto i2 = indices[i + 2];
+        if (i0 >= vertices.size() || i1 >= vertices.size() || i2 >= vertices.size()) continue;
+
+        const glm::vec3 v0 = glm::vec3(world_transform * glm::vec4(vertices[i0], 1.0f));
+        const glm::vec3 v1 = glm::vec3(world_transform * glm::vec4(vertices[i1], 1.0f));
+        const glm::vec3 v2 = glm::vec3(world_transform * glm::vec4(vertices[i2], 1.0f));
+
+        glm::vec3 n = glm::cross(v1 - v0, v2 - v0);
+        const float len = glm::length(n);
+        const float ndotl = (len > 1e-6f) ? std::abs(glm::dot(n / len, light_dir)) : 0.6f;
+        const float shade = 0.38f + 0.62f * ndotl;
+        const glm::vec3 c = glm::clamp(base_color * shade, glm::vec3(0.0f), glm::vec3(1.0f));
+
+        glColor4f(c.r, c.g, c.b, alpha);
+        glVertex3fv(glm::value_ptr(v0));
+        glVertex3fv(glm::value_ptr(v1));
+        glVertex3fv(glm::value_ptr(v2));
+    }
+    glEnd();
 }
 
 void OpenGLRenderBackend::draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,

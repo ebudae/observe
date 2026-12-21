@@ -18,6 +18,13 @@ struct RenderLineVertex {
     glm::vec3 color{1.0f};
 };
 
+struct ViewportRect {
+    int x = 0;      // Pixels from left
+    int y = 0;      // Pixels from top (screen coordinates)
+    int width = 1;
+    int height = 1;
+};
+
 // API-agnostic 3D rendering backend interface.
 // Implemented by OpenGLRenderBackend today; designed for VulkanRenderBackend in v1.0.
 class IRenderBackend {
@@ -27,6 +34,9 @@ public:
     [[nodiscard]] virtual std::string_view backend_name() const noexcept = 0;
 
     virtual void begin_frame(int width, int height, const glm::vec4& clear_color) = 0;
+    virtual void begin_viewport(const ViewportRect& rect, int window_height, const glm::vec4& clear_color) = 0;
+    virtual void end_viewport() = 0;
+
     virtual void set_camera(const glm::mat4& view, const glm::mat4& proj) = 0;
 
     virtual void draw_grid(float half_extent, float step, const glm::vec3& color) = 0;
@@ -39,6 +49,11 @@ public:
                                      float depth,
                                      const glm::vec3& color,
                                      bool highlight) = 0;
+    virtual void draw_mesh_shaded(const std::vector<glm::vec3>& vertices,
+                                  const std::vector<std::uint32_t>& indices,
+                                  const glm::mat4& world_transform,
+                                  const glm::vec3& base_color,
+                                  float alpha = 0.85f) = 0;
     virtual void draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,
                                      const std::vector<std::uint32_t>& indices,
                                      const glm::mat4& world_transform,

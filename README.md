@@ -65,17 +65,21 @@ cmake --build --preset windows-msvc-manifest
 ctest --preset windows-msvc-manifest --output-on-failure
 ```
 
-> **Nota sobre Dear ImGui**: El proyecto detecta automáticamente `imgui` si está instalado (`vcpkg install imgui[sdl2-binding,opengl3-binding,docking-experimental]`). Si no está instalado, compila igualmente usando el HUD integrado sobre OpenGL + `stb_easy_font`.
+> **Tipografía e interfaz fija estilo DAW/Ableton**: `observe_app` utiliza **Dear ImGui** con la fuente **Segoe UI** de Windows (tildes y `ñ` nítidas) y un layout de **paneles fijos acoplados (*tiled panes*)** con divisores arrastrables:
+> - **Menú superior**: `Archivo` (Nuevo proyecto, Abrir/Guardar `.observe.json`, Añadir fotos reales, Importar modelo 3D `.obj/.ply/.gltf/.glb/.fbx` vía Assimp, Cargar Demo), `Grupos` (Nuevo grupo, Fusión no destructiva), `Vista`, `Pipeline`.
+> - **Panel izquierdo fijo**: Grupos (atómicos y fusionados) + lista de fotos del grupo activo.
+> - **Panel central fijo con conmutador**: alterna al instante entre **Modelo 3D y Entorno** y **Capas de la Foto (2D)** (para ver la foto y dibujar/editar polígonos semánticos e IDs).
+> - **Panel derecho fijo (Inspector)**: pestañas *Pose*, *Capas*, *Modelos* y *Políticas*.
+> - **Panel inferior fijo**: *Tira de Fotos* con miniaturas + *Consola / Pipeline*.
 
-## Controles del visor inicial (`observe_app`)
+## Controles del visor (`observe_app`)
 
-- **Arrastrar izquierdo / derecho**: Orbitar cámara 3D
+- **Arrastrar izquierdo / derecho (en el visor 3D)**: Orbitar cámara 3D
 - **Arrastrar botón central (o `Shift` + arrastrar)**: Desplazar (pan)
 - **Rueda del ratón**: Zoom
-- **`1`, `2`, `3` / `Tab`**: Cambiar entre grupos (incluyendo el grupo fusionado no destructivo)
-- **`[` / `]`**: Seleccionar foto / cámara dentro del grupo activo
-- **`W/A/S/D/Q/E`**: Mover la pose previa (*Prior*) de la foto seleccionada en 3D
-- **`J/L` y `I/K`**: Rotar orientación (*yaw / pitch*) de la pose previa
-- **`P` / `C` / `V` / `F` / `G` / `M`**: Mostrar/ocultar priors, poses calculadas, nube de puntos del entorno, mallas preview, rejilla del suelo y filtro de clases excluidas del modelo
-- **`Ctrl+S`**: Guardar proyecto actual en `observe_workspace.observe.json`
+- **Botones del panel central**: Cambiar entre **Modelo 3D y Entorno** y **Capas de la Foto (2D)**
+- **`[` / `]`** (o clic en la lista/tira inferior): Seleccionar foto / cámara dentro del grupo activo (*doble clic* abre sus Capas 2D)
+- **`W/A/S/D/Q/E` y `J/L/I/K`** (o controles del Inspector -> *Pose*): Mover y rotar la pose previa (*Prior*) de la foto seleccionada en 3D
+- **`M`**: Alternar filtro *Solo Modelo Limpio* (oculta clases excluidas del modelo)
+- **`Ctrl+N` / `Ctrl+O` / `Ctrl+S`**: Nuevo / Abrir / Guardar proyecto `.observe.json`
 - **`R`**: Restablecer cámara del visor

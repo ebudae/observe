@@ -11,7 +11,7 @@ Este roadmap organiza el desarrollo en versiones incrementales y tareas concreta
 - [x] **T-0103** Implementar modelo de dominio en `observe_core`: `Project`, `Photo`, `Group`, `Environment`, `ModelAsset`, `TextureSet`, `CameraPose` (prior vs. computed) y `SemanticRegion`.
 - [x] **T-0104** Implementar matriz de políticas semánticas configurables (9 clases) y validaciones de fusión no destructiva (DAG sin ciclos y resolución de transformaciones).
 - [x] **T-0105** Implementar serialización/deserialización `.observe.json` con RapidJSON y pruebas de *round-trip*.
-- [x] **T-0106** Implementar visor 3D base (`SDL2 + OpenGL` sobre `IRenderBackend`) con cámara orbital, entorno de nube de puntos, frustums de cámara, cambio de grupo/fusión y reposicionamiento manual de priors.
+- [x] **T-0106** Implementar interfaz desktop de paneles fijos estilo Ableton (`SDL2 + Dear ImGui + Segoe UI + OpenGL`) con menú completo, diálogos nativos Windows, importador de fotos (`stb_image`) y modelos 3D (`Assimp`), visor 3D scissored y conmutador central a **Capas de la Foto (2D)** con dibujo de polígonos semánticos e IDs.
 
 ---
 

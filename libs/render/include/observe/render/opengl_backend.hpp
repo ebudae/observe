@@ -9,6 +9,9 @@ public:
     [[nodiscard]] std::string_view backend_name() const noexcept override { return "OpenGL"; }
 
     void begin_frame(int width, int height, const glm::vec4& clear_color) override;
+    void begin_viewport(const ViewportRect& rect, int window_height, const glm::vec4& clear_color) override;
+    void end_viewport() override;
+
     void set_camera(const glm::mat4& view, const glm::mat4& proj) override;
 
     void draw_grid(float half_extent, float step, const glm::vec3& color) override;
@@ -21,6 +24,11 @@ public:
                              float depth,
                              const glm::vec3& color,
                              bool highlight) override;
+    void draw_mesh_shaded(const std::vector<glm::vec3>& vertices,
+                          const std::vector<std::uint32_t>& indices,
+                          const glm::mat4& world_transform,
+                          const glm::vec3& base_color,
+                          float alpha = 0.85f) override;
     void draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,
                              const std::vector<std::uint32_t>& indices,
                              const glm::mat4& world_transform,

@@ -1,0 +1,282 @@
+#include "asset_importers.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#include <GL/gl.h>
+
+#include <assimp/Importer.hpp>
+#include <assimp/postprocess.h>
+#include <assimp/scene.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace observe::app {
+
+std::optional<ImportedModelResult> import_3d_model_file(
+    const std::filesystem::path& file_path,
+    observe::core::ModelLayer layer,
+    std::string* error_out) {
+    Assimp::Importer importer;
+    const unsigned int flags =
+        aiProcess_Triangulate |
+        aiProcess_JoinIdenticalVertices |
+        aiProcess_PreTransformVertices |
+        aiProcess_SortByPType;
+
+    const aiScene* scene = importer.ReadFile(file_path.string(), flags);
+    if (!scene || !scene->mRootNode || scene->mNumMeshes == 0) {
+        if (error_out) {
+            *error_out = std::string("Assimp error: ") + importer.GetErrorString();
+        }
+        return std::nullopt;
+    }
+
+    ImportedModelResult result;
+    result.model.id = "mdl-" + file_path.stem().string();
+    result.model.name = file_path.filename().string();
+    result.model.layer = layer;
+    result.model.mesh_file_path = file_path.string();
+    result.bbox_min = glm::vec3(std::numeric_limits<float>::max());
+    result.bbox_max = glm::vec3(std::numeric_limits<float>::lowest());
+
+    std::size_t total_verts = 0;
+    for (unsigned int m = 0; m < scene->mNumMeshes; ++m) {
+        total_verts += scene->mMeshes[m]->mNumVertices;
+    }
+
+    // Keep preview mesh responsive for huge meshes by capping point extraction separately
+    const std::size_t point_stride = std::max<std::size_t>(1, total_verts / 8000);
+
+    for (unsigned int m = 0; m < scene->mNumMeshes; ++m) {
+        const aiMesh* mesh = scene->mMeshes[m];
+        const auto base_vertex = static_cast<std::uint32_t>(result.model.preview.vertices.size());
+
+        for (unsigned int v = 0; v < mesh->mNumVertices; ++v) {
+            const aiVector3D& p = mesh->mVertices[v];
+            const glm::vec3 pos(p.x, p.y, p.z);
+            result.model.preview.vertices.push_back(pos);
+            result.bbox_min = glm::min(result.bbox_min, pos);
+            result.bbox_max = glm::max(result.bbox_max, pos);
+
+            if ((v % point_stride) == 0) {
+                observe::core::EnvironmentPoint ep;
+                ep.position = glm::dvec3(pos);
+                if (mesh->HasVertexColors(0)) {
+                    const aiColor4D& c = mesh->mColors[0][v];
+                    ep.color = {c.r, c.g, c.b};
+                } else {
+                    ep.color = {0.78f, 0.82f, 0.88f};
+                }
+                ep.semantic_class = (layer == observe::core::ModelLayer::Foliage)
+                    ? observe::core::SemanticClass::Tree
+                    : observe::core::SemanticClass::Static;
+                result.extracted_points.push_back(std::move(ep));
+            }
+        }
+
+        for (unsigned int f = 0; f < mesh->mNumFaces; ++f) {
+            const aiFace& face = mesh->mFaces[f];
+            if (face.mNumIndices == 3) {
+                result.model.preview.indices.push_back(base_vertex + face.mIndices[0]);
+                result.model.preview.indices.push_back(base_vertex + face.mIndices[1]);
+                result.model.preview.indices.push_back(base_vertex + face.mIndices[2]);
+                ++result.triangle_count;
+            }
+        }
+    }
+
+    return result;
+}
+
+bool probe_photo_dimensions(const std::filesystem::path& file_path, int& out_w, int& out_h) {
+    int comp = 0;
+    if (stbi_info(file_path.string().c_str(), &out_w, &out_h, &comp) == 1) {
+        return true;
+    }
+    return false;
+}
+
+namespace {
+
+std::uint32_t upload_rgba_texture(const unsigned char* pixels, int w, int h) {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return static_cast<std::uint32_t>(tex);
+}
+
+// Downsample huge camera images cleanly to keep GPU memory & OpenGL 2.1 upload instant
+std::vector<unsigned char> downsample_rgba(const unsigned char* src, int sw, int sh, int& out_w, int& out_h) {
+    constexpr int kMaxDim = 1600;
+    if (sw <= kMaxDim && sh <= kMaxDim) {
+        out_w = sw;
+        out_h = sh;
+        return std::vector<unsigned char>(src, src + static_cast<std::size_t>(sw) * sh * 4);
+    }
+
+    const float scale = static_cast<float>(kMaxDim) / static_cast<float>(std::max(sw, sh));
+    out_w = std::max(1, static_cast<int>(std::round(static_cast<float>(sw) * scale)));
+    out_h = std::max(1, static_cast<int>(std::round(static_cast<float>(sh) * scale)));
+
+    std::vector<unsigned char> dst(static_cast<std::size_t>(out_w) * out_h * 4);
+    for (int y = 0; y < out_h; ++y) {
+        const int sy = std::min(sh - 1, static_cast<int>((static_cast<float>(y) + 0.5f) / scale));
+        for (int x = 0; x < out_w; ++x) {
+            const int sx = std::min(sw - 1, static_cast<int>((static_cast<float>(x) + 0.5f) / scale));
+            const std::size_t di = (static_cast<std::size_t>(y) * out_w + x) * 4;
+            const std::size_t si = (static_cast<std::size_t>(sy) * sw + sx) * 4;
+            dst[di + 0] = src[si + 0];
+            dst[di + 1] = src[si + 1];
+            dst[di + 2] = src[si + 2];
+            dst[di + 3] = src[si + 3];
+        }
+    }
+    return dst;
+}
+
+// Generates a stylized placeholder photograph for demo scenes when image files are virtual
+LoadedTexture make_demo_placeholder_texture(const observe::core::Photo& photo) {
+    constexpr int w = 640;
+    constexpr int h = 480;
+    std::vector<unsigned char> px(static_cast<std::size_t>(w) * h * 4, 255);
+
+    const bool is_south = (photo.id.find("s0") != std::string::npos);
+
+    for (int y = 0; y < h; ++y) {
+        const float v = static_cast<float>(y) / static_cast<float>(h);
+        for (int x = 0; x < w; ++x) {
+            const float u = static_cast<float>(x) / static_cast<float>(w);
+            float r = 0.14f, g = 0.17f, b = 0.22f;
+
+            if (v < 0.26f) {
+                // Sky band
+                const float t = v / 0.26f;
+                r = is_south ? (0.28f + 0.22f * t) : (0.16f + 0.18f * t);
+                g = is_south ? (0.34f + 0.18f * t) : (0.32f + 0.20f * t);
+                b = is_south ? (0.48f + 0.14f * t) : (0.56f + 0.16f * t);
+            } else if (v >= 0.72f) {
+                // Perspective stone plaza floor
+                const float checker = (static_cast<int>(u * 14.0f) + static_cast<int>(v * 18.0f)) % 2 == 0 ? 1.0f : 0.88f;
+                r = 0.34f * checker;
+                g = 0.31f * checker;
+                b = 0.27f * checker;
+            } else {
+                // Facade wall & arches
+                r = 0.26f;
+                g = 0.27f;
+                b = 0.30f;
+                if (u > 0.18f && u < 0.82f && v > 0.28f && v < 0.56f) {
+                    const float arch_u = std::fmod((u - 0.18f) * 7.8f, 1.0f);
+                    if (arch_u > 0.22f && arch_u < 0.78f && v > 0.34f) {
+                        r = 0.16f;
+                        g = 0.17f;
+                        b = 0.21f;
+                    } else {
+                        r = 0.38f;
+                        g = 0.37f;
+                        b = 0.40f;
+                    }
+                }
+            }
+
+            // Central statue silhouette
+            if (u > 0.44f && u < 0.56f && v > 0.36f && v < 0.72f) {
+                r = 0.54f;
+                g = 0.48f;
+                b = 0.30f;
+            }
+
+            // Parked van silhouette in north session
+            if (!is_south && u > 0.68f && u < 0.91f && v > 0.56f && v < 0.75f) {
+                r = 0.46f;
+                g = 0.35f;
+                b = 0.26f;
+            }
+
+            const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4;
+            px[idx + 0] = static_cast<unsigned char>(std::clamp(r, 0.0f, 1.0f) * 255.0f);
+            px[idx + 1] = static_cast<unsigned char>(std::clamp(g, 0.0f, 1.0f) * 255.0f);
+            px[idx + 2] = static_cast<unsigned char>(std::clamp(b, 0.0f, 1.0f) * 255.0f);
+            px[idx + 3] = 255;
+        }
+    }
+
+    LoadedTexture tex;
+    tex.gl_id = upload_rgba_texture(px.data(), w, h);
+    tex.width = w;
+    tex.height = h;
+    tex.is_placeholder = true;
+    return tex;
+}
+
+} // namespace
+
+PhotoTextureCache::~PhotoTextureCache() {
+    clear();
+}
+
+const LoadedTexture& PhotoTextureCache::get_or_load(const observe::core::Photo& photo,
+                                                    const std::filesystem::path& project_root) {
+    const std::string key = photo.id + "|" + photo.file_path;
+    if (auto it = cache_.find(key); it != cache_.end()) {
+        return it->second;
+    }
+
+    std::filesystem::path resolved(photo.file_path);
+    if (resolved.is_relative() && !project_root.empty()) {
+        const auto candidate = project_root / resolved;
+        if (std::filesystem::exists(candidate)) {
+            resolved = candidate;
+        }
+    }
+
+    LoadedTexture loaded;
+    if (!photo.file_path.empty() && std::filesystem::exists(resolved)) {
+        int sw = 0, sh = 0, comp = 0;
+        if (unsigned char* data = stbi_load(resolved.string().c_str(), &sw, &sh, &comp, 4)) {
+            int dw = 0, dh = 0;
+            auto scaled = downsample_rgba(data, sw, sh, dw, dh);
+            stbi_image_free(data);
+            loaded.gl_id = upload_rgba_texture(scaled.data(), dw, dh);
+            loaded.width = dw;
+            loaded.height = dh;
+            loaded.is_placeholder = false;
+        }
+    }
+
+    if (loaded.gl_id == 0) {
+        loaded = make_demo_placeholder_texture(photo);
+    }
+
+    auto [it, _] = cache_.emplace(key, loaded);
+    return it->second;
+}
+
+void PhotoTextureCache::clear() {
+    for (auto& [_, tex] : cache_) {
+        if (tex.gl_id != 0) {
+            const GLuint id = static_cast<GLuint>(tex.gl_id);
+            glDeleteTextures(1, &id);
+        }
+    }
+    cache_.clear();
+}
+
+} // namespace observe::app

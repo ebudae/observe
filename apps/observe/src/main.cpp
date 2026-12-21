@@ -1,4 +1,7 @@
-#include "hud_overlay.hpp"
+#include "asset_importers.hpp"
+#include "file_dialogs.hpp"
+#include "imgui_sdl2_bridge.hpp"
+#include "photo_layer_editor.hpp"
 
 #include "observe/core/demo_project.hpp"
 #include "observe/core/pipeline.hpp"
@@ -9,11 +12,15 @@
 
 #include <SDL2/SDL.h>
 #include <glm/gtc/quaternion.hpp>
+#include <imgui.h>
+#include <imgui_impl_opengl2.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
-#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -23,27 +30,148 @@ namespace {
 
 using namespace observe::core;
 using namespace observe::render;
+using namespace observe::app;
 
-struct ViewerState {
+enum class CenterViewMode {
+    Model3D,
+    PhotoLayers2D
+};
+
+struct LayoutMetrics {
+    float left_width = 270.0f;
+    float right_width = 335.0f;
+    float bottom_height = 166.0f;
+    float splitter_thickness = 5.0f;
+};
+
+struct AppState {
     Project project;
-    std::size_t active_group_idx = 2; // Start on the Non-Destructive Merged group
+    std::filesystem::path current_project_path;
+    std::size_t active_group_idx = 0;
     std::size_t selected_camera_idx = 0;
 
+    CenterViewMode center_mode = CenterViewMode::Model3D;
+    LayoutMetrics layout;
+    OrbitCamera camera;
+    PhotoTextureCache tex_cache;
+    PhotoLayerEditorState layer_editor;
+
+    // 3D viewport layer toggles
     bool show_priors = true;
     bool show_computed = true;
     bool show_point_cloud = true;
-    bool show_models = true;
+    bool show_models_solid = true;
+    bool show_models_wireframe = true;
     bool show_grid = true;
-    bool model_only_filter = false; // When true, hides classes excluded from mesh (Intermittent, Dynamic, Person, Sky)
+    bool model_only_filter = false;
 
-    std::string status_message = "Demo cargada: Plaza Norte + Plaza Sur + Fusion No Destructiva";
-    OrbitCamera camera;
+    // Modals
+    bool open_new_project_modal = false;
+    char new_project_name[128] = "Nuevo Proyecto Fotogrametria";
+    bool new_project_use_demo = false;
+
+    bool open_new_group_modal = false;
+    char new_group_name[128] = "Grupo Nuevo";
+
+    bool open_merge_modal = false;
+    char merge_group_name[128] = "Fusion de Grupos";
+    std::vector<bool> merge_selection;
+
+    char new_instance_id_buf[64] = "";
+    char new_instance_label_buf[64] = "";
+
+    // Bottom pane tab & logs
+    int bottom_tab = 0; // 0 = Tira de Fotos, 1 = Consola
+    std::string status_message = "Listo";
+    std::vector<std::string> console_logs;
+
+    void log(const std::string& msg) {
+        status_message = msg;
+        console_logs.push_back(msg);
+        if (console_logs.size() > 200) {
+            console_logs.erase(console_logs.begin());
+        }
+    }
 };
 
-std::string format_vec3(const glm::dvec3& v) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2) << "(" << v.x << ", " << v.y << ", " << v.z << ")";
-    return oss.str();
+const char* semantic_label_es(SemanticClass cls) {
+    switch (cls) {
+        case SemanticClass::Sky: return "Cielo";
+        case SemanticClass::Static: return "Estático";
+        case SemanticClass::Intermittent: return "Intermitente";
+        case SemanticClass::Dynamic: return "Dinámico";
+        case SemanticClass::Person: return "Persona";
+        case SemanticClass::Tree: return "Árbol";
+        case SemanticClass::Ground: return "Suelo";
+        case SemanticClass::Identified: return "Con ID";
+        case SemanticClass::Repetitive: return "Repetitivo";
+        case SemanticClass::Count: break;
+    }
+    return "Estático";
+}
+
+void apply_ableton_studio_theme() {
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.WindowPadding = ImVec2(8.0f, 8.0f);
+    s.FramePadding = ImVec2(7.0f, 4.0f);
+    s.ItemSpacing = ImVec2(7.0f, 5.0f);
+    s.ItemInnerSpacing = ImVec2(5.0f, 4.0f);
+    s.WindowRounding = 0.0f; // Crisp Ableton-style tiled corners
+    s.ChildRounding = 2.0f;
+    s.FrameRounding = 3.0f;
+    s.TabRounding = 3.0f;
+    s.ScrollbarRounding = 3.0f;
+    s.GrabRounding = 2.0f;
+    s.WindowBorderSize = 1.0f;
+    s.ChildBorderSize = 1.0f;
+    s.FrameBorderSize = 0.0f;
+    s.ScrollbarSize = 11.0f;
+
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_Text]                 = ImVec4(0.92f, 0.94f, 0.96f, 1.00f);
+    c[ImGuiCol_TextDisabled]         = ImVec4(0.55f, 0.58f, 0.64f, 1.00f);
+    c[ImGuiCol_WindowBg]             = ImVec4(0.14f, 0.15f, 0.17f, 1.00f);
+    c[ImGuiCol_ChildBg]              = ImVec4(0.12f, 0.13f, 0.15f, 1.00f);
+    c[ImGuiCol_PopupBg]              = ImVec4(0.15f, 0.16f, 0.19f, 0.98f);
+    c[ImGuiCol_Border]               = ImVec4(0.24f, 0.26f, 0.30f, 1.00f);
+    c[ImGuiCol_FrameBg]              = ImVec4(0.19f, 0.21f, 0.24f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.25f, 0.27f, 0.31f, 1.00f);
+    c[ImGuiCol_FrameBgActive]        = ImVec4(0.30f, 0.33f, 0.38f, 1.00f);
+    c[ImGuiCol_TitleBg]              = ImVec4(0.11f, 0.12f, 0.14f, 1.00f);
+    c[ImGuiCol_TitleBgActive]        = ImVec4(0.13f, 0.14f, 0.17f, 1.00f);
+    c[ImGuiCol_MenuBarBg]            = ImVec4(0.11f, 0.12f, 0.14f, 1.00f);
+    c[ImGuiCol_ScrollbarBg]          = ImVec4(0.10f, 0.11f, 0.13f, 1.00f);
+    c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.28f, 0.30f, 0.35f, 1.00f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.38f, 0.41f, 0.48f, 1.00f);
+    c[ImGuiCol_CheckMark]            = ImVec4(0.95f, 0.64f, 0.20f, 1.00f);
+    c[ImGuiCol_SliderGrab]           = ImVec4(0.92f, 0.60f, 0.18f, 1.00f);
+    c[ImGuiCol_SliderGrabActive]     = ImVec4(0.98f, 0.72f, 0.28f, 1.00f);
+    c[ImGuiCol_Button]               = ImVec4(0.22f, 0.24f, 0.28f, 1.00f);
+    c[ImGuiCol_ButtonHovered]        = ImVec4(0.29f, 0.32f, 0.38f, 1.00f);
+    c[ImGuiCol_ButtonActive]         = ImVec4(0.88f, 0.56f, 0.16f, 1.00f);
+    c[ImGuiCol_Header]               = ImVec4(0.23f, 0.26f, 0.31f, 1.00f);
+    c[ImGuiCol_HeaderHovered]        = ImVec4(0.30f, 0.34f, 0.41f, 1.00f);
+    c[ImGuiCol_HeaderActive]         = ImVec4(0.85f, 0.55f, 0.18f, 0.85f);
+    c[ImGuiCol_Separator]            = ImVec4(0.24f, 0.26f, 0.30f, 1.00f);
+    c[ImGuiCol_Tab]                  = ImVec4(0.16f, 0.17f, 0.20f, 1.00f);
+    c[ImGuiCol_TabHovered]           = ImVec4(0.28f, 0.31f, 0.37f, 1.00f);
+    c[ImGuiCol_TabSelected]          = ImVec4(0.24f, 0.28f, 0.34f, 1.00f);
+    c[ImGuiCol_TabSelectedOverline]  = ImVec4(0.95f, 0.64f, 0.20f, 1.00f);
+}
+
+void load_crisp_windows_fonts() {
+    ImGuiIO& io = ImGui::GetIO();
+    const char* segoe_path = "C:\\Windows\\Fonts\\segoeui.ttf";
+    if (std::filesystem::exists(segoe_path)) {
+        ImFontConfig cfg;
+        cfg.OversampleH = 3;
+        cfg.OversampleV = 2;
+        cfg.PixelSnapH = true;
+        // GetGlyphRangesDefault() covers full Latin-1 (0x0020-0x00FF) including Spanish accents & ñ
+        io.Fonts->AddFontFromFileTTF(segoe_path, 16.5f, &cfg, io.Fonts->GetGlyphRangesDefault());
+    } else {
+        io.Fonts->AddFontDefault();
+    }
 }
 
 int run_headless_smoke_test(const Project& proj) {
@@ -64,7 +192,160 @@ int run_headless_smoke_test(const Project& proj) {
     return res.success ? 0 : 1;
 }
 
-void move_selected_prior(ViewerState& state,
+Group* resolve_editable_atomic_group(AppState& state) {
+    if (state.project.groups.empty()) return nullptr;
+    Group& active = state.project.groups[state.active_group_idx];
+    if (active.kind == GroupKind::Atomic) {
+        return &active;
+    }
+    // If currently viewing a Merged group, attach imported assets to its first Atomic child
+    for (const auto& ch : active.merged_children) {
+        if (Group* cg = state.project.find_group(ch.child_group_id)) {
+            if (cg->kind == GroupKind::Atomic) return cg;
+        }
+    }
+    for (auto& g : state.project.groups) {
+        if (g.kind == GroupKind::Atomic) return &g;
+    }
+    return nullptr;
+}
+
+void action_open_project(AppState& state) {
+    if (auto path = open_project_dialog()) {
+        std::string err;
+        if (auto loaded = load_project_file(*path, &err)) {
+            state.project = std::move(*loaded);
+            state.current_project_path = *path;
+            state.project.root_directory = path->parent_path().string();
+            state.active_group_idx = 0;
+            state.selected_camera_idx = 0;
+            state.tex_cache.clear();
+            state.log("Proyecto abierto: " + path->filename().string());
+        } else {
+            state.log("Error al abrir proyecto: " + err);
+        }
+    }
+}
+
+void action_save_project(AppState& state, bool force_dialog) {
+    std::filesystem::path target = state.current_project_path;
+    if (force_dialog || target.empty()) {
+        const std::string def_name = state.project.id + ".observe.json";
+        auto picked = save_project_dialog(def_name);
+        if (!picked) return;
+        target = *picked;
+    }
+    std::string err;
+    if (save_project_file(state.project, target, &err)) {
+        state.current_project_path = target;
+        state.project.root_directory = target.parent_path().string();
+        state.log("Proyecto guardado: " + target.string());
+    } else {
+        state.log("Error al guardar: " + err);
+    }
+}
+
+void action_add_photos(AppState& state) {
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Crea un grupo atómico antes de añadir fotos.");
+        return;
+    }
+
+    const auto files = open_photos_dialog();
+    if (files.empty()) return;
+
+    const std::size_t start_count = target_group->photo_ids.size();
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        const auto& fp = files[i];
+        Photo ph;
+        ph.id = "photo-" + std::to_string(state.project.photos.size() + 1);
+        ph.name = fp.filename().string();
+        ph.file_path = fp.string();
+        ph.capture_session_id = "session-" + target_group->id;
+
+        int w = 1920, h = 1080;
+        if (probe_photo_dimensions(fp, w, h)) {
+            ph.width = w;
+            ph.height = h;
+        }
+
+        // Place initial editable manual prior in a clean arc facing the origin
+        const double angle = glm::radians(-45.0 + 18.0 * static_cast<double>(start_count + i));
+        const double r = 5.0;
+        ph.prior_pose = CameraPose::look_at(
+            {r * std::sin(angle), 1.65, r * std::cos(angle)},
+            {0.0, 1.2, 0.0},
+            Provenance::Manual,
+            0.5);
+
+        target_group->photo_ids.push_back(ph.id);
+        state.project.photos.push_back(std::move(ph));
+    }
+
+    state.project.mark_dependents_dirty(target_group->id);
+    state.log("Añadidas " + std::to_string(files.size()) + " foto(s) al grupo '" + target_group->name + "'.");
+}
+
+void action_import_model(AppState& state) {
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Crea un grupo atómico antes de importar un modelo 3D.");
+        return;
+    }
+
+    auto picked = open_model_dialog();
+    if (!picked) return;
+
+    std::string err;
+    auto imported = import_3d_model_file(*picked, ModelLayer::StaticMain, &err);
+    if (!imported) {
+        state.log("No se pudo importar el modelo: " + err);
+        return;
+    }
+
+    imported->model.id = "mdl-" + std::to_string(target_group->models.size() + 1) + "-" + picked->stem().string();
+    target_group->models.push_back(imported->model);
+
+    // Also add sampled geometry points to the group's environment if it's a point cloud or empty environment
+    if (imported->triangle_count == 0 || target_group->environment.points.empty()) {
+        for (const auto& ep : imported->extracted_points) {
+            target_group->environment.points.push_back(ep);
+        }
+    }
+
+    // Auto-frame orbit camera around imported model bounding box
+    const glm::vec3 center = (imported->bbox_min + imported->bbox_max) * 0.5f;
+    const float radius = std::max(1.0f, glm::length(imported->bbox_max - imported->bbox_min) * 0.5f);
+    state.camera.target = center;
+    state.camera.distance = std::clamp(radius * 2.4f, 2.5f, 120.0f);
+
+    state.project.mark_dependents_dirty(target_group->id);
+    state.log("Modelo importado en '" + target_group->name + "': " + imported->model.name +
+              " (" + std::to_string(imported->model.preview.vertices.size()) + " verts, " +
+              std::to_string(imported->triangle_count) + " tris)");
+}
+
+void action_run_validation_pipeline(AppState& state) {
+    if (state.project.groups.empty()) return;
+    PipelineRunner runner;
+    runner.add_stage(std::make_unique<SemanticValidationStage>());
+
+    PipelineContext ctx;
+    ctx.project = &state.project;
+    ctx.target_group_id = state.project.groups[state.active_group_idx].id;
+
+    const StageResult res = runner.run(ctx);
+    for (const auto& l : ctx.logs) {
+        state.log("[Pipeline] " + l);
+    }
+    state.bottom_tab = 1; // Switch bottom tab to Console to show report
+    if (!res.success) {
+        state.log("[Pipeline ERROR] " + res.message);
+    }
+}
+
+void move_selected_prior(AppState& state,
                          const ResolvedGroupScene& scene,
                          const glm::dvec3& delta_pos,
                          double delta_yaw_deg,
@@ -93,13 +374,61 @@ void move_selected_prior(ViewerState& state,
 
     photo->set_prior_pose_safe(pose);
     state.project.mark_dependents_dirty(selected.source_group_id);
-    state.status_message = "Prior manual actualizado: " + photo->name + " " + format_vec3(pose.position);
+}
+
+void draw_vertical_splitter(const char* id, float x, float y, float h, float thickness, float& value, float min_v, float max_v, bool invert) {
+    ImGui::SetNextWindowPos(ImVec2(x, y));
+    ImGui::SetNextWindowSize(ImVec2(thickness, h));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.12f, 1.0f));
+
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+    if (ImGui::Begin(id, nullptr, flags)) {
+        ImGui::InvisibleButton("##vsplit", ImVec2(thickness, h));
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        }
+        if (ImGui::IsItemActive()) {
+            const float dx = ImGui::GetIO().MouseDelta.x;
+            value = std::clamp(value + (invert ? -dx : dx), min_v, max_v);
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+}
+
+void draw_horizontal_splitter(const char* id, float x, float y, float w, float thickness, float& bottom_h, float min_v, float max_v) {
+    ImGui::SetNextWindowPos(ImVec2(x, y));
+    ImGui::SetNextWindowSize(ImVec2(w, thickness));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.09f, 0.10f, 0.12f, 1.0f));
+
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+    if (ImGui::Begin(id, nullptr, flags)) {
+        ImGui::InvisibleButton("##hsplit", ImVec2(w, thickness));
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        }
+        if (ImGui::IsItemActive()) {
+            bottom_h = std::clamp(bottom_h - ImGui::GetIO().MouseDelta.y, min_v, max_v);
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
 }
 
 } // namespace
 
 int main(int argc, char* argv[]) {
-    ViewerState state;
+    AppState state;
     bool smoke_test = false;
     std::filesystem::path project_to_load;
 
@@ -114,17 +443,20 @@ int main(int argc, char* argv[]) {
 
     if (!project_to_load.empty()) {
         std::string err;
-        auto loaded = load_project_file(project_to_load, &err);
-        if (!loaded.has_value()) {
+        if (auto loaded = load_project_file(project_to_load, &err)) {
+            state.project = std::move(*loaded);
+            state.current_project_path = project_to_load;
+            state.project.root_directory = project_to_load.parent_path().string();
+            state.active_group_idx = 0;
+            state.log("Proyecto cargado desde CLI: " + project_to_load.string());
+        } else {
             std::cerr << "Failed to load project: " << err << "\n";
             return 1;
         }
-        state.project = std::move(*loaded);
-        state.active_group_idx = 0;
-        state.status_message = "Proyecto cargado: " + project_to_load.string();
     } else {
         state.project = create_demo_project();
         state.active_group_idx = state.project.groups.empty() ? 0 : state.project.groups.size() - 1;
+        state.log("Demo cargada: Plaza del Reloj (2 grupos atómicos + 1 fusión no destructiva).");
     }
 
     if (smoke_test) {
@@ -141,10 +473,10 @@ int main(int argc, char* argv[]) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
 
-    int win_w = 1360;
-    int win_h = 840;
+    int win_w = 1480;
+    int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 0.1 - Semantic & Prior-Guided Photogrammetry",
+        "Observe 0.1 — Fotogrametría Guiada por Semántica y Priors",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -166,99 +498,106 @@ int main(int argc, char* argv[]) {
     }
     SDL_GL_SetSwapInterval(1);
 
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    apply_ableton_studio_theme();
+    load_crisp_windows_fonts();
+
+    ImGuiSdl2Bridge imgui_bridge;
+    if (!imgui_bridge.init(window)) {
+        std::cerr << "Failed to initialize Dear ImGui bridge\n";
+        SDL_GL_DeleteContext(gl_ctx);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+
     OpenGLRenderBackend renderer;
-    observe::app::HudOverlay hud;
 
     bool running = true;
-    bool left_dragging = false;
-    bool right_dragging = false;
-    bool middle_dragging = false;
+    bool vp_orbit_dragging = false;
+    bool vp_pan_dragging = false;
+    ViewportRect center_3d_rect{0, 0, 1, 1};
 
     while (running) {
-        if (state.project.groups.empty()) {
-            break;
+        if (!state.project.groups.empty()) {
+            state.active_group_idx %= state.project.groups.size();
         }
-        state.active_group_idx %= state.project.groups.size();
-        const Group& active_group = state.project.groups[state.active_group_idx];
 
         std::string resolve_err;
-        auto resolved_opt = state.project.resolve_group_scene(active_group.id, &resolve_err);
+        std::optional<ResolvedGroupScene> resolved_opt;
+        if (!state.project.groups.empty()) {
+            resolved_opt = state.project.resolve_group_scene(state.project.groups[state.active_group_idx].id, &resolve_err);
+        }
 
+        // ==================== SDL Events ====================
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
+            imgui_bridge.process_event(ev);
+
             if (ev.type == SDL_QUIT) {
                 running = false;
-            } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                continue;
+            }
+            if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
                 win_w = ev.window.data1;
                 win_h = ev.window.data2;
-            } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
-                if (ev.button.button == SDL_BUTTON_LEFT) left_dragging = true;
-                if (ev.button.button == SDL_BUTTON_RIGHT) right_dragging = true;
-                if (ev.button.button == SDL_BUTTON_MIDDLE) middle_dragging = true;
+                continue;
+            }
+
+            const ImGuiIO& io = ImGui::GetIO();
+            const bool in_3d_rect =
+                state.center_mode == CenterViewMode::Model3D &&
+                !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+                ev.type != SDL_KEYDOWN &&
+                ((ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEWHEEL || ev.type == SDL_MOUSEMOTION)
+                    ? (io.MousePos.x >= static_cast<float>(center_3d_rect.x) &&
+                       io.MousePos.x <= static_cast<float>(center_3d_rect.x + center_3d_rect.width) &&
+                       io.MousePos.y >= static_cast<float>(center_3d_rect.y) &&
+                       io.MousePos.y <= static_cast<float>(center_3d_rect.y + center_3d_rect.height))
+                    : false);
+
+            if (ev.type == SDL_MOUSEBUTTONDOWN && in_3d_rect) {
+                const bool shift_held = (SDL_GetModState() & KMOD_SHIFT) != 0;
+                if (ev.button.button == SDL_BUTTON_MIDDLE || (ev.button.button == SDL_BUTTON_LEFT && shift_held)) {
+                    vp_pan_dragging = true;
+                } else if (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT) {
+                    vp_orbit_dragging = true;
+                }
             } else if (ev.type == SDL_MOUSEBUTTONUP) {
-                if (ev.button.button == SDL_BUTTON_LEFT) left_dragging = false;
-                if (ev.button.button == SDL_BUTTON_RIGHT) right_dragging = false;
-                if (ev.button.button == SDL_BUTTON_MIDDLE) middle_dragging = false;
+                if (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT) vp_orbit_dragging = false;
+                if (ev.button.button == SDL_BUTTON_MIDDLE || ev.button.button == SDL_BUTTON_LEFT) vp_pan_dragging = false;
             } else if (ev.type == SDL_MOUSEMOTION) {
-                const SDL_Keymod mods = SDL_GetModState();
-                const bool shift_held = (mods & KMOD_SHIFT) != 0;
-                if (middle_dragging || (left_dragging && shift_held)) {
+                if (vp_pan_dragging) {
                     state.camera.pan(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
-                } else if (left_dragging || right_dragging) {
+                } else if (vp_orbit_dragging) {
                     state.camera.orbit(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
                 }
-            } else if (ev.type == SDL_MOUSEWHEEL) {
+            } else if (ev.type == SDL_MOUSEWHEEL && in_3d_rect) {
                 state.camera.zoom(static_cast<float>(ev.wheel.y));
-            } else if (ev.type == SDL_KEYDOWN) {
+            } else if (ev.type == SDL_KEYDOWN && !io.WantTextInput &&
+                       !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
                 const SDL_Keycode key = ev.key.keysym.sym;
+                const bool ctrl = (SDL_GetModState() & KMOD_CTRL) != 0;
                 const double step = 0.25;
                 const double rot_step = 5.0;
 
-                if (key == SDLK_ESCAPE) {
-                    running = false;
-                } else if (key == SDLK_TAB) {
-                    state.active_group_idx = (state.active_group_idx + 1) % state.project.groups.size();
-                    state.selected_camera_idx = 0;
-                    state.status_message = "Grupo activo: " + state.project.groups[state.active_group_idx].name;
-                } else if (key >= SDLK_1 && key <= SDLK_9) {
-                    const auto idx = static_cast<std::size_t>(key - SDLK_1);
-                    if (idx < state.project.groups.size()) {
-                        state.active_group_idx = idx;
-                        state.selected_camera_idx = 0;
-                        state.status_message = "Grupo activo: " + state.project.groups[idx].name;
-                    }
+                if (ctrl && key == SDLK_s) {
+                    action_save_project(state, false);
+                } else if (ctrl && key == SDLK_o) {
+                    action_open_project(state);
+                } else if (ctrl && key == SDLK_n) {
+                    state.open_new_project_modal = true;
+                } else if (key == SDLK_r && state.center_mode == CenterViewMode::Model3D) {
+                    state.camera.reset();
+                } else if (key == SDLK_m) {
+                    state.model_only_filter = !state.model_only_filter;
                 } else if (key == SDLK_LEFTBRACKET && resolved_opt && !resolved_opt->cameras.empty()) {
                     state.selected_camera_idx = (state.selected_camera_idx + resolved_opt->cameras.size() - 1) %
                                                 resolved_opt->cameras.size();
                 } else if (key == SDLK_RIGHTBRACKET && resolved_opt && !resolved_opt->cameras.empty()) {
                     state.selected_camera_idx = (state.selected_camera_idx + 1) % resolved_opt->cameras.size();
-                } else if (key == SDLK_p) {
-                    state.show_priors = !state.show_priors;
-                } else if (key == SDLK_c) {
-                    state.show_computed = !state.show_computed;
-                } else if (key == SDLK_v) {
-                    state.show_point_cloud = !state.show_point_cloud;
-                } else if (key == SDLK_f) {
-                    state.show_models = !state.show_models;
-                } else if (key == SDLK_g) {
-                    state.show_grid = !state.show_grid;
-                } else if (key == SDLK_m) {
-                    state.model_only_filter = !state.model_only_filter;
-                    state.status_message = state.model_only_filter
-                        ? "Filtro modelo ON: ocultando Intermitentes, Dinamicos, Personas y Cielo"
-                        : "Filtro modelo OFF: mostrando todas las clases del entorno";
-                } else if (key == SDLK_r) {
-                    state.camera.reset();
-                    state.status_message = "Camara restablecida";
-                } else if (key == SDLK_s && (SDL_GetModState() & KMOD_CTRL)) {
-                    std::string err;
-                    if (save_project_file(state.project, "observe_workspace.observe.json", &err)) {
-                        state.status_message = "Guardado en observe_workspace.observe.json";
-                    } else {
-                        state.status_message = "Error al guardar: " + err;
-                    }
-                } else if (resolved_opt) {
-                    // Manual 3D repositioning of selected photo's prior pose
+                } else if (state.center_mode == CenterViewMode::Model3D && resolved_opt) {
                     if (key == SDLK_w) move_selected_prior(state, *resolved_opt, {0.0, 0.0, -step}, 0.0, 0.0);
                     else if (key == SDLK_s) move_selected_prior(state, *resolved_opt, {0.0, 0.0, step}, 0.0, 0.0);
                     else if (key == SDLK_a) move_selected_prior(state, *resolved_opt, {-step, 0.0, 0.0}, 0.0, 0.0);
@@ -273,209 +612,808 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Re-resolve after input mutations
-        resolved_opt = state.project.resolve_group_scene(state.project.groups[state.active_group_idx].id, &resolve_err);
+        // Re-resolve active group after input updates
+        if (!state.project.groups.empty()) {
+            state.active_group_idx %= state.project.groups.size();
+            resolved_opt = state.project.resolve_group_scene(state.project.groups[state.active_group_idx].id, &resolve_err);
+            if (resolved_opt && !resolved_opt->cameras.empty()) {
+                state.selected_camera_idx %= resolved_opt->cameras.size();
+            } else {
+                state.selected_camera_idx = 0;
+            }
+        }
 
+        Photo* selected_photo = nullptr;
+        std::string selected_photo_group_id;
+        if (resolved_opt && !resolved_opt->cameras.empty()) {
+            const auto& cam = resolved_opt->cameras[state.selected_camera_idx];
+            selected_photo = state.project.find_photo(cam.photo_id);
+            selected_photo_group_id = cam.source_group_id;
+        }
+
+        // ==================== Compute Fixed Ableton-Style Tiled Geometry ====================
         int draw_w = win_w;
         int draw_h = win_h;
         SDL_GL_GetDrawableSize(window, &draw_w, &draw_h);
-        const float aspect = (draw_h > 0) ? (static_cast<float>(draw_w) / static_cast<float>(draw_h)) : 16.0f / 9.0f;
+        SDL_GetWindowSize(window, &win_w, &win_h);
 
-        renderer.begin_frame(draw_w, draw_h, {0.08f, 0.10f, 0.14f, 1.0f});
-        renderer.set_camera(state.camera.view_matrix(), state.camera.projection_matrix(aspect));
+        const float W = static_cast<float>(std::max(640, win_w));
+        const float H = static_cast<float>(std::max(420, win_h));
+        const float scale_x = static_cast<float>(draw_w) / W;
+        const float scale_y = static_cast<float>(draw_h) / H;
 
-        if (state.show_grid) {
-            renderer.draw_grid(12.0f, 1.0f, {0.20f, 0.24f, 0.30f});
-            renderer.draw_axes(glm::mat4(1.0f), 1.4f);
-        }
+        // ==================== Begin Dear ImGui Frame ====================
+        imgui_bridge.new_frame(window);
 
-        std::size_t rendered_points = 0;
-        if (resolved_opt) {
-            const auto& scene = *resolved_opt;
+        float menu_h = 26.0f;
+        if (ImGui::BeginMainMenuBar()) {
+            menu_h = ImGui::GetWindowSize().y;
 
-            // 1. Environment Geometry Point Cloud
-            if (state.show_point_cloud) {
-                std::vector<RenderPoint> gpu_points;
-                gpu_points.reserve(scene.environment_points.size());
-
-                for (const auto& pt : scene.environment_points) {
-                    if (state.model_only_filter) {
-                        const auto pol = state.project.effective_policy(pt.source_group_id, pt.semantic_class);
-                        if (!pol.include_in_mesh) continue;
-                    }
-                    gpu_points.push_back({glm::vec3(pt.position), pt.color});
+            if (ImGui::BeginMenu("Archivo")) {
+                if (ImGui::MenuItem("Nuevo proyecto...", "Ctrl+N")) {
+                    state.open_new_project_modal = true;
                 }
-                rendered_points = gpu_points.size();
-                renderer.draw_point_cloud(gpu_points, 4.5f);
+                if (ImGui::MenuItem("Abrir proyecto (.observe.json)...", "Ctrl+O")) {
+                    action_open_project(state);
+                }
+                if (ImGui::MenuItem("Guardar proyecto", "Ctrl+S")) {
+                    action_save_project(state, false);
+                }
+                if (ImGui::MenuItem("Guardar proyecto como...")) {
+                    action_save_project(state, true);
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Añadir fotos al grupo activo...")) {
+                    action_add_photos(state);
+                }
+                if (ImGui::MenuItem("Importar modelo 3D (.obj/.ply/.gltf/.fbx)...")) {
+                    action_import_model(state);
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Cargar proyecto Demo (Plaza del Reloj)")) {
+                    state.project = create_demo_project();
+                    state.current_project_path.clear();
+                    state.active_group_idx = state.project.groups.size() - 1;
+                    state.selected_camera_idx = 0;
+                    state.tex_cache.clear();
+                    state.camera.reset();
+                    state.log("Proyecto Demo recargado.");
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Salir", "Alt+F4")) {
+                    running = false;
+                }
+                ImGui::EndMenu();
             }
 
-            // 2. Preview Models (Static main + Isolated InstanceId submeshes)
-            if (state.show_models) {
+            if (ImGui::BeginMenu("Grupos")) {
+                if (ImGui::MenuItem("Nuevo grupo atómico...")) {
+                    state.open_new_group_modal = true;
+                }
+                if (ImGui::MenuItem("Fusionar grupos (no destructivo)...")) {
+                    state.merge_selection.assign(state.project.groups.size(), false);
+                    if (state.project.groups.size() >= 2) {
+                        state.merge_selection[0] = true;
+                        state.merge_selection[1] = true;
+                    }
+                    state.open_merge_modal = true;
+                }
+                ImGui::EndMenu();
+            }
+
+            if (ImGui::BeginMenu("Vista")) {
+                if (ImGui::MenuItem("Modelo 3D y Entorno", nullptr, state.center_mode == CenterViewMode::Model3D)) {
+                    state.center_mode = CenterViewMode::Model3D;
+                }
+                if (ImGui::MenuItem("Capas de la Foto (2D)", nullptr, state.center_mode == CenterViewMode::PhotoLayers2D)) {
+                    state.center_mode = CenterViewMode::PhotoLayers2D;
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Restablecer cámara 3D", "R")) {
+                    state.camera.reset();
+                }
+                if (ImGui::MenuItem("Restablecer proporciones de paneles")) {
+                    state.layout = LayoutMetrics{};
+                }
+                ImGui::EndMenu();
+            }
+
+            if (ImGui::BeginMenu("Pipeline")) {
+                if (ImGui::MenuItem("Validar semántica y priors del grupo")) {
+                    action_run_validation_pipeline(state);
+                }
+                ImGui::EndMenu();
+            }
+
+            // Quick right-aligned action buttons in the menu bar
+            ImGui::Separator();
+            ImGui::TextDisabled("%s", state.project.name.c_str());
+
+            const float quick_w = 345.0f;
+            if (ImGui::GetContentRegionAvail().x > quick_w) {
+                ImGui::SetCursorPosX(ImGui::GetWindowWidth() - quick_w);
+                if (ImGui::SmallButton("+ Nuevo")) state.open_new_project_modal = true;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+ Fotos")) action_add_photos(state);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+ Modelo 3D")) action_import_model(state);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Guardar")) action_save_project(state, false);
+            }
+
+            ImGui::EndMainMenuBar();
+        }
+
+        // Clamp splitter layout cleanly on window resize
+        const float sp = state.layout.splitter_thickness;
+        state.layout.left_width = std::clamp(state.layout.left_width, 200.0f, std::max(220.0f, W * 0.36f));
+        state.layout.right_width = std::clamp(state.layout.right_width, 250.0f, std::max(270.0f, W * 0.40f));
+        state.layout.bottom_height = std::clamp(state.layout.bottom_height, 110.0f, std::max(130.0f, (H - menu_h) * 0.45f));
+
+        const float main_y = menu_h;
+        const float main_h = std::max(180.0f, H - menu_h - state.layout.bottom_height - sp);
+        const float center_x = state.layout.left_width + sp;
+        const float center_w = std::max(220.0f, W - state.layout.left_width - state.layout.right_width - 2.0f * sp);
+        const float right_x = center_x + center_w + sp;
+        const float bottom_y = main_y + main_h + sp;
+
+        const ImGuiWindowFlags fixed_pane_flags =
+            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+            ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus;
+
+        // ==================== 1. LEFT FIXED PANE: GROUPS & PHOTOS ====================
+        ImGui::SetNextWindowPos(ImVec2(0.0f, main_y));
+        ImGui::SetNextWindowSize(ImVec2(state.layout.left_width, main_h));
+        if (ImGui::Begin("##LeftPane", nullptr, fixed_pane_flags)) {
+            ImGui::TextColored(ImVec4(0.95f, 0.68f, 0.24f, 1.0f), "PROYECTO Y GRUPOS");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+ Grupo")) state.open_new_group_modal = true;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Fusionar")) {
+                state.merge_selection.assign(state.project.groups.size(), false);
+                if (state.project.groups.size() >= 2) {
+                    state.merge_selection[0] = true;
+                    state.merge_selection[1] = true;
+                }
+                state.open_merge_modal = true;
+            }
+            ImGui::Separator();
+
+            const float groups_h = std::max(120.0f, main_h * 0.40f);
+            if (ImGui::BeginChild("##GroupsList", ImVec2(0.0f, groups_h), false)) {
+                for (std::size_t i = 0; i < state.project.groups.size(); ++i) {
+                    const auto& g = state.project.groups[i];
+                    const bool selected = (i == state.active_group_idx);
+
+                    ImGui::PushID(static_cast<int>(i));
+                    const ImVec4 dot_col(g.accent_color.r, g.accent_color.g, g.accent_color.b, 1.0f);
+                    ImGui::TextColored(dot_col, g.kind == GroupKind::Merged ? "[M]" : "[A]");
+                    ImGui::SameLine();
+
+                    std::string label = g.name;
+                    if (g.dirty) label += " *";
+                    if (ImGui::Selectable(label.c_str(), selected)) {
+                        state.active_group_idx = i;
+                        state.selected_camera_idx = 0;
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.38f, 0.80f, 0.98f, 1.0f), "FOTOS DEL GRUPO (%zu)",
+                               resolved_opt ? resolved_opt->cameras.size() : 0);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+ Añadir")) {
+                action_add_photos(state);
+            }
+            ImGui::Separator();
+
+            if (ImGui::BeginChild("##PhotosList", ImVec2(0.0f, 0.0f), false)) {
+                if (resolved_opt) {
+                    for (std::size_t i = 0; i < resolved_opt->cameras.size(); ++i) {
+                        const auto& cam = resolved_opt->cameras[i];
+                        const bool is_sel = (i == state.selected_camera_idx);
+                        ImGui::PushID(static_cast<int>(i));
+                        std::string row = cam.photo_name + "  (" + std::to_string(cam.region_count) + " capas)";
+                        if (ImGui::Selectable(row.c_str(), is_sel, ImGuiSelectableFlags_AllowDoubleClick)) {
+                            state.selected_camera_idx = i;
+                            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                                state.center_mode = CenterViewMode::PhotoLayers2D;
+                            }
+                        }
+                        ImGui::PopID();
+                    }
+                }
+            }
+            ImGui::EndChild();
+        }
+        ImGui::End();
+
+        // ==================== 2. CENTER FIXED PANE: MODELO 3D <-> CAPAS DE FOTO 2D ====================
+        const float center_header_h = 64.0f;
+        ImGui::SetNextWindowPos(ImVec2(center_x, main_y));
+        ImGui::SetNextWindowSize(ImVec2(center_w,
+            state.center_mode == CenterViewMode::Model3D ? center_header_h : main_h));
+        if (ImGui::Begin("##CenterPane", nullptr, fixed_pane_flags | ImGuiWindowFlags_NoScrollbar)) {
+            // Mode Switcher Bar (Modelo 3D <-> Capas de la Foto 2D)
+            const bool is_3d = (state.center_mode == CenterViewMode::Model3D);
+            ImGui::PushStyleColor(ImGuiCol_Button, is_3d ? ImVec4(0.86f, 0.54f, 0.16f, 1.0f) : ImVec4(0.20f, 0.22f, 0.26f, 1.0f));
+            if (ImGui::Button("  Modelo 3D y Entorno  ")) {
+                state.center_mode = CenterViewMode::Model3D;
+            }
+            ImGui::PopStyleColor();
+
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, !is_3d ? ImVec4(0.22f, 0.62f, 0.86f, 1.0f) : ImVec4(0.20f, 0.22f, 0.26f, 1.0f));
+            if (ImGui::Button("  Capas de la Foto (2D)  ")) {
+                state.center_mode = CenterViewMode::PhotoLayers2D;
+            }
+            ImGui::PopStyleColor();
+
+            ImGui::SameLine();
+            ImGui::TextDisabled("|  Grupo: %s", state.project.groups.empty() ? "-" : state.project.groups[state.active_group_idx].name.c_str());
+
+            if (is_3d) {
+                // Quick 3D display toggles inside the header strip (never overlapping the 3D scene!)
+                ImGui::Checkbox("Priors", &state.show_priors); ImGui::SameLine();
+                ImGui::Checkbox("Calculadas", &state.show_computed); ImGui::SameLine();
+                ImGui::Checkbox("Puntos", &state.show_point_cloud); ImGui::SameLine();
+                ImGui::Checkbox("Sólido", &state.show_models_solid); ImGui::SameLine();
+                ImGui::Checkbox("Malla", &state.show_models_wireframe); ImGui::SameLine();
+                ImGui::Checkbox("Rejilla", &state.show_grid); ImGui::SameLine();
+
+                ImGui::PushStyleColor(ImGuiCol_Button, state.model_only_filter
+                    ? ImVec4(0.86f, 0.45f, 0.14f, 1.0f) : ImVec4(0.20f, 0.22f, 0.26f, 1.0f));
+                if (ImGui::SmallButton(state.model_only_filter ? "Solo Modelo: ON" : "Solo Modelo: OFF")) {
+                    state.model_only_filter = !state.model_only_filter;
+                }
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::Separator();
+                if (draw_photo_layer_editor(state.project, selected_photo, state.tex_cache,
+                                            state.project.root_directory, state.layer_editor, state.status_message)) {
+                    if (!selected_photo_group_id.empty()) {
+                        state.project.mark_dependents_dirty(selected_photo_group_id);
+                    }
+                    state.log(state.status_message);
+                }
+            }
+        }
+        ImGui::End();
+
+        // Exact 3D viewport pixel rect strictly below the center header bar
+        center_3d_rect.x = static_cast<int>(center_x);
+        center_3d_rect.y = static_cast<int>(main_y + center_header_h);
+        center_3d_rect.width = std::max(1, static_cast<int>(center_w));
+        center_3d_rect.height = std::max(1, static_cast<int>(main_h - center_header_h));
+
+        // ==================== 3. RIGHT FIXED PANE: INSPECTOR ====================
+        ImGui::SetNextWindowPos(ImVec2(right_x, main_y));
+        ImGui::SetNextWindowSize(ImVec2(state.layout.right_width, main_h));
+        if (ImGui::Begin("##RightInspector", nullptr, fixed_pane_flags)) {
+            ImGui::TextColored(ImVec4(0.95f, 0.68f, 0.24f, 1.0f), "INSPECTOR");
+            ImGui::Separator();
+
+            if (ImGui::BeginTabBar("##InspectorTabs")) {
+                // ---- Tab 1: Pose & Group Merge Transform ----
+                if (ImGui::BeginTabItem("Pose")) {
+                    if (selected_photo) {
+                        ImGui::Text("Foto: %s", selected_photo->name.c_str());
+                        ImGui::TextDisabled("Sesión: %s  (%dx%d)", selected_photo->capture_session_id.c_str(),
+                                            selected_photo->width, selected_photo->height);
+                        ImGui::Separator();
+
+                        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "Pose Previa (Prior)");
+                        if (!selected_photo->prior_pose.has_value()) {
+                            if (ImGui::Button("Crear Prior Manual")) {
+                                selected_photo->set_prior_pose_safe(
+                                    CameraPose::look_at({0.0, 1.7, 5.0}, {0.0, 1.2, 0.0}, Provenance::Manual, 0.8));
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+                        } else {
+                            auto& p = *selected_photo->prior_pose;
+                            ImGui::TextDisabled("Origen: %s", std::string(to_string(p.provenance)).c_str());
+
+                            float pos[3] = {static_cast<float>(p.position.x),
+                                            static_cast<float>(p.position.y),
+                                            static_cast<float>(p.position.z)};
+                            if (ImGui::DragFloat3("Posición (m)", pos, 0.05f)) {
+                                p.position = {pos[0], pos[1], pos[2]};
+                                p.provenance = Provenance::Manual;
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+
+                            if (ImGui::SmallButton("Yaw -10°")) {
+                                p.orientation = glm::normalize(glm::angleAxis(glm::radians(10.0), glm::dvec3(0, 1, 0)) * p.orientation);
+                                p.provenance = Provenance::Manual;
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Yaw +10°")) {
+                                p.orientation = glm::normalize(glm::angleAxis(glm::radians(-10.0), glm::dvec3(0, 1, 0)) * p.orientation);
+                                p.provenance = Provenance::Manual;
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Mirar origen")) {
+                                p = CameraPose::look_at(p.position, {0.0, 1.3, 0.0}, Provenance::Manual, p.confidence);
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+
+                            float sigma_pos = static_cast<float>(p.position_sigma_m);
+                            if (ImGui::SliderFloat("Sigma pos (m)", &sigma_pos, 0.05f, 5.0f)) {
+                                p.position_sigma_m = sigma_pos;
+                            }
+                            float conf = static_cast<float>(p.confidence);
+                            if (ImGui::SliderFloat("Confianza", &conf, 0.0f, 1.0f)) {
+                                p.confidence = conf;
+                            }
+                            ImGui::TextDisabled("Atajos 3D: W/A/S/D/Q/E mover, J/L/I/K rotar");
+                        }
+
+                        ImGui::Separator();
+                        ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.50f, 1.0f), "Pose Calculada (SfM)");
+                        if (selected_photo->computed_pose.has_value()) {
+                            const auto& cp = *selected_photo->computed_pose;
+                            ImGui::Text("Pos: (%.2f, %.2f, %.2f)", cp.position.x, cp.position.y, cp.position.z);
+                            ImGui::Text("Error reproyección: %.2f px", cp.reprojection_error_px);
+                            if (ImGui::SmallButton("Copiar Calculada -> Prior")) {
+                                CameraPose copied = cp;
+                                copied.provenance = Provenance::Manual;
+                                selected_photo->set_prior_pose_safe(copied);
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+                        } else {
+                            ImGui::TextDisabled("Pendiente de cálculo SfM");
+                        }
+                    } else {
+                        ImGui::TextDisabled("Selecciona una foto para inspeccionar su pose.");
+                    }
+
+                    // Non-destructive child transforms if active group is Merged
+                    if (!state.project.groups.empty() && state.project.groups[state.active_group_idx].kind == GroupKind::Merged) {
+                        Group& merged = state.project.groups[state.active_group_idx];
+                        ImGui::Separator();
+                        ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.65f, 1.0f), "Alineación Fusión No Destructiva");
+                        for (std::size_t ci = 0; ci < merged.merged_children.size(); ++ci) {
+                            auto& ch = merged.merged_children[ci];
+                            const Group* cg = state.project.find_group(ch.child_group_id);
+                            ImGui::PushID(static_cast<int>(ci));
+                            ImGui::Text("%s", cg ? cg->name.c_str() : ch.child_group_id.c_str());
+                            float t[3] = {static_cast<float>(ch.transform.position.x),
+                                          static_cast<float>(ch.transform.position.y),
+                                          static_cast<float>(ch.transform.position.z)};
+                            if (ImGui::DragFloat3("Offset (m)", t, 0.05f)) {
+                                ch.transform.position = {t[0], t[1], t[2]};
+                                ch.provenance = Provenance::Manual;
+                            }
+                            float sc = static_cast<float>(ch.transform.scale.x);
+                            if (ImGui::DragFloat("Escala", &sc, 0.01f, 0.1f, 10.0f)) {
+                                ch.transform.scale = {sc, sc, sc};
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                // ---- Tab 2: Photo Semantic Regions & InstanceId Catalog ----
+                if (ImGui::BeginTabItem("Capas")) {
+                    if (ImGui::Button("Abrir Editor 2D de Capas")) {
+                        state.center_mode = CenterViewMode::PhotoLayers2D;
+                    }
+                    ImGui::Separator();
+
+                    if (selected_photo) {
+                        ImGui::Text("Regiones en %s (%zu)", selected_photo->name.c_str(), selected_photo->regions.size());
+                        int erase_idx = -1;
+                        for (std::size_t r = 0; r < selected_photo->regions.size(); ++r) {
+                            auto& reg = selected_photo->regions[r];
+                            ImGui::PushID(static_cast<int>(r));
+                            const glm::vec3 c = default_color_for(reg.semantic_class);
+                            ImGui::TextColored(ImVec4(c.r, c.g, c.b, 1.0f), "■");
+                            ImGui::SameLine();
+                            std::string title = semantic_label_es(reg.semantic_class);
+                            if (!reg.instance_id.empty()) title += " #" + reg.instance_id;
+                            if (ImGui::Selectable(title.c_str(), state.layer_editor.selected_region_idx == static_cast<int>(r),
+                                                  0, ImVec2(ImGui::GetContentRegionAvail().x - 32.0f, 0.0f))) {
+                                state.layer_editor.selected_region_idx = static_cast<int>(r);
+                                state.center_mode = CenterViewMode::PhotoLayers2D;
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("X")) {
+                                erase_idx = static_cast<int>(r);
+                            }
+                            ImGui::PopID();
+                        }
+                        if (erase_idx >= 0) {
+                            selected_photo->regions.erase(selected_photo->regions.begin() + erase_idx);
+                            state.project.mark_dependents_dirty(selected_photo_group_id);
+                        }
+                    }
+
+                    ImGui::Separator();
+                    ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.22f, 1.0f), "Catálogo de Objetos con ID");
+                    for (const auto& inst : state.project.instances) {
+                        const auto photos_with = state.project.find_photos_with_instance(inst.id);
+                        ImGui::BulletText("%s (%s) — %zu fotos", inst.id.c_str(), inst.label.c_str(), photos_with.size());
+                    }
+                    ImGui::InputTextWithHint("##newid", "ID (ej. estatua-02)", state.new_instance_id_buf, sizeof(state.new_instance_id_buf));
+                    ImGui::InputTextWithHint("##newlbl", "Nombre visible", state.new_instance_label_buf, sizeof(state.new_instance_label_buf));
+                    if (ImGui::SmallButton("+ Registrar ID") && std::strlen(state.new_instance_id_buf) > 0) {
+                        if (!state.project.find_instance(state.new_instance_id_buf)) {
+                            state.project.instances.push_back({
+                                state.new_instance_id_buf,
+                                std::strlen(state.new_instance_label_buf) > 0 ? state.new_instance_label_buf : state.new_instance_id_buf,
+                                SemanticClass::Identified,
+                                default_color_for(SemanticClass::Identified),
+                                ""});
+                            state.log(std::string("ID registrado: ") + state.new_instance_id_buf);
+                            state.new_instance_id_buf[0] = '\0';
+                            state.new_instance_label_buf[0] = '\0';
+                        }
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                // ---- Tab 3: Models & Textures ----
+                if (ImGui::BeginTabItem("Modelos")) {
+                    if (ImGui::Button("+ Importar Modelo 3D (.obj/.ply/.gltf/.fbx)")) {
+                        action_import_model(state);
+                    }
+                    ImGui::Separator();
+                    if (resolved_opt) {
+                        ImGui::Text("Modelos visibles (%zu)", resolved_opt->models.size());
+                        for (const auto& m : resolved_opt->models) {
+                            ImGui::BulletText("%s", m.asset.name.c_str());
+                            ImGui::TextDisabled("   Capa: %s | %zu verts, %zu tris",
+                                                std::string(to_string(m.asset.layer)).c_str(),
+                                                m.asset.preview.vertices.size(),
+                                                m.asset.preview.indices.size() / 3);
+                            if (!m.asset.instance_id.empty()) {
+                                ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.22f, 1.0f), "   InstanceId: %s",
+                                                   m.asset.instance_id.c_str());
+                            }
+                        }
+                    }
+                    if (!state.project.groups.empty()) {
+                        const auto& grp = state.project.groups[state.active_group_idx];
+                        ImGui::Separator();
+                        ImGui::Text("Texturas del grupo (%zu)", grp.textures.size());
+                        for (const auto& tx : grp.textures) {
+                            ImGui::BulletText("%s", tx.name.c_str());
+                            ImGui::TextDisabled("   %s", tx.albedo_path.c_str());
+                        }
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                // ---- Tab 4: Semantic Policy Matrix ----
+                if (ImGui::BeginTabItem("Políticas")) {
+                    ImGui::TextDisabled("Reglas globales de cálculo y modelo:");
+                    ImGui::Separator();
+                    for (std::size_t i = 0; i < kSemanticClassCount; ++i) {
+                        const auto cls = static_cast<SemanticClass>(i);
+                        auto& pol = state.project.policy_matrix.policy_for(cls);
+                        const glm::vec3 c = default_color_for(cls);
+                        ImGui::PushID(static_cast<int>(i));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(c.r, c.g, c.b, 1.0f));
+                        const bool open = ImGui::TreeNode(semantic_label_es(cls));
+                        ImGui::PopStyleColor();
+                        if (open) {
+                            ImGui::Checkbox("Incluir en malla 3D", &pol.include_in_mesh);
+                            ImGui::Checkbox("Incluir en texturas", &pol.include_in_texture);
+                            ImGui::Checkbox("Capa separada (malla)", &pol.separate_mesh_layer);
+                            ImGui::Checkbox("Restringir por prior", &pol.requires_prior_gating);
+                            float w = static_cast<float>(pol.sfm_weight);
+                            if (ImGui::SliderFloat("Peso SfM", &w, 0.0f, 2.0f, "%.2f")) {
+                                pol.sfm_weight = w;
+                            }
+                            ImGui::TextDisabled("Intra: %s | Inter: %s",
+                                                std::string(to_string(pol.sfm_intra_group)).c_str(),
+                                                std::string(to_string(pol.sfm_inter_group)).c_str());
+                            ImGui::TreePop();
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                ImGui::EndTabBar();
+            }
+        }
+        ImGui::End();
+
+        // ==================== 4. BOTTOM FIXED PANE: PHOTO STRIP & CONSOLE (ABLETON STYLE) ====================
+        ImGui::SetNextWindowPos(ImVec2(0.0f, bottom_y));
+        ImGui::SetNextWindowSize(ImVec2(W, state.layout.bottom_height));
+        if (ImGui::Begin("##BottomPane", nullptr, fixed_pane_flags | ImGuiWindowFlags_NoScrollbar)) {
+            // Header strip with tabs + status message
+            ImGui::PushStyleColor(ImGuiCol_Button, state.bottom_tab == 0 ? ImVec4(0.86f, 0.54f, 0.16f, 1.0f) : ImVec4(0.20f, 0.22f, 0.26f, 1.0f));
+            if (ImGui::SmallButton("Tira de Fotos")) state.bottom_tab = 0;
+            ImGui::PopStyleColor();
+
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, state.bottom_tab == 1 ? ImVec4(0.86f, 0.54f, 0.16f, 1.0f) : ImVec4(0.20f, 0.22f, 0.26f, 1.0f));
+            if (ImGui::SmallButton("Consola / Pipeline")) state.bottom_tab = 1;
+            ImGui::PopStyleColor();
+
+            ImGui::SameLine();
+            ImGui::TextDisabled("|  %s", state.status_message.c_str());
+            ImGui::Separator();
+
+            if (state.bottom_tab == 0) {
+                if (ImGui::BeginChild("##PhotoStrip", ImVec2(0.0f, 0.0f), false, ImGuiWindowFlags_HorizontalScrollbar)) {
+                    if (resolved_opt && !resolved_opt->cameras.empty()) {
+                        const float card_w = 132.0f;
+                        const float card_h = std::max(72.0f, ImGui::GetContentRegionAvail().y - 6.0f);
+                        const float thumb_h = std::max(44.0f, card_h - 34.0f);
+
+                        for (std::size_t i = 0; i < resolved_opt->cameras.size(); ++i) {
+                            if (i > 0) ImGui::SameLine();
+                            const auto& cam = resolved_opt->cameras[i];
+                            const bool is_sel = (i == state.selected_camera_idx);
+                            const Photo* ph = state.project.find_photo(cam.photo_id);
+
+                            ImGui::PushID(static_cast<int>(i));
+                            ImGui::PushStyleColor(ImGuiCol_ChildBg, is_sel ? ImVec4(0.24f, 0.22f, 0.16f, 1.0f) : ImVec4(0.15f, 0.16f, 0.19f, 1.0f));
+                            ImGui::PushStyleColor(ImGuiCol_Border, is_sel ? ImVec4(0.95f, 0.68f, 0.22f, 1.0f) : ImVec4(0.25f, 0.28f, 0.33f, 1.0f));
+
+                            if (ImGui::BeginChild("##card", ImVec2(card_w, card_h), true, ImGuiWindowFlags_NoScrollbar)) {
+                                if (ph) {
+                                    const auto& tex = state.tex_cache.get_or_load(*ph, state.project.root_directory);
+                                    if (tex.gl_id != 0) {
+                                        if (ImGui::ImageButton("##thumb",
+                                                               static_cast<ImTextureID>(static_cast<uintptr_t>(tex.gl_id)),
+                                                               ImVec2(card_w - 22.0f, thumb_h - 6.0f))) {
+                                            state.selected_camera_idx = i;
+                                        }
+                                        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                                            state.selected_camera_idx = i;
+                                            state.center_mode = CenterViewMode::PhotoLayers2D;
+                                        }
+                                    }
+                                }
+                                ImGui::TextUnformatted(cam.photo_name.c_str());
+                            }
+                            ImGui::EndChild();
+                            ImGui::PopStyleColor(2);
+                            ImGui::PopID();
+                        }
+                    } else {
+                        ImGui::TextDisabled("Sin fotos en este grupo. Pulsa '+ Fotos' en el menú superior para importar.");
+                    }
+                }
+                ImGui::EndChild();
+            } else {
+                if (ImGui::BeginChild("##ConsoleLogs", ImVec2(0.0f, 0.0f), false)) {
+                    for (const auto& line : state.console_logs) {
+                        ImGui::TextUnformatted(line.c_str());
+                    }
+                    if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) {
+                        ImGui::SetScrollHereY(1.0f);
+                    }
+                }
+                ImGui::EndChild();
+            }
+        }
+        ImGui::End();
+
+        // ==================== 5. FIXED DRAGGABLE SPLITTERS ====================
+        draw_vertical_splitter("##SplitLeft", state.layout.left_width, main_y, main_h, sp,
+                               state.layout.left_width, 200.0f, W * 0.36f, false);
+        draw_vertical_splitter("##SplitRight", center_x + center_w, main_y, main_h, sp,
+                               state.layout.right_width, 250.0f, W * 0.40f, true);
+        draw_horizontal_splitter("##SplitBottom", 0.0f, main_y + main_h, W, sp,
+                                 state.layout.bottom_height, 110.0f, (H - menu_h) * 0.45f);
+
+        // ==================== 6. MODAL POPUPS ====================
+        if (state.open_new_project_modal) {
+            ImGui::OpenPopup("Crear Nuevo Proyecto");
+            state.open_new_project_modal = false;
+        }
+        if (ImGui::BeginPopupModal("Crear Nuevo Proyecto", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::InputText("Nombre del proyecto", state.new_project_name, sizeof(state.new_project_name));
+            ImGui::Checkbox("Iniciar con escena demo (Plaza del Reloj)", &state.new_project_use_demo);
+            ImGui::Separator();
+            if (ImGui::Button("Crear", ImVec2(110.0f, 0.0f))) {
+                if (state.new_project_use_demo) {
+                    state.project = create_demo_project();
+                    state.project.name = state.new_project_name;
+                    state.active_group_idx = state.project.groups.size() - 1;
+                } else {
+                    state.project = Project{};
+                    state.project.id = "proj-custom";
+                    state.project.name = state.new_project_name;
+                    Group g;
+                    g.id = "grp-01";
+                    g.name = "Grupo 1";
+                    g.kind = GroupKind::Atomic;
+                    state.project.groups.push_back(std::move(g));
+                    state.active_group_idx = 0;
+                }
+                state.current_project_path.clear();
+                state.selected_camera_idx = 0;
+                state.tex_cache.clear();
+                state.camera.reset();
+                state.log(std::string("Nuevo proyecto creado: ") + state.project.name);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancelar", ImVec2(110.0f, 0.0f))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        if (state.open_new_group_modal) {
+            ImGui::OpenPopup("Nuevo Grupo Atómico");
+            state.open_new_group_modal = false;
+        }
+        if (ImGui::BeginPopupModal("Nuevo Grupo Atómico", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::InputText("Nombre del grupo", state.new_group_name, sizeof(state.new_group_name));
+            ImGui::Separator();
+            if (ImGui::Button("Crear Grupo", ImVec2(120.0f, 0.0f))) {
+                Group g;
+                g.id = "grp-" + std::to_string(state.project.groups.size() + 1);
+                g.name = state.new_group_name;
+                g.kind = GroupKind::Atomic;
+                g.accent_color = {0.35f, 0.78f, 0.96f};
+                state.project.groups.push_back(std::move(g));
+                state.active_group_idx = state.project.groups.size() - 1;
+                state.selected_camera_idx = 0;
+                state.log("Grupo creado: " + state.project.groups.back().name);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancelar", ImVec2(110.0f, 0.0f))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        if (state.open_merge_modal) {
+            ImGui::OpenPopup("Fusionar Grupos (No Destructivo)");
+            state.open_merge_modal = false;
+        }
+        if (ImGui::BeginPopupModal("Fusionar Grupos (No Destructivo)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::InputText("Nombre de la fusión", state.merge_group_name, sizeof(state.merge_group_name));
+            ImGui::TextDisabled("Selecciona 2 o más grupos (los originales permanecerán intactos):");
+            if (state.merge_selection.size() != state.project.groups.size()) {
+                state.merge_selection.assign(state.project.groups.size(), false);
+            }
+            std::size_t picked_count = 0;
+            for (std::size_t i = 0; i < state.project.groups.size(); ++i) {
+                bool sel = state.merge_selection[i];
+                if (ImGui::Checkbox(state.project.groups[i].name.c_str(), &sel)) {
+                    state.merge_selection[i] = sel;
+                }
+                if (sel) ++picked_count;
+            }
+            ImGui::Separator();
+            if (ImGui::Button("Crear Fusión", ImVec2(120.0f, 0.0f)) && picked_count >= 2) {
+                std::vector<MergedGroupChild> children;
+                for (std::size_t i = 0; i < state.project.groups.size(); ++i) {
+                    if (state.merge_selection[i]) {
+                        children.push_back({state.project.groups[i].id, Transform3D{}, false, Provenance::Manual});
+                    }
+                }
+                std::string err;
+                const std::string new_id = "grp-merged-" + std::to_string(state.project.groups.size() + 1);
+                if (state.project.create_merged_group(new_id, state.merge_group_name, std::move(children), {}, &err)) {
+                    state.active_group_idx = state.project.groups.size() - 1;
+                    state.log("Fusión no destructiva creada: " + state.project.groups.back().name);
+                } else {
+                    state.log("Error en fusión: " + err);
+                }
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancelar", ImVec2(110.0f, 0.0f))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        // ==================== RENDER FRAME ====================
+        ImGui::Render();
+
+        renderer.begin_frame(draw_w, draw_h, {0.10f, 0.11f, 0.13f, 1.0f});
+
+        // Render 3D Scene strictly inside the fixed Center Viewport Rect when in Model3D mode
+        if (state.center_mode == CenterViewMode::Model3D && center_3d_rect.width > 8 && center_3d_rect.height > 8) {
+            const ViewportRect fb_rect{
+                static_cast<int>(std::round(static_cast<float>(center_3d_rect.x) * scale_x)),
+                static_cast<int>(std::round(static_cast<float>(center_3d_rect.y) * scale_y)),
+                std::max(1, static_cast<int>(std::round(static_cast<float>(center_3d_rect.width) * scale_x))),
+                std::max(1, static_cast<int>(std::round(static_cast<float>(center_3d_rect.height) * scale_y)))
+            };
+
+            renderer.begin_viewport(fb_rect, draw_h, {0.07f, 0.09f, 0.12f, 1.0f});
+            const float aspect = static_cast<float>(fb_rect.width) / static_cast<float>(fb_rect.height);
+            renderer.set_camera(state.camera.view_matrix(), state.camera.projection_matrix(aspect));
+
+            if (state.show_grid) {
+                renderer.draw_grid(12.0f, 1.0f, {0.19f, 0.22f, 0.28f});
+                renderer.draw_axes(glm::mat4(1.0f), 1.4f);
+            }
+
+            if (resolved_opt) {
+                const auto& scene = *resolved_opt;
+
+                if (state.show_point_cloud) {
+                    std::vector<RenderPoint> gpu_points;
+                    gpu_points.reserve(scene.environment_points.size());
+                    for (const auto& pt : scene.environment_points) {
+                        if (state.model_only_filter) {
+                            const auto pol = state.project.effective_policy(pt.source_group_id, pt.semantic_class);
+                            if (!pol.include_in_mesh) continue;
+                        }
+                        gpu_points.push_back({glm::vec3(pt.position), pt.color});
+                    }
+                    renderer.draw_point_cloud(gpu_points, 4.5f);
+                }
+
                 for (const auto& m : scene.models) {
-                    const glm::vec3 wire_col = (m.asset.layer == ModelLayer::InstanceSubmesh)
-                        ? glm::vec3(0.98f, 0.84f, 0.22f)
-                        : glm::mix(m.source_group_color, glm::vec3(0.85f), 0.35f);
-                    renderer.draw_mesh_wireframe(m.asset.preview.vertices,
-                                                 m.asset.preview.indices,
-                                                 glm::mat4(m.world_transform.to_matrix()),
-                                                 wire_col);
-                }
-            }
-
-            // 3. Camera Frustums (Prior vs Computed)
-            if (!scene.cameras.empty()) {
-                state.selected_camera_idx %= scene.cameras.size();
-            }
-
-            std::vector<RenderLineVertex> prior_to_computed_links;
-            for (std::size_t i = 0; i < scene.cameras.size(); ++i) {
-                const auto& cam = scene.cameras[i];
-                const bool is_selected = (i == state.selected_camera_idx);
-
-                if (state.show_priors && cam.world_prior_pose.has_value()) {
-                    const glm::vec3 col = is_selected ? glm::vec3(1.0f, 0.90f, 0.22f) : glm::vec3(0.26f, 0.82f, 0.98f);
-                    renderer.draw_camera_frustum(glm::mat4(cam.world_prior_pose->to_world_matrix()),
-                                                 static_cast<float>(cam.fov_y_deg),
-                                                 static_cast<float>(cam.aspect_ratio),
-                                                 is_selected ? 0.65f : 0.48f,
-                                                 col,
-                                                 is_selected);
-                }
-
-                if (state.show_computed && cam.world_computed_pose.has_value()) {
-                    const glm::vec3 col = is_selected ? glm::vec3(0.35f, 1.0f, 0.45f) : glm::vec3(0.24f, 0.80f, 0.42f);
-                    renderer.draw_camera_frustum(glm::mat4(cam.world_computed_pose->to_world_matrix()),
-                                                 static_cast<float>(cam.fov_y_deg),
-                                                 static_cast<float>(cam.aspect_ratio),
-                                                 0.44f,
-                                                 col,
-                                                 false);
-                }
-
-                if (state.show_priors && state.show_computed &&
-                    cam.world_prior_pose.has_value() && cam.world_computed_pose.has_value()) {
-                    const glm::vec3 link_col = is_selected ? glm::vec3(1.0f, 0.85f, 0.25f) : glm::vec3(0.65f, 0.65f, 0.72f);
-                    prior_to_computed_links.push_back({glm::vec3(cam.world_prior_pose->position), link_col});
-                    prior_to_computed_links.push_back({glm::vec3(cam.world_computed_pose->position), link_col});
-                }
-            }
-            renderer.draw_lines(prior_to_computed_links, 1.3f);
-        }
-
-        // ==================== 2D HUD OVERLAY ====================
-        hud.begin(draw_w, draw_h);
-
-        // Top-left panel: Project & Groups
-        const float panel_w = 430.0f;
-        const float groups_h = 115.0f + static_cast<float>(state.project.groups.size()) * 20.0f;
-        hud.draw_panel(14.0f, 14.0f, panel_w, groups_h, {0.06f, 0.08f, 0.11f, 0.84f}, {0.28f, 0.44f, 0.62f, 0.90f});
-        hud.draw_text(26.0f, 24.0f, "OBSERVE 0.1  |  " + state.project.name, {0.95f, 0.97f, 1.0f}, 1.55f);
-
-        const Group& cur_grp = state.project.groups[state.active_group_idx];
-        const std::string kind_label = (cur_grp.kind == GroupKind::Merged)
-            ? (cur_grp.dirty ? "FUSION NO DESTRUCTIVA [DIRTY]" : "FUSION NO DESTRUCTIVA")
-            : "GRUPO ATOMICO";
-        hud.draw_text(26.0f, 48.0f, "Modo: " + kind_label,
-                      cur_grp.kind == GroupKind::Merged ? glm::vec3(0.35f, 0.95f, 0.65f) : glm::vec3(0.45f, 0.82f, 1.0f),
-                      1.35f);
-
-        const std::string stats = "Puntos entorno: " + std::to_string(rendered_points) +
-                                  "  |  Camaras: " + std::to_string(resolved_opt ? resolved_opt->cameras.size() : 0) +
-                                  "  |  IDs compartidos: " + std::to_string(resolved_opt ? resolved_opt->shared_instance_ids.size() : 0);
-        hud.draw_text(26.0f, 70.0f, stats, {0.82f, 0.86f, 0.92f}, 1.25f);
-
-        float gy = 96.0f;
-        for (std::size_t i = 0; i < state.project.groups.size(); ++i) {
-            const auto& g = state.project.groups[i];
-            const bool active = (i == state.active_group_idx);
-            const std::string prefix = active ? "> [" : "  [";
-            const std::string line = prefix + std::to_string(i + 1) + "] " + g.name +
-                                     (g.kind == GroupKind::Merged ? " (Merged)" : " (Atomic)");
-            hud.draw_text(26.0f, gy, line,
-                          active ? glm::vec3(1.0f, 0.90f, 0.30f) : glm::vec3(0.75f, 0.80f, 0.86f),
-                          1.3f);
-            gy += 20.0f;
-        }
-
-        // Bottom-left panel: Selected Photo & Semantic Regions
-        if (resolved_opt && !resolved_opt->cameras.empty()) {
-            const auto& cam = resolved_opt->cameras[state.selected_camera_idx];
-            const Photo* photo = state.project.find_photo(cam.photo_id);
-            const float bh = 162.0f;
-            const float by = static_cast<float>(draw_h) - bh - 46.0f;
-            hud.draw_panel(14.0f, by, 470.0f, bh, {0.06f, 0.08f, 0.11f, 0.84f}, {0.85f, 0.72f, 0.25f, 0.85f});
-            hud.draw_text(26.0f, by + 12.0f,
-                          "FOTO SELECCIONADA [" + std::to_string(state.selected_camera_idx + 1) + "/" +
-                              std::to_string(resolved_opt->cameras.size()) + "]: " + cam.photo_name,
-                          {1.0f, 0.90f, 0.32f}, 1.4f);
-            hud.draw_text(26.0f, by + 34.0f, "Grupo origen: " + cam.source_group_id, {0.78f, 0.84f, 0.92f}, 1.25f);
-
-            if (cam.world_prior_pose.has_value()) {
-                hud.draw_text(26.0f, by + 54.0f,
-                              "Prior (" + std::string(to_string(cam.world_prior_pose->provenance)) + "): " +
-                                  format_vec3(cam.world_prior_pose->position),
-                              {0.35f, 0.86f, 1.0f}, 1.25f);
-            } else {
-                hud.draw_text(26.0f, by + 54.0f, "Prior: (sin definir)", {0.65f, 0.65f, 0.70f}, 1.25f);
-            }
-
-            if (cam.world_computed_pose.has_value()) {
-                std::ostringstream err_ss;
-                err_ss << std::fixed << std::setprecision(2) << cam.world_computed_pose->reprojection_error_px;
-                hud.draw_text(26.0f, by + 74.0f,
-                              "Calculada: " + format_vec3(cam.world_computed_pose->position) +
-                                  "  err=" + err_ss.str() + "px",
-                              {0.35f, 0.92f, 0.50f}, 1.25f);
-            } else {
-                hud.draw_text(26.0f, by + 74.0f, "Calculada: (pendiente de calculo SfM)", {0.95f, 0.60f, 0.30f}, 1.25f);
-            }
-
-            if (photo) {
-                std::string reg_summary = "Regiones (" + std::to_string(photo->regions.size()) + "): ";
-                for (std::size_t r = 0; r < photo->regions.size(); ++r) {
-                    if (r > 0) reg_summary += ", ";
-                    reg_summary += std::string(display_name_es(photo->regions[r].semantic_class));
-                    if (!photo->regions[r].instance_id.empty()) {
-                        reg_summary += "#" + photo->regions[r].instance_id;
+                    const glm::mat4 world_m = glm::mat4(m.world_transform.to_matrix());
+                    const glm::vec3 base_col = (m.asset.layer == ModelLayer::InstanceSubmesh)
+                        ? glm::vec3(0.95f, 0.78f, 0.20f)
+                        : glm::mix(m.source_group_color, glm::vec3(0.75f), 0.45f);
+                    if (state.show_models_solid) {
+                        renderer.draw_mesh_shaded(m.asset.preview.vertices, m.asset.preview.indices, world_m, base_col, 0.32f);
+                    }
+                    if (state.show_models_wireframe) {
+                        renderer.draw_mesh_wireframe(m.asset.preview.vertices, m.asset.preview.indices, world_m, base_col);
                     }
                 }
-                hud.draw_text(26.0f, by + 98.0f, reg_summary, {0.88f, 0.88f, 0.92f}, 1.15f);
+
+                std::vector<RenderLineVertex> links;
+                for (std::size_t i = 0; i < scene.cameras.size(); ++i) {
+                    const auto& cam = scene.cameras[i];
+                    const bool is_sel = (i == state.selected_camera_idx);
+
+                    if (state.show_priors && cam.world_prior_pose.has_value()) {
+                        const glm::vec3 col = is_sel ? glm::vec3(1.0f, 0.88f, 0.22f) : glm::vec3(0.28f, 0.82f, 0.98f);
+                        renderer.draw_camera_frustum(glm::mat4(cam.world_prior_pose->to_world_matrix()),
+                                                     static_cast<float>(cam.fov_y_deg),
+                                                     static_cast<float>(cam.aspect_ratio),
+                                                     is_sel ? 0.65f : 0.48f,
+                                                     col,
+                                                     is_sel);
+                    }
+                    if (state.show_computed && cam.world_computed_pose.has_value()) {
+                        const glm::vec3 col = is_sel ? glm::vec3(0.35f, 1.0f, 0.45f) : glm::vec3(0.24f, 0.80f, 0.42f);
+                        renderer.draw_camera_frustum(glm::mat4(cam.world_computed_pose->to_world_matrix()),
+                                                     static_cast<float>(cam.fov_y_deg),
+                                                     static_cast<float>(cam.aspect_ratio),
+                                                     0.44f,
+                                                     col,
+                                                     false);
+                    }
+                    if (state.show_priors && state.show_computed &&
+                        cam.world_prior_pose.has_value() && cam.world_computed_pose.has_value()) {
+                        const glm::vec3 lc = is_sel ? glm::vec3(1.0f, 0.84f, 0.25f) : glm::vec3(0.60f, 0.63f, 0.70f);
+                        links.push_back({glm::vec3(cam.world_prior_pose->position), lc});
+                        links.push_back({glm::vec3(cam.world_computed_pose->position), lc});
+                    }
+                }
+                renderer.draw_lines(links, 1.3f);
             }
 
-            hud.draw_text(26.0f, by + 124.0f,
-                          "Mover Prior: [W/A/S/D/Q/E]  Rotar: [J/L/I/K]  Cambiar foto: [[ / ]]",
-                          {0.72f, 0.78f, 0.86f}, 1.15f);
+            renderer.end_viewport();
         }
 
-        // Top-right panel: Controls & Semantic Visibility
-        const float rw = 350.0f;
-        const float rx = static_cast<float>(draw_w) - rw - 14.0f;
-        hud.draw_panel(rx, 14.0f, rw, 212.0f, {0.06f, 0.08f, 0.11f, 0.84f}, {0.28f, 0.44f, 0.62f, 0.90f});
-        hud.draw_text(rx + 12.0f, 24.0f, "CONTROLES Y CAPAS", {0.95f, 0.97f, 1.0f}, 1.4f);
-        hud.draw_text(rx + 12.0f, 48.0f, "Raton Izq/Der: Orbitar | Rueda: Zoom", {0.78f, 0.83f, 0.90f}, 1.2f);
-        hud.draw_text(rx + 12.0f, 66.0f, "Raton Medio / Shift+Izq: Pan | [R]: Reset", {0.78f, 0.83f, 0.90f}, 1.2f);
-        hud.draw_text(rx + 12.0f, 88.0f, "[1-3 / Tab] Cambiar grupo", {0.85f, 0.90f, 0.96f}, 1.2f);
-        hud.draw_text(rx + 12.0f, 108.0f, std::string("[P] Priors (Cian): ") + (state.show_priors ? "ON" : "OFF"),
-                      state.show_priors ? glm::vec3(0.35f, 0.86f, 1.0f) : glm::vec3(0.55f, 0.58f, 0.62f), 1.2f);
-        hud.draw_text(rx + 12.0f, 126.0f, std::string("[C] Calculadas (Verde): ") + (state.show_computed ? "ON" : "OFF"),
-                      state.show_computed ? glm::vec3(0.35f, 0.92f, 0.50f) : glm::vec3(0.55f, 0.58f, 0.62f), 1.2f);
-        hud.draw_text(rx + 12.0f, 144.0f, std::string("[V] Entorno puntos: ") + (state.show_point_cloud ? "ON" : "OFF"),
-                      state.show_point_cloud ? glm::vec3(0.90f, 0.92f, 0.96f) : glm::vec3(0.55f, 0.58f, 0.62f), 1.2f);
-        hud.draw_text(rx + 12.0f, 162.0f, std::string("[F] Mallas preview: ") + (state.show_models ? "ON" : "OFF"),
-                      state.show_models ? glm::vec3(0.98f, 0.84f, 0.30f) : glm::vec3(0.55f, 0.58f, 0.62f), 1.2f);
-        hud.draw_text(rx + 12.0f, 180.0f, std::string("[M] Solo modelo limpio: ") + (state.model_only_filter ? "ON" : "OFF"),
-                      state.model_only_filter ? glm::vec3(0.98f, 0.60f, 0.22f) : glm::vec3(0.75f, 0.80f, 0.86f), 1.2f);
-        hud.draw_text(rx + 12.0f, 198.0f, "[Ctrl+S] Guardar .observe.json", {0.78f, 0.83f, 0.90f}, 1.2f);
-
-        // Bottom status bar
-        hud.draw_panel(14.0f, static_cast<float>(draw_h) - 34.0f, static_cast<float>(draw_w) - 28.0f, 24.0f,
-                       {0.05f, 0.07f, 0.10f, 0.88f}, {0.24f, 0.36f, 0.50f, 0.70f});
-        hud.draw_text(24.0f, static_cast<float>(draw_h) - 27.0f, state.status_message, {0.88f, 0.94f, 1.0f}, 1.25f);
-
-        hud.end();
+        // Render crisp Dear ImGui tiled panels over the full window
+        ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
         renderer.end_frame();
         SDL_GL_SwapWindow(window);
     }
+
+    state.tex_cache.clear();
+    imgui_bridge.shutdown();
+    ImGui::DestroyContext();
 
     SDL_GL_DeleteContext(gl_ctx);
     SDL_DestroyWindow(window);
