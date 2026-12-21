@@ -18,13 +18,13 @@ namespace observe::sfm {
 struct SfmOptions {
     bool additive_only = false;       // Rule R-09: seed from existing computed poses and register new photos
     int max_image_dim = 1200;         // Max working resolution for feature extraction
-    int max_keypoints = 1400;         // Target keypoints per image
-    int seq_window = 10;              // Sequential neighbor matching window
-    int max_loop_neighbors = 6;       // Coarse visual loop-closure neighbors per image
-    int min_inliers = 16;             // Minimum verified Essential Matrix inliers per pair
-    int min_pnp_inliers = 10;         // Minimum PnP inliers to accept camera registration
-    double reproj_thresh_px = 4.0;    // Geometric inlier reprojection threshold in pixels
-    double min_triangulation_angle_deg = 1.2;
+    int max_keypoints = 1600;         // Target multi-scale keypoints per image
+    int seq_window = 12;              // Sequential neighbor window (both list order and filename order)
+    int max_loop_neighbors = 24;      // Coarse visual loop-closure neighbors per image
+    int min_inliers = 12;             // Minimum verified Essential Matrix inliers per pair
+    int min_pnp_inliers = 8;          // Minimum PnP inliers to accept camera registration
+    double reproj_thresh_px = 5.0;    // Geometric inlier reprojection threshold in pixels
+    double min_triangulation_angle_deg = 1.0;
     bool enable_focal_refinement = true; // Shared CameraProfile focal self-calibration (Rule R-10)
     int ba_iterations = 18;           // Global Bundle Adjustment iterations
     int max_threads = 0;              // 0 = auto-detect (clamped 1..8)

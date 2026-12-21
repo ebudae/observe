@@ -40,9 +40,9 @@ struct FeatureMatch {
 
 struct FeatureExtractOptions {
     int max_image_dim = 1200;
-    int max_keypoints = 1400;
-    int pyramid_levels = 4;
-    float pyramid_scale = 1.25f;
+    int max_keypoints = 1600;
+    int pyramid_levels = 5;
+    float pyramid_scale = 1.22f;
 };
 
 // Extract multi-scale oriented Harris + rotated 256-bit rBRIEF features from an in-memory RGB/RGBA image,
@@ -77,7 +77,7 @@ struct FeatureExtractOptions {
     const observe::core::Photo& photo_b,
     std::string_view group_id,
     bool prior_consistent = true,
-    double ratio_thresh = 0.78,
-    int max_hamming = 58);
+    double ratio_thresh = 0.84,
+    int max_hamming = 72);
 
 } // namespace observe::sfm

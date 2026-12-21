@@ -924,6 +924,7 @@ int main(int argc, char* argv[]) {
     AppState state;
     bool smoke_test = false;
     bool ui_test = false;
+    bool run_sfm_cli = false;
     std::filesystem::path project_to_load;
 
     for (int i = 1; i < argc; ++i) {
@@ -932,6 +933,8 @@ int main(int argc, char* argv[]) {
             smoke_test = true;
         } else if (arg == "--test-ui") {
             ui_test = true;
+        } else if (arg == "--run-sfm") {
+            run_sfm_cli = true;
         } else if (arg == "--project") {
             if (i + 1 >= argc) {
                 std::cerr << "--project requires a file path argument\n";
@@ -966,6 +969,26 @@ int main(int argc, char* argv[]) {
         const int rc = run_headless_smoke_test(state.project);
         shutdown_logging();
         return rc;
+    }
+
+    if (run_sfm_cli) {
+        if (state.project.groups.empty()) {
+            std::cerr << "[SfM CLI] No groups in project.\n";
+            shutdown_logging();
+            return 1;
+        }
+        const std::string gid = state.project.groups[state.active_group_idx].id;
+        observe::sfm::SfmOptions opts;
+        const auto res = observe::sfm::SfmEngine::reconstruct_group(
+            state.project, gid, path_from_utf8(state.project.root_directory), opts);
+        for (const auto& l : res.logs) {
+            std::cout << "[SfM] " << l << "\n";
+        }
+        if (!res.success) {
+            std::cerr << "[SfM ERROR] " << res.error << "\n";
+        }
+        shutdown_logging();
+        return res.success ? 0 : 1;
     }
 
     state.patask_bridge.set_sfm_trigger_callback([&](bool additive) -> bool {
@@ -1402,7 +1425,7 @@ int main(int argc, char* argv[]) {
                     step_filtered_photo(state, *resolved_opt, -1);
                 } else if ((key == SDLK_RIGHT || key == SDLK_RIGHTBRACKET) && !ctrl && !alt && resolved_opt && !resolved_opt->cameras.empty()) {
                     step_filtered_photo(state, *resolved_opt, +1);
-                } else if (key == SDLK_x && !ctrl && !alt && cur_sel_photo && resolved_opt) {
+                } else if (key == SDLK_x && !ev.key.repeat && !ctrl && !alt && cur_sel_photo && resolved_opt) {
                     cur_sel_photo->excluded_blurry = !cur_sel_photo->excluded_blurry;
                     state.log(std::string(cur_sel_photo->excluded_blurry ? "Foto excluida (borrosa): " : "Foto restaurada: ") + cur_sel_photo->name);
                     if (cur_sel_photo->excluded_blurry && state.auto_advance_on_exclude) {
@@ -1413,15 +1436,15 @@ int main(int argc, char* argv[]) {
                     else if (key == SDLK_2) state.gizmo_mode = GizmoMode::Rotate;
                     else if (key == SDLK_3) state.gizmo_mode = GizmoMode::Scale;
                     else if (key == SDLK_r || key == SDLK_HOME) state.camera.reset();
-                    else if (key == SDLK_m) state.model_only_filter = !state.model_only_filter;
-                    else if (key == SDLK_c && cur_sel_photo) {
+                    else if (key == SDLK_m && !ev.key.repeat) state.model_only_filter = !state.model_only_filter;
+                    else if (key == SDLK_c && !ev.key.repeat && cur_sel_photo) {
                         cur_sel_photo->set_prior_pose_safe(
                             CameraPose::look_at(glm::dvec3(state.camera.position()), glm::dvec3(state.camera.target), Provenance::Manual, 0.85));
                         state.selection_kind = SelectionKind::PhotoCamera;
                         state.project.mark_chunks_dirty_for_photo(cur_sel_grp, cur_sel_photo->id);
                         state.project.mark_dependents_dirty(cur_sel_grp);
                         state.log("Prior colocado desde vista 3D (C): " + cur_sel_photo->name);
-                    } else if (key == SDLK_g && cur_sel_guide) {
+                    } else if (key == SDLK_g && !ev.key.repeat && cur_sel_guide) {
                         const double gh = (!state.project.groups.empty()) ? state.project.groups[state.active_group_idx].environment.ground_plane_height : 0.0;
                         cur_sel_guide->transform.position.y = (cur_sel_guide->shape == ProxyGuideShape::Plane)
                             ? gh : (gh + cur_sel_guide->transform.scale.y * 0.5);

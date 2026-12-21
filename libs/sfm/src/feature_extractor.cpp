@@ -228,8 +228,10 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
                                          const FeatureExtractOptions& opts) {
     ImageFeatures out;
     out.photo_id = photo.id;
-    out.orig_width = photo.width > 0 ? photo.width : img_w;
-    out.orig_height = photo.height > 0 ? photo.height : img_h;
+    // Always use the actual oriented RGBA pixel dimensions so keypoints & intrinsics have exact 1:1 square pixels
+    // even if saved project metadata had pre-EXIF-rotation width/height!
+    out.orig_width = img_w;
+    out.orig_height = img_h;
     if (!rgba || img_w < 32 || img_h < 32) return out;
 
     // Convert RGBA to float grayscale [0..255] and cap working resolution for fast, clean extraction
@@ -256,15 +258,15 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
     const int levels = std::clamp(opts.pyramid_levels, 1, 5);
     const int kBorder = 16;
     const auto& pattern = brief_pattern();
+    static constexpr float kLevelWeights[5] = {0.38f, 0.25f, 0.17f, 0.12f, 0.08f};
 
-    // Budget per pyramid level (higher weight on finest scales)
     std::vector<float> level_gray = base_gray;
     int lw = base_w;
     int lh = base_h;
     float cur_scale = 1.0f;
 
     std::vector<FeatureKeypoint> all_kps;
-    all_kps.reserve(static_cast<std::size_t>(opts.max_keypoints) * 2);
+    all_kps.reserve(static_cast<std::size_t>(opts.max_keypoints) + 64);
 
     for (int lvl = 0; lvl < levels; ++lvl) {
         if (lvl > 0) {
@@ -278,6 +280,8 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
         }
 
         const std::vector<float> smooth = gaussian_blur_5(level_gray, lw, lh);
+        // Second Gaussian pass for ORB-style sigma ~2.0 descriptor invariance against JPEG compression & mild blur
+        const std::vector<float> desc_img = gaussian_blur_5(smooth, lw, lh);
 
         // Compute Harris response (det(M) - 0.04 * trace(M)^2) over 3x3 structure tensor
         std::vector<float> ixx(static_cast<std::size_t>(lw) * lh, 0.0f);
@@ -295,6 +299,7 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
             }
         }
 
+        const float min_harris = 220.0f / (cur_scale * cur_scale);
         std::vector<float> resp(static_cast<std::size_t>(lw) * lh, 0.0f);
         for (int y = 2; y < lh - 2; ++y) {
             for (int x = 2; x < lw - 2; ++x) {
@@ -311,7 +316,7 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
                 const float det = sxx * syy - sxy * sxy;
                 const float tr = sxx + syy;
                 const float h_val = det - 0.04f * tr * tr;
-                if (h_val > 600.0f) {
+                if (h_val > min_harris) {
                     resp[static_cast<std::size_t>(y) * lw + x] = h_val;
                 }
             }
@@ -355,8 +360,11 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
             }
         }
 
-        const int lvl_budget = std::max(60, static_cast<int>(opts.max_keypoints / (lvl == 0 ? 1.8 : (lvl == 1 ? 3.2 : 5.5))));
+        // Strict per-level quota preserves coarse pyramid scales (1.0x..2.2x) for true scale invariance!
+        const int lvl_budget = std::max(60, static_cast<int>(std::round(static_cast<float>(opts.max_keypoints) * kLevelWeights[lvl])));
         const int per_cell = std::max(2, (lvl_budget + kGridX * kGridY - 1) / (kGridX * kGridY));
+        std::vector<FeatureKeypoint> lvl_kps;
+        lvl_kps.reserve(static_cast<std::size_t>(lvl_budget) + 64);
 
         for (auto& cell : cells) {
             if (cell.empty()) continue;
@@ -387,7 +395,7 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
                     const int max_dx = static_cast<int>(std::sqrt(std::max(0.0f, 100.0f - static_cast<float>(dy * dy))));
                     const std::size_t rr = static_cast<std::size_t>(cy + dy) * lw;
                     for (int dx = -max_dx; dx <= max_dx; ++dx) {
-                        const float intensity = smooth[rr + static_cast<std::size_t>(cx + dx)];
+                        const float intensity = desc_img[rr + static_cast<std::size_t>(cx + dx)];
                         m10 += static_cast<float>(dx) * intensity;
                         m01 += static_cast<float>(dy) * intensity;
                     }
@@ -396,7 +404,7 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
                 const float ca = std::cos(angle);
                 const float sa = std::sin(angle);
 
-                // Compute 256-bit rotated rBRIEF descriptor on Gaussian-smoothed pyramid level
+                // Compute 256-bit rotated rBRIEF descriptor on double-smoothed pyramid level (sigma ~2.0)
                 std::array<std::uint64_t, 4> desc{0, 0, 0, 0};
                 for (std::size_t b = 0; b < 256; ++b) {
                     const auto& bp = pattern[b];
@@ -404,7 +412,7 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
                     const float ry1 = c.y + (bp.x1 * sa + bp.y1 * ca);
                     const float rx2 = c.x + (bp.x2 * ca - bp.y2 * sa);
                     const float ry2 = c.y + (bp.x2 * sa + bp.y2 * ca);
-                    if (sample_bilinear(smooth, lw, lh, rx1, ry1) < sample_bilinear(smooth, lw, lh, rx2, ry2)) {
+                    if (sample_bilinear(desc_img, lw, lh, rx1, ry1) < sample_bilinear(desc_img, lw, lh, rx2, ry2)) {
                         desc[b >> 6] |= (1ull << (b & 63u));
                     }
                 }
@@ -424,15 +432,18 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
                 kp.semantic_class = cls;
                 kp.instance_id = std::move(inst_id);
                 kp.descriptor = desc;
-                all_kps.push_back(std::move(kp));
+                lvl_kps.push_back(std::move(kp));
             }
         }
-    }
 
-    if (static_cast<int>(all_kps.size()) > opts.max_keypoints) {
-        std::partial_sort(all_kps.begin(), all_kps.begin() + opts.max_keypoints, all_kps.end(),
-                          [](const FeatureKeypoint& a, const FeatureKeypoint& b) { return a.response > b.response; });
-        all_kps.resize(static_cast<std::size_t>(opts.max_keypoints));
+        if (static_cast<int>(lvl_kps.size()) > lvl_budget) {
+            std::partial_sort(lvl_kps.begin(), lvl_kps.begin() + lvl_budget, lvl_kps.end(),
+                              [](const FeatureKeypoint& a, const FeatureKeypoint& b) { return a.response > b.response; });
+            lvl_kps.resize(static_cast<std::size_t>(lvl_budget));
+        }
+        all_kps.insert(all_kps.end(),
+                       std::make_move_iterator(lvl_kps.begin()),
+                       std::make_move_iterator(lvl_kps.end()));
     }
 
     out.keypoints = std::move(all_kps);

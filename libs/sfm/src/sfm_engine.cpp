@@ -551,23 +551,21 @@ glm::dmat3 rotation_align_up_to_y(const glm::dvec3& from_up) {
     return so3_exp(axis * angle);
 }
 
-// Selects top-K strongest keypoints per image for ultra-fast coarse visual loop-closure pre-filtering.
+// Selects evenly strided multi-scale descriptors per image for fast coarse visual loop-closure pre-filtering.
 std::vector<std::vector<std::array<std::uint64_t, 4>>> build_coarse_signatures(
     const std::vector<ImageFeatures>& features,
-    std::size_t max_desc = 128) {
+    std::size_t max_desc = 256) {
     std::vector<std::vector<std::array<std::uint64_t, 4>>> sigs(features.size());
     for (std::size_t i = 0; i < features.size(); ++i) {
         const auto& kps = features[i].keypoints;
-        std::vector<std::size_t> order(kps.size());
-        std::iota(order.begin(), order.end(), 0);
+        if (kps.empty()) continue;
         const std::size_t take = std::min(max_desc, kps.size());
-        if (take < kps.size()) {
-            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(take), order.end(),
-                              [&](std::size_t a, std::size_t b) { return kps[a].response > kps[b].response; });
-        }
         sigs[i].reserve(take);
+        // Keypoints are grouped by pyramid level; strided sampling preserves all scale octaves!
+        const double step = static_cast<double>(kps.size()) / static_cast<double>(take);
         for (std::size_t k = 0; k < take; ++k) {
-            sigs[i].push_back(kps[order[k]].descriptor);
+            const std::size_t idx = std::min(kps.size() - 1, static_cast<std::size_t>(std::floor(static_cast<double>(k) * step)));
+            sigs[i].push_back(kps[idx].descriptor);
         }
     }
     return sigs;
@@ -857,11 +855,24 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             }
         }
     } else {
-        // 1a. Sequential sliding window
+        // 1a. Sequential sliding window in group order AND natural filename order (critical for out-of-order batches!)
         const int win = std::max(2, opts.seq_window);
         for (std::size_t i = 0; i < N; ++i) {
             for (int d = 1; d <= win && i + static_cast<std::size_t>(d) < N; ++d) {
                 add_pair(static_cast<int>(i), static_cast<int>(i) + d);
+            }
+        }
+        std::vector<int> name_order(N);
+        std::iota(name_order.begin(), name_order.end(), 0);
+        std::sort(name_order.begin(), name_order.end(), [&](int a, int b) {
+            const std::string& na = photos[static_cast<std::size_t>(a)]->name;
+            const std::string& nb = photos[static_cast<std::size_t>(b)]->name;
+            if (na.size() != nb.size()) return na.size() < nb.size();
+            return na < nb;
+        });
+        for (std::size_t i = 0; i < N; ++i) {
+            for (int d = 1; d <= win && i + static_cast<std::size_t>(d) < N; ++d) {
+                add_pair(name_order[i], name_order[i + static_cast<std::size_t>(d)]);
             }
         }
 
@@ -902,23 +913,21 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 }
             }
             std::sort(cands.begin(), cands.end());
-            for (std::size_t k = 0; k < std::min<std::size_t>(6, cands.size()); ++k) {
+            for (std::size_t k = 0; k < std::min<std::size_t>(8, cands.size()); ++k) {
                 add_pair(static_cast<int>(i), cands[k].second);
             }
         }
 
-        // 1d. Fast coarse visual loop-closure pre-filter (finds 360-deg loops & out-of-order photos in milliseconds)
+        // 1d. Fast multi-scale coarse visual loop-closure pre-filter (finds 360-deg loops & out-of-order photos)
         if (opts.max_loop_neighbors > 0) {
-            const auto sigs = build_coarse_signatures(features, 128);
+            const auto sigs = build_coarse_signatures(features, 256);
             std::vector<std::vector<std::pair<int, int>>> best_loops(N);
             parallel_for_index(N, opts.max_threads, cancel_flag, [&](std::size_t i) {
                 if (sigs[i].size() < 12) return;
                 std::vector<std::pair<int, int>> scored;
                 for (std::size_t j = 0; j < N; ++j) {
                     if (i == j || sigs[j].size() < 12) continue;
-                    const int diff = std::abs(static_cast<int>(i) - static_cast<int>(j));
-                    if (diff <= win) continue; // Already in sequential window
-                    const int hits = coarse_visual_overlap_score(sigs[i], sigs[j], 44);
+                    const int hits = coarse_visual_overlap_score(sigs[i], sigs[j], 52);
                     if (hits >= 8) {
                         scored.emplace_back(hits, static_cast<int>(j));
                     }
@@ -980,7 +989,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 fa, fb, project,
                 *photos[static_cast<std::size_t>(ia)],
                 *photos[static_cast<std::size_t>(ib)],
-                group_id, prior_consistent, 0.80, 60);
+                group_id, prior_consistent, 0.84, 72);
 
             if (static_cast<int>(matches.size()) >= min_inliers_soft) {
                 std::vector<glm::dvec2> pts_a, pts_b;
@@ -1064,6 +1073,49 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
         adj[static_cast<std::size_t>(edges[e].j)].emplace_back(e, edges[e].i);
     }
 
+    // Find connected components in the verified view graph so SfM ALWAYS seeds inside the largest island!
+    std::vector<int> comp_id(N, -1);
+    std::vector<std::size_t> comp_sizes;
+    for (std::size_t i = 0; i < N; ++i) {
+        if (comp_id[i] >= 0 || adj[i].empty()) continue;
+        const int cid = static_cast<int>(comp_sizes.size());
+        std::vector<int> q;
+        q.push_back(static_cast<int>(i));
+        comp_id[i] = cid;
+        for (std::size_t head = 0; head < q.size(); ++head) {
+            const int cur = q[head];
+            for (const auto& [_, nbr] : adj[static_cast<std::size_t>(cur)]) {
+                if (comp_id[static_cast<std::size_t>(nbr)] < 0) {
+                    comp_id[static_cast<std::size_t>(nbr)] = cid;
+                    q.push_back(nbr);
+                }
+            }
+        }
+        comp_sizes.push_back(q.size());
+    }
+
+    int largest_comp = -1;
+    std::size_t largest_comp_size = 0;
+    for (std::size_t cid = 0; cid < comp_sizes.size(); ++cid) {
+        if (comp_sizes[cid] > largest_comp_size) {
+            largest_comp_size = comp_sizes[cid];
+            largest_comp = static_cast<int>(cid);
+        }
+    }
+    if (!comp_sizes.empty()) {
+        std::vector<std::size_t> sorted_sz = comp_sizes;
+        std::sort(sorted_sz.begin(), sorted_sz.end(), std::greater<std::size_t>());
+        std::ostringstream css;
+        css << "Componentes conexos en grafo visual (" << sorted_sz.size() << "): [";
+        for (std::size_t k = 0; k < std::min<std::size_t>(8, sorted_sz.size()); ++k) {
+            if (k > 0) css << ", ";
+            css << sorted_sz[k];
+        }
+        if (sorted_sz.size() > 8) css << ", ...";
+        css << "] fotos.";
+        result.logs.push_back(css.str());
+    }
+
     // ==================== 3. Track Table & Seed Initialization ====================
     std::vector<Extrinsics> cams(N);
     std::vector<bool> registered(N, false);
@@ -1074,12 +1126,11 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
         kp_to_track[i].assign(features[i].keypoints.size(), -1);
     }
 
-    auto triangulate_edge = [&](std::size_t edge_idx, double min_ang_deg) -> std::size_t {
-        const auto& eg = edges[edge_idx];
-        const std::size_t ia = static_cast<std::size_t>(eg.i);
-        const std::size_t ib = static_cast<std::size_t>(eg.j);
+    auto triangulate_matches = [&](std::size_t ia,
+                                   std::size_t ib,
+                                   const std::vector<FeatureMatch>& matches_in,
+                                   double min_ang_deg) -> std::size_t {
         if (!registered[ia] || !registered[ib]) return 0;
-
         const Extrinsics& ca = cams[ia];
         const Extrinsics& cb = cams[ib];
         const glm::dvec3 center_a = ca.camera_center();
@@ -1088,7 +1139,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
         if (baseline < 1e-5) return 0;
 
         std::size_t added = 0;
-        for (const auto& m : eg.inliers) {
+        for (const auto& m : matches_in) {
             const int ta = kp_to_track[ia][m.idx_a];
             const int tb = kp_to_track[ib][m.idx_b];
 
@@ -1096,9 +1147,9 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
 
             if (ta >= 0 && tb < 0) {
                 Track3D& tr = tracks[static_cast<std::size_t>(ta)];
-                if (tr.valid && !tr.has_photo(eg.j)) {
+                if (tr.valid && !tr.has_photo(static_cast<int>(ib))) {
                     if (reprojection_error_px(cb, Ks[ib], tr.xyz, features[ib].keypoints[m.idx_b].px) <= opts.reproj_thresh_px) {
-                        tr.obs.emplace_back(eg.j, m.idx_b);
+                        tr.obs.emplace_back(static_cast<int>(ib), m.idx_b);
                         kp_to_track[ib][m.idx_b] = ta;
                     }
                 }
@@ -1106,16 +1157,15 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             }
             if (tb >= 0 && ta < 0) {
                 Track3D& tr = tracks[static_cast<std::size_t>(tb)];
-                if (tr.valid && !tr.has_photo(eg.i)) {
+                if (tr.valid && !tr.has_photo(static_cast<int>(ia))) {
                     if (reprojection_error_px(ca, Ks[ia], tr.xyz, features[ia].keypoints[m.idx_a].px) <= opts.reproj_thresh_px) {
-                        tr.obs.emplace_back(eg.i, m.idx_a);
+                        tr.obs.emplace_back(static_cast<int>(ia), m.idx_a);
                         kp_to_track[ia][m.idx_a] = tb;
                     }
                 }
                 continue;
             }
 
-            // Both unmatched -> triangulate new 3D point
             const glm::dvec2 px_a = features[ia].keypoints[m.idx_a].px;
             const glm::dvec2 px_b = features[ib].keypoints[m.idx_b].px;
             glm::dvec3 Xw{0.0};
@@ -1139,8 +1189,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             Track3D tr;
             tr.xyz = Xw;
             tr.valid = true;
-            tr.obs.emplace_back(eg.i, m.idx_a);
-            tr.obs.emplace_back(eg.j, m.idx_b);
+            tr.obs.emplace_back(static_cast<int>(ia), m.idx_a);
+            tr.obs.emplace_back(static_cast<int>(ib), m.idx_b);
             const int tid = static_cast<int>(tracks.size());
             tracks.push_back(std::move(tr));
             kp_to_track[ia][m.idx_a] = tid;
@@ -1148,6 +1198,11 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             ++added;
         }
         return added;
+    };
+
+    auto triangulate_edge = [&](std::size_t edge_idx, double min_ang_deg) -> std::size_t {
+        const auto& eg = edges[edge_idx];
+        return triangulate_matches(static_cast<std::size_t>(eg.i), static_cast<std::size_t>(eg.j), eg.inliers, min_ang_deg);
     };
 
     int gauge_cam = -1;
@@ -1193,15 +1248,18 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
     }
 
     if (!used_additive_seed) {
-        // Choose optimal seed pair: high inliers * well-conditioned parallax * high graph connectivity
-        auto pick_seed = [&](double min_parallax) -> int {
+        // Choose optimal seed pair strictly inside the LARGEST connected component first!
+        auto pick_seed = [&](double min_parallax, bool largest_only) -> int {
             int best = -1;
             double best_score = -1.0;
             for (std::size_t e = 0; e < edges.size(); ++e) {
                 const auto& eg = edges[e];
+                if (largest_only && largest_comp >= 0 && comp_id[static_cast<std::size_t>(eg.i)] != largest_comp) {
+                    continue;
+                }
                 if (eg.median_parallax_deg < min_parallax) continue;
                 const double par_factor = std::clamp(eg.median_parallax_deg, 1.0, 22.0);
-                const double deg_bonus = 1.0 + 0.08 * static_cast<double>(
+                const double deg_bonus = 1.0 + 0.15 * static_cast<double>(
                     adj[static_cast<std::size_t>(eg.i)].size() + adj[static_cast<std::size_t>(eg.j)].size());
                 const double score = static_cast<double>(eg.inliers.size()) * par_factor * deg_bonus;
                 if (score > best_score) {
@@ -1212,9 +1270,10 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             return best;
         };
 
-        int seed_edge = pick_seed(4.0);
-        if (seed_edge < 0) seed_edge = pick_seed(1.5);
-        if (seed_edge < 0) seed_edge = pick_seed(0.3);
+        int seed_edge = pick_seed(4.0, true);
+        if (seed_edge < 0) seed_edge = pick_seed(1.5, true);
+        if (seed_edge < 0) seed_edge = pick_seed(0.3, true);
+        if (seed_edge < 0) seed_edge = pick_seed(1.5, false);
         if (seed_edge < 0) seed_edge = 0;
 
         const auto& seg = edges[static_cast<std::size_t>(seed_edge)];
@@ -1427,11 +1486,175 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
         return result;
     }
 
-    // Second-chance pass: remaining photos often register once global BA cleans up drift
+    // Second-chance pass + Direct 3D-Track Guided PnP Rescue (bridges weak graph gaps & disconnected views!)
     if (registered_count < N) {
-        const std::size_t rescued = run_incremental_pass(true);
-        if (rescued > 0 && !is_cancelled(cancel_flag)) {
-            result.logs.push_back("Segunda pasada tras BA: +" + std::to_string(rescued) + " camaras rescatadas.");
+        std::size_t total_rescued = run_incremental_pass(true);
+
+        // Up to 3 cascading rounds of direct 2D-to-3D track descriptor matching for remaining unregistered photos
+        for (int round = 0; round < 3 && registered_count < N && !is_cancelled(cancel_flag); ++round) {
+            struct TrackDesc {
+                int tid = -1;
+                glm::dvec3 xyz{0.0};
+                std::vector<std::array<std::uint64_t, 4>> descs;
+            };
+            std::vector<TrackDesc> tdescs;
+            tdescs.reserve(tracks.size());
+            for (std::size_t tid = 0; tid < tracks.size(); ++tid) {
+                const auto& tr = tracks[tid];
+                if (!tr.valid || tr.obs.size() < 2) continue;
+                TrackDesc td;
+                td.tid = static_cast<int>(tid);
+                td.xyz = tr.xyz;
+                // Keep up to 3 descriptors from spread-out observing views for multi-angle robustness
+                const std::size_t nobs = tr.obs.size();
+                const std::size_t step = std::max<std::size_t>(1, nobs / 3);
+                for (std::size_t k = 0; k < nobs && td.descs.size() < 3; k += step) {
+                    const auto [pi, kpi] = tr.obs[k];
+                    td.descs.push_back(features[static_cast<std::size_t>(pi)].keypoints[kpi].descriptor);
+                }
+                if (!td.descs.empty()) tdescs.push_back(std::move(td));
+            }
+            if (tdescs.size() < 20) break;
+
+            std::vector<std::size_t> unreg;
+            for (std::size_t u = 0; u < N; ++u) {
+                if (!registered[u] && features[u].keypoints.size() >= 20) unreg.push_back(u);
+            }
+            if (unreg.empty()) break;
+
+            report_progress(progress, 0.88f + 0.015f * static_cast<float>(round),
+                            "Rescate guiado 2D-3D",
+                            std::to_string(registered_count) + " / " + std::to_string(N) + " camaras");
+
+            struct RescueCandidate {
+                std::size_t u = 0;
+                RansacPnpResult pnp;
+                std::vector<std::pair<std::uint32_t, int>> corr_pairs; // (kp_u, track_id)
+            };
+            std::vector<RescueCandidate> rescues(unreg.size());
+            std::vector<bool> rescue_ok(unreg.size(), false);
+
+            parallel_for_index(unreg.size(), opts.max_threads, cancel_flag, [&](std::size_t idx) {
+                const std::size_t u = unreg[idx];
+                const auto& kps = features[u].keypoints;
+                std::unordered_map<int, std::pair<std::uint32_t, int>> best_kp_for_track; // tid -> (kp_u, dist)
+
+                for (std::size_t ki = 0; ki < kps.size(); ++ki) {
+                    const auto& d_u = kps[ki].descriptor;
+                    int d1 = 257, d2 = 257;
+                    int best_ti = -1;
+                    for (std::size_t ti = 0; ti < tdescs.size(); ++ti) {
+                        int dmin = 257;
+                        for (const auto& dt : tdescs[ti].descs) {
+                            const int d = hamming_distance_256(d_u, dt);
+                            if (d < dmin) dmin = d;
+                        }
+                        if (dmin < d1) {
+                            d2 = d1;
+                            d1 = dmin;
+                            best_ti = static_cast<int>(ti);
+                        } else if (dmin < d2) {
+                            d2 = dmin;
+                        }
+                    }
+                    if (best_ti >= 0 && d1 <= 66 && static_cast<double>(d1) <= 0.82 * static_cast<double>(d2)) {
+                        const int tid = tdescs[static_cast<std::size_t>(best_ti)].tid;
+                        auto it = best_kp_for_track.find(tid);
+                        if (it == best_kp_for_track.end() || d1 < it->second.second) {
+                            best_kp_for_track[tid] = {static_cast<std::uint32_t>(ki), d1};
+                        }
+                    }
+                }
+
+                if (best_kp_for_track.size() < 10) return;
+
+                std::vector<glm::dvec3> wpts;
+                std::vector<glm::dvec2> pxs;
+                std::vector<double> wts;
+                std::vector<std::pair<std::uint32_t, int>> cpairs;
+                wpts.reserve(best_kp_for_track.size());
+                pxs.reserve(best_kp_for_track.size());
+                wts.reserve(best_kp_for_track.size());
+                cpairs.reserve(best_kp_for_track.size());
+                for (const auto& [tid, kp_dist] : best_kp_for_track) {
+                    wpts.push_back(tracks[static_cast<std::size_t>(tid)].xyz);
+                    pxs.push_back(kps[kp_dist.first].px);
+                    wts.push_back(1.0);
+                    cpairs.emplace_back(kp_dist.first, tid);
+                }
+
+                const auto pnp = estimate_pnp_ransac(
+                    wpts, pxs, wts, Ks[u], PosePriorTerm{},
+                    opts.reproj_thresh_px * 1.5, 650, 9001u + static_cast<std::uint32_t>(u * 31 + round * 997));
+
+                if (pnp.ok && pnp.inliers.size() >= 10 &&
+                    pnp.mean_error_px <= opts.reproj_thresh_px * 1.25 &&
+                    is_finite_mat3(pnp.pose.R) && is_finite_vec3(pnp.pose.t)) {
+                    rescues[idx].u = u;
+                    rescues[idx].pnp = pnp;
+                    rescues[idx].corr_pairs = std::move(cpairs);
+                    rescue_ok[idx] = true;
+                }
+            });
+
+            std::size_t added_this_round = 0;
+            for (std::size_t idx = 0; idx < unreg.size(); ++idx) {
+                if (!rescue_ok[idx]) continue;
+                const std::size_t u = rescues[idx].u;
+                if (registered[u]) continue;
+                cams[u] = rescues[idx].pnp.pose;
+                registered[u] = true;
+                ++registered_count;
+                ++added_this_round;
+                ++total_rescued;
+
+                for (std::size_t ci : rescues[idx].pnp.inliers) {
+                    const auto [kp_u, tid] = rescues[idx].corr_pairs[ci];
+                    Track3D& tr = tracks[static_cast<std::size_t>(tid)];
+                    if (tr.valid && !tr.has_photo(static_cast<int>(u)) && kp_to_track[u][kp_u] < 0) {
+                        tr.obs.emplace_back(static_cast<int>(u), kp_u);
+                        kp_to_track[u][kp_u] = tid;
+                    }
+                }
+
+                // Triangulate via existing edges AND on-the-fly with 4 nearest registered cameras!
+                for (const auto& [eidx, nbr] : adj[u]) {
+                    if (registered[static_cast<std::size_t>(nbr)]) {
+                        (void)triangulate_edge(eidx, opts.min_triangulation_angle_deg);
+                    }
+                }
+                const glm::dvec3 cu = cams[u].camera_center();
+                const glm::dvec3 fu = glm::transpose(cams[u].R) * glm::dvec3(0.0, 0.0, -1.0);
+                std::vector<std::pair<double, std::size_t>> near_reg;
+                for (std::size_t r = 0; r < N; ++r) {
+                    if (r == u || !registered[r]) continue;
+                    const glm::dvec3 fr = glm::transpose(cams[r].R) * glm::dvec3(0.0, 0.0, -1.0);
+                    if (glm::dot(fu, fr) > 0.25) {
+                        near_reg.emplace_back(glm::length(cams[r].camera_center() - cu), r);
+                    }
+                }
+                std::sort(near_reg.begin(), near_reg.end());
+                for (std::size_t k = 0; k < std::min<std::size_t>(4, near_reg.size()); ++k) {
+                    const std::size_t r = near_reg[k].second;
+                    const auto ms = match_image_features(
+                        features[u], features[r], project, *photos[u], *photos[r], group_id, true, 0.84, 72);
+                    (void)triangulate_matches(u, r, ms, opts.min_triangulation_angle_deg);
+                }
+            }
+
+            if (added_this_round == 0) break;
+            // Cascade any neighbors connected to the newly rescued cameras via verified edges!
+            total_rescued += run_incremental_pass(true);
+            run_bundle_adjustment(cams, Ks, init_focals, calib_groups, tracks, kp_to_track,
+                                  features, registered, locked_cams, gauge_cam,
+                                  !used_additive_seed,
+                                  opts.enable_focal_refinement,
+                                  opts.reproj_thresh_px, opts.min_triangulation_angle_deg,
+                                  6, opts.max_threads, cancel_flag);
+        }
+
+        if (total_rescued > 0 && !is_cancelled(cancel_flag)) {
+            result.logs.push_back("Rescate tras BA / guiado 2D-3D: +" + std::to_string(total_rescued) + " camaras rescatadas.");
             run_bundle_adjustment(cams, Ks, init_focals, calib_groups, tracks, kp_to_track,
                                   features, registered, locked_cams, gauge_cam,
                                   !used_additive_seed,

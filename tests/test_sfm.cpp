@@ -1,4 +1,6 @@
+#include "observe/core/path_utf8.hpp"
 #include "observe/core/project.hpp"
+#include "observe/core/serialization.hpp"
 #include "observe/sfm/feature_extractor.hpp"
 #include "observe/sfm/sfm_engine.hpp"
 #include "observe/sfm/sfm_math.hpp"
@@ -442,11 +444,83 @@ void test_end_to_end_multiview_sfm_and_additive() {
     check(res_add.computed_poses.count("photo-6") == 1, "Additive SfM registered newly added camera photo-6");
     check(res_add.mean_reprojection_error_px < 2.2,
           "Additive SfM mean reprojection error < 2.2 px (got " + std::to_string(res_add.mean_reprojection_error_px) + " px)");
+
+    // Stress test: scrambled order + camera roll/scale changes (simulates handheld phone photos)
+    std::vector<CameraPose> rolled_poses;
+    for (int i = 0; i < 6; ++i) {
+        const double ang = -0.65 + 0.26 * static_cast<double>(i);
+        const double dist = (i % 2 == 0) ? 2.6 : 3.4; // Alternating zoom/distance (1.3x scale change!)
+        CameraPose p = CameraPose::look_at({std::sin(ang) * dist, 1.45 + 0.12 * i, std::cos(ang) * dist},
+                                           {0.0, 0.55, -0.4});
+        // Add camera roll (-18 deg .. +18 deg) like handheld phone tilts
+        const double roll_rad = glm::radians(-18.0 + 7.0 * static_cast<double>(i));
+        const glm::dquat q_roll = glm::angleAxis(roll_rad, p.forward());
+        p.orientation = glm::normalize(q_roll * p.orientation);
+        rolled_poses.push_back(p);
+    }
+
+    Project proj_scr;
+    proj_scr.id = "sfm-scrambled";
+    proj_scr.camera_profiles.push_back(cp);
+    Group g_scr;
+    g_scr.id = "grp-scr";
+    g_scr.name = "Scrambled";
+    g_scr.kind = GroupKind::Atomic;
+    std::vector<std::vector<unsigned char>> scr_bufs;
+    std::vector<InMemoryImageView> scr_views;
+    // Deliberately scramble photo insertion order: 4, 1, 5, 0, 3, 2
+    const int perm[6] = {4, 1, 5, 0, 3, 2};
+    for (int k = 0; k < 6; ++k) {
+        const int idx = perm[k];
+        scr_bufs.push_back(render_synthetic_view(scene, rolled_poses[static_cast<std::size_t>(idx)], K_gt, W, H));
+        Photo ph;
+        ph.id = "scr-" + std::to_string(idx);
+        ph.name = "585741079741432320" + std::to_string(idx) + ".jpg";
+        ph.width = W;
+        ph.height = H;
+        ph.camera_profile_id = cp.id;
+        ph.intrinsics = cp.intrinsics;
+        g_scr.photo_ids.push_back(ph.id);
+        proj_scr.photos.push_back(std::move(ph));
+    }
+    proj_scr.groups.push_back(std::move(g_scr));
+    for (int k = 0; k < 6; ++k) {
+        scr_views.push_back({"scr-" + std::to_string(perm[k]), scr_bufs[static_cast<std::size_t>(k)].data(), W, H});
+    }
+    const SfmResult res_scr = SfmEngine::reconstruct_from_rgba(proj_scr, "grp-scr", scr_views, opts);
+    std::cout << "    [Info Scrambled/Rolled] " << res_scr.summary << "\n";
+    check(res_scr.success && res_scr.registered_photos >= 5,
+          "Scrambled + rolled + scale-varying handheld sequence registers >= 5/6 (got " +
+          std::to_string(res_scr.registered_photos) + ")");
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (argc >= 3 && std::string(argv[1]) == "--bench-project") {
+        const auto ppath = observe::core::path_from_utf8(argv[2]);
+        std::string err;
+        auto loaded = observe::core::load_project_file(ppath, &err);
+        if (!loaded) {
+            std::cerr << "[BENCH ERROR] Failed to load project: " << err << "\n";
+            return 1;
+        }
+        if (loaded->groups.empty()) {
+            std::cerr << "[BENCH ERROR] Project has no groups.\n";
+            return 1;
+        }
+        const std::string gid = loaded->groups[0].id;
+        observe::sfm::SfmOptions opts;
+        const auto res = observe::sfm::SfmEngine::reconstruct_group(*loaded, gid, ppath.parent_path(), opts);
+        for (const auto& l : res.logs) {
+            std::cout << "[SfM] " << l << "\n";
+        }
+        if (!res.success) {
+            std::cerr << "[SfM ERROR] " << res.error << "\n";
+        }
+        return res.success ? 0 : 1;
+    }
+
     std::cout << "=== Observe SfM Test Suite ===\n";
     test_math_primitives();
     test_end_to_end_multiview_sfm_and_additive();
