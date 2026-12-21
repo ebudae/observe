@@ -2,6 +2,8 @@
 #include "observe/core/project.hpp"
 #include "observe/core/serialization.hpp"
 #include "observe/sfm/feature_extractor.hpp"
+#include "observe/sfm/mesh_reconstructor.hpp"
+#include "observe/sfm/mvs_dense.hpp"
 #include "observe/sfm/sfm_engine.hpp"
 #include "observe/sfm/sfm_math.hpp"
 
@@ -11,7 +13,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -463,6 +468,94 @@ void test_end_to_end_multiview_sfm_and_additive() {
     check(res_add.computed_poses.count("photo-6") == 1, "Additive SfM registered newly added camera photo-6");
     check(res_add.mean_reprojection_error_px < 2.2,
           "Additive SfM mean reprojection error < 2.2 px (got " + std::to_string(res_add.mean_reprojection_error_px) + " px)");
+
+    // ---- End-to-End Semantic Dense MVS + TSDF Mesh Reconstruction + PLY/OBJ Export ----
+    apply_sfm_result_to_project(proj, "grp-desk", res_add, false);
+    MvsDenseOptions mvs_opts;
+    mvs_opts.max_image_dim = 220;
+    mvs_opts.iterations = 3;
+    const MvsDenseResult mvs_res = MvsDenseEngine::reconstruct_dense_from_rgba(proj, "grp-desk", views7, mvs_opts);
+    std::cout << "    [Info Dense MVS] " << mvs_res.summary << "\n";
+    check(mvs_res.success && mvs_res.dense_points.size() >= 1500,
+          "Semantic PatchMatch Dense MVS produces >= 1500 oriented RGB points (got " +
+          std::to_string(mvs_res.dense_points.size()) + ")");
+
+    bool mvs_normals_ok = !mvs_res.dense_points.empty();
+    bool mvs_semantic_clean = true;
+    for (const auto& pt : mvs_res.dense_points) {
+        if (!pt.has_normal || std::abs(glm::length(pt.normal) - 1.0f) > 0.05f ||
+            !std::isfinite(pt.position.x) || !std::isfinite(pt.position.y) || !std::isfinite(pt.position.z)) {
+            mvs_normals_ok = false;
+            break;
+        }
+        if (pt.semantic_class == SemanticClass::Dynamic || pt.semantic_class == SemanticClass::Sky) {
+            mvs_semantic_clean = false;
+        }
+    }
+    check(mvs_normals_ok, "All Dense MVS points have finite positions and unit outward normals");
+    check(mvs_semantic_clean, "Dense MVS enforces Rule R-05 (0 points leaked from Dynamic/Sky classes)");
+
+    apply_mvs_dense_to_project(proj, "grp-desk", mvs_res);
+
+    MeshReconstructOptions mesh_opts;
+    mesh_opts.grid_resolution = 64;
+    mesh_opts.taubin_iterations = 4;
+    const MeshReconstructResult mesh_res = MeshReconstructor::reconstruct_group_mesh(proj, "grp-desk", mesh_opts);
+    std::cout << "    [Info TSDF Mesh] " << mesh_res.summary << "\n";
+    check(mesh_res.success && mesh_res.vertex_count >= 150 && mesh_res.triangle_count >= 200,
+          "TSDF Surface Nets + Taubin smoothing produces valid colored 3D mesh (verts=" +
+          std::to_string(mesh_res.vertex_count) + ", tris=" + std::to_string(mesh_res.triangle_count) + ")");
+    check(mesh_res.model.preview.colors.size() == mesh_res.vertex_count &&
+          mesh_res.model.preview.normals.size() == mesh_res.vertex_count,
+          "Reconstructed 3D mesh carries full per-vertex RGB colors & smooth normals");
+
+    apply_mesh_result_to_project(proj, "grp-desk", mesh_res);
+    {
+        const std::string dense_json = serialize_project_to_json(proj);
+        auto dense_reloaded = deserialize_project_from_json(dense_json);
+        check(dense_reloaded.has_value() &&
+              !dense_reloaded->groups[0].models.empty() &&
+              dense_reloaded->groups[0].models[0].preview.colors.size() == mesh_res.vertex_count &&
+              !dense_reloaded->groups[0].environment.points.empty() &&
+              dense_reloaded->groups[0].environment.points[0].has_normal,
+              "JSON roundtrip preserves Dense MVS normals and colored 3D mesh vertex colors");
+    }
+
+    // Export verification (.PLY point cloud, .PLY colored mesh, .OBJ colored mesh)
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path();
+        const auto pc_ply = tmp_dir / "observe_test_cloud.ply";
+        const auto mesh_ply = tmp_dir / "observe_test_mesh.ply";
+        const auto mesh_obj = tmp_dir / "observe_test_mesh.obj";
+        std::string exp_err;
+
+        const bool ok_pc = export_point_cloud_ply(mvs_res.dense_points, pc_ply, &exp_err);
+        const bool ok_mply = export_mesh_ply(mesh_res.model.preview, mesh_ply, &exp_err);
+        const bool ok_mobj = export_mesh_obj(mesh_res.model.preview, mesh_obj, &exp_err);
+
+        auto read_head = [](const std::filesystem::path& p) {
+            std::ifstream ifs(p);
+            std::ostringstream oss;
+            std::string line;
+            for (int i = 0; i < 25 && std::getline(ifs, line); ++i) oss << line << "\n";
+            return oss.str();
+        };
+        const std::string h_pc = ok_pc ? read_head(pc_ply) : "";
+        const std::string h_mply = ok_mply ? read_head(mesh_ply) : "";
+        const std::string h_mobj = ok_mobj ? read_head(mesh_obj) : "";
+
+        check(ok_pc && h_pc.find("ply\n") == 0 && h_pc.find("element vertex ") != std::string::npos,
+              "Point cloud .PLY export produces valid PLY header & data");
+        check(ok_mply && h_mply.find("ply\n") == 0 && h_mply.find("element face ") != std::string::npos,
+              "Colored 3D mesh .PLY export produces valid vertices + faces");
+        check(ok_mobj && h_mobj.find("v ") != std::string::npos,
+              "Colored 3D mesh .OBJ export produces valid Wavefront OBJ");
+
+        std::error_code ec;
+        std::filesystem::remove(pc_ply, ec);
+        std::filesystem::remove(mesh_ply, ec);
+        std::filesystem::remove(mesh_obj, ec);
+    }
 
     // Stress test: scrambled order + camera roll/scale changes (simulates handheld phone photos)
     std::vector<CameraPose> rolled_poses;

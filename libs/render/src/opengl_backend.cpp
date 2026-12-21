@@ -354,6 +354,54 @@ void OpenGLRenderBackend::draw_mesh_shaded(const std::vector<glm::vec3>& vertice
     }
 }
 
+void OpenGLRenderBackend::draw_mesh_colored(const std::vector<glm::vec3>& vertices,
+                                            const std::vector<glm::vec3>& colors,
+                                            const std::vector<std::uint32_t>& indices,
+                                            const glm::mat4& world_transform,
+                                            float alpha) {
+    if (vertices.empty() || indices.size() < 3) return;
+    if (colors.size() != vertices.size()) {
+        draw_mesh_shaded(vertices, indices, world_transform, {0.72f, 0.76f, 0.82f}, alpha);
+        return;
+    }
+
+    const glm::vec3 light_dir = glm::normalize(glm::vec3(0.45f, 0.82f, 0.35f));
+    const bool translucent = (alpha < 0.99f);
+    if (translucent) {
+        glDepthMask(GL_FALSE);
+    }
+
+    glBegin(GL_TRIANGLES);
+    for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+        const auto i0 = indices[i];
+        const auto i1 = indices[i + 1];
+        const auto i2 = indices[i + 2];
+        if (i0 >= vertices.size() || i1 >= vertices.size() || i2 >= vertices.size()) continue;
+
+        const glm::vec3 v0 = glm::vec3(world_transform * glm::vec4(vertices[i0], 1.0f));
+        const glm::vec3 v1 = glm::vec3(world_transform * glm::vec4(vertices[i1], 1.0f));
+        const glm::vec3 v2 = glm::vec3(world_transform * glm::vec4(vertices[i2], 1.0f));
+
+        const glm::vec3 n = glm::cross(v1 - v0, v2 - v0);
+        const float len = glm::length(n);
+        const float ndotl = (len > 1e-6f) ? std::abs(glm::dot(n / len, light_dir)) : 0.7f;
+        const float shade = 0.58f + 0.42f * ndotl;
+
+        const glm::vec3 c0 = glm::clamp(colors[i0] * shade, glm::vec3(0.0f), glm::vec3(1.0f));
+        const glm::vec3 c1 = glm::clamp(colors[i1] * shade, glm::vec3(0.0f), glm::vec3(1.0f));
+        const glm::vec3 c2 = glm::clamp(colors[i2] * shade, glm::vec3(0.0f), glm::vec3(1.0f));
+
+        glColor4f(c0.r, c0.g, c0.b, alpha); glVertex3fv(glm::value_ptr(v0));
+        glColor4f(c1.r, c1.g, c1.b, alpha); glVertex3fv(glm::value_ptr(v1));
+        glColor4f(c2.r, c2.g, c2.b, alpha); glVertex3fv(glm::value_ptr(v2));
+    }
+    glEnd();
+
+    if (translucent) {
+        glDepthMask(GL_TRUE);
+    }
+}
+
 void OpenGLRenderBackend::draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,
                                               const std::vector<std::uint32_t>& indices,
                                               const glm::mat4& world_transform,

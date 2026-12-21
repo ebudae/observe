@@ -42,7 +42,7 @@ struct FeatureMatch {
 
 struct FeatureExtractOptions {
     int max_image_dim = 1280;
-    int max_keypoints = 1600;
+    int max_keypoints = 2000;
     int num_octaves = 4;
     int scales_per_octave = 3;
 };

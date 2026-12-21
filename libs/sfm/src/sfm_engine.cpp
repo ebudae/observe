@@ -1160,7 +1160,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 fa, fb, project,
                 *photos[static_cast<std::size_t>(ia)],
                 *photos[static_cast<std::size_t>(ib)],
-                group_id, prior_consistent, 0.82, 350);
+                group_id, prior_consistent, 0.83, 365);
 
             if (static_cast<int>(matches.size()) >= min_inliers_soft) {
                 std::vector<glm::dvec2> pts_a, pts_b;
@@ -1767,7 +1767,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                         }
                     }
 
-                    if (best_kp_for_track.size() < 10) return;
+                    if (best_kp_for_track.size() < 8) return;
 
                     std::vector<glm::dvec3> wpts;
                     std::vector<glm::dvec2> pxs;
@@ -1787,7 +1787,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                     const auto pnp = estimate_pnp_ransac(
                         wpts, pxs, wts, Ks[u], PosePriorTerm{},
                         opts.reproj_thresh_px * 1.5, 600, 9001u + static_cast<std::uint32_t>(u * 31 + round * 997));
-                    if (pnp.ok && pnp.inliers.size() >= 10 &&
+                    if (pnp.ok && pnp.inliers.size() >= 8 &&
                         pnp.mean_error_px <= opts.reproj_thresh_px * 1.25 &&
                         is_finite_mat3(pnp.pose.R) && is_finite_vec3(pnp.pose.t)) {
                         rescues[idx].u = u;

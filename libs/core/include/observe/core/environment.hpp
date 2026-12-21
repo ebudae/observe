@@ -16,6 +16,8 @@ struct EnvironmentPoint {
     float confidence = 1.0f;
     std::string source_group_id; // Filled when composing merged groups
     std::string island_id;       // Optional SfM connected component ("island-1", "island-2", ...)
+    glm::vec3 normal{0.0f, 1.0f, 0.0f};
+    bool has_normal = false;
 };
 
 enum class ChunkState {
@@ -41,6 +43,8 @@ struct SpatialChunk {
 
 struct MeshPreview {
     std::vector<glm::vec3> vertices;
+    std::vector<glm::vec3> normals;  // Optional per-vertex normals
+    std::vector<glm::vec3> colors;   // Optional per-vertex RGB colors [0..1]
     std::vector<std::uint32_t> indices; // Triangle indices
 };
 

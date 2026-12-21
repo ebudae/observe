@@ -58,6 +58,11 @@ public:
                                   const glm::mat4& world_transform,
                                   const glm::vec3& base_color,
                                   float alpha = 0.85f) = 0;
+    virtual void draw_mesh_colored(const std::vector<glm::vec3>& vertices,
+                                   const std::vector<glm::vec3>& colors,
+                                   const std::vector<std::uint32_t>& indices,
+                                   const glm::mat4& world_transform,
+                                   float alpha = 1.0f) = 0;
     virtual void draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,
                                      const std::vector<std::uint32_t>& indices,
                                      const glm::mat4& world_transform,

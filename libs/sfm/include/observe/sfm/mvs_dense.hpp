@@ -1,0 +1,71 @@
+#pragma once
+
+#include "observe/core/project.hpp"
+#include "observe/sfm/sfm_engine.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace observe::sfm {
+
+struct MvsDenseOptions {
+    std::string target_island_id;     // Empty = reconstruct all visible islands; non-empty = single island
+    int max_image_dim = 400;          // Working depth-map dimension (fast & clean: 30k-140k fused points)
+    int max_source_views = 5;         // Neighboring cameras per reference view
+    int patch_radius = 2;             // 5x5 ZNCC patch
+    int iterations = 3;               // Alternating PatchMatch propagation sweeps
+    double min_zncc = 0.46;           // Minimum photometric ZNCC score (stricter 0.62 for Reflective pixels)
+    int min_consistent_views = 2;     // Multi-view geometric depth-consistency votes required
+    double depth_consistency_rel = 0.035; // Max relative depth mismatch between views (3.5%)
+    double reproj_consistency_px = 1.8;   // Max forward-backward reprojection error (working px)
+    double voxel_size = 0.0;          // 0.0 = auto-computed from scene extent
+    std::size_t max_output_points = 140000;
+    int max_threads = 0;              // 0 = auto (clamped 1..8)
+};
+
+struct MvsDenseResult {
+    bool success = false;
+    bool cancelled = false;
+    std::string group_id;
+    std::string summary;
+    std::string error;
+    std::vector<std::string> logs;
+
+    // Oriented, semantic, full-RGB dense 3D point cloud (normals oriented toward observing cameras)
+    std::vector<observe::core::EnvironmentPoint> dense_points;
+    std::size_t views_processed = 0;
+    double elapsed_seconds = 0.0;
+};
+
+class MvsDenseEngine {
+public:
+    // Runs Semantic PatchMatch MVS loading images from disk for all registered photos in an atomic group.
+    [[nodiscard]] static MvsDenseResult reconstruct_dense_group(
+        const observe::core::Project& project,
+        std::string_view group_id,
+        const std::filesystem::path& project_root,
+        const MvsDenseOptions& opts = {},
+        const std::atomic<bool>* cancel_flag = nullptr,
+        const SfmProgressCallback& progress = nullptr);
+
+    // Runs Semantic PatchMatch MVS from in-memory RGBA views (for deterministic unit/integration tests).
+    [[nodiscard]] static MvsDenseResult reconstruct_dense_from_rgba(
+        const observe::core::Project& project,
+        std::string_view group_id,
+        const std::vector<InMemoryImageView>& images,
+        const MvsDenseOptions& opts = {},
+        const std::atomic<bool>* cancel_flag = nullptr,
+        const SfmProgressCallback& progress = nullptr);
+};
+
+// Replaces or updates Group::environment.points with the dense oriented cloud and refreshes island bounds.
+void apply_mvs_dense_to_project(observe::core::Project& project,
+                                std::string_view group_id,
+                                const MvsDenseResult& result);
+
+} // namespace observe::sfm

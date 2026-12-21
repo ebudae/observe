@@ -19,7 +19,7 @@ namespace observe::sfm {
 struct SfmOptions {
     bool additive_only = false;       // Rule R-09: seed from existing computed poses and register new photos
     int max_image_dim = 1280;         // Max working resolution for RootSIFT extraction
-    int max_keypoints = 1600;         // Target multi-octave DoG + RootSIFT keypoints per image
+    int max_keypoints = 2000;         // Target multi-octave DoG + RootSIFT keypoints per image
     int seq_window = 12;              // Sequential neighbor window (both list order and filename order)
     int max_loop_neighbors = 24;      // SimHash coarse visual loop-closure neighbors per image
     int max_islands = 6;              // Max disconnected SfM islands to reconstruct side-by-side

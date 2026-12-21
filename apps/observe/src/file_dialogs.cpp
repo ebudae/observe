@@ -151,4 +151,57 @@ std::optional<std::filesystem::path> open_model_dialog() {
     return std::nullopt;
 }
 
+std::optional<std::filesystem::path> save_point_cloud_ply_dialog(const std::string& default_filename) {
+#ifdef _WIN32
+    wchar_t file_buf[4096] = {};
+    const std::wstring def_w = utf8_to_wide(default_filename);
+    if (!def_w.empty() && def_w.size() < std::size(file_buf)) {
+        wcsncpy_s(file_buf, def_w.c_str(), _TRUNCATE);
+    }
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFilter = L"Nube de puntos PLY (*.ply)\0*.ply\0Todos los archivos (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+    ofn.lpstrDefExt = L"ply";
+    ofn.lpstrTitle = L"Exportar nube de puntos (.ply)";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetSaveFileNameW(&ofn)) {
+        return std::filesystem::path(file_buf);
+    }
+#endif
+    return std::nullopt;
+}
+
+std::optional<std::filesystem::path> save_mesh_dialog(const std::string& default_filename) {
+#ifdef _WIN32
+    wchar_t file_buf[4096] = {};
+    const std::wstring def_w = utf8_to_wide(default_filename);
+    if (!def_w.empty() && def_w.size() < std::size(file_buf)) {
+        wcsncpy_s(file_buf, def_w.c_str(), _TRUNCATE);
+    }
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFilter =
+        L"Malla 3D con color PLY (*.ply)\0*.ply\0"
+        L"Malla 3D Wavefront OBJ (*.obj)\0*.obj\0"
+        L"Todos los archivos (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+    ofn.lpstrDefExt = L"ply";
+    ofn.lpstrTitle = L"Exportar malla 3D (.ply / .obj)";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetSaveFileNameW(&ofn)) {
+        std::filesystem::path p(file_buf);
+        if (ofn.nFilterIndex == 2 && p.extension().empty()) {
+            p.replace_extension(".obj");
+        }
+        return p;
+    }
+#endif
+    return std::nullopt;
+}
+
 } // namespace observe::app

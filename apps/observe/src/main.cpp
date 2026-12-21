@@ -13,6 +13,8 @@
 #include "observe/core/serialization.hpp"
 #include "observe/render/camera.hpp"
 #include "observe/render/opengl_backend.hpp"
+#include "observe/sfm/mesh_reconstructor.hpp"
+#include "observe/sfm/mvs_dense.hpp"
 #include "observe/sfm/sfm_engine.hpp"
 
 #include <SDL2/SDL.h>
@@ -814,6 +816,144 @@ bool action_start_sfm(AppState& state, bool additive_only) {
     return started;
 }
 
+bool action_start_dense_mvs(AppState& state) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Ya hay un cálculo en curso. Pulsa 'Cancelar' para detenerlo.");
+        return false;
+    }
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Selecciona un grupo atómico antes de ejecutar MVS Denso.");
+        return false;
+    }
+    std::size_t reg_photos = 0;
+    for (const auto& pid : target_group->photo_ids) {
+        if (const Photo* ph = state.project.find_photo(pid)) {
+            if (!ph->excluded_blurry && ph->computed_pose.has_value()) ++reg_photos;
+        }
+    }
+    if (reg_photos < 2) {
+        state.log("MVS Denso requiere al menos 2 fotos colocadas por SfM. Pulsa 'Calcular SfM' primero.");
+        return false;
+    }
+
+    observe::sfm::MvsDenseOptions opts;
+    state.sfm_job_project_id = state.project.id;
+    const bool started = state.sfm_runner.start_dense_mvs(
+        state.project,
+        target_group->id,
+        path_from_utf8(state.project.root_directory),
+        opts);
+    if (started) {
+        state.log("Iniciando Nube Densa (PatchMatch MVS Semántico) sobre '" + target_group->name +
+                  "' (" + std::to_string(reg_photos) + " cámaras registradas)...");
+    }
+    return started;
+}
+
+bool action_start_mesh_reconstruct(AppState& state) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Ya hay un cálculo en curso. Pulsa 'Cancelar' para detenerlo.");
+        return false;
+    }
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Selecciona un grupo atómico antes de generar la malla 3D.");
+        return false;
+    }
+    if (target_group->environment.points.size() < 16) {
+        state.log("Se necesitan al menos 16 puntos 3D para generar malla. Ejecuta SfM o Nube Densa primero.");
+        return false;
+    }
+
+    observe::sfm::MeshReconstructOptions opts;
+    state.sfm_job_project_id = state.project.id;
+    const bool started = state.sfm_runner.start_mesh_reconstruct(
+        state.project,
+        target_group->id,
+        opts);
+    if (started) {
+        state.log("Generando Malla 3D coloreada (TSDF + suavizado Taubin) desde " +
+                  std::to_string(target_group->environment.points.size()) + " puntos en '" + target_group->name + "'...");
+    }
+    return started;
+}
+
+void action_export_point_cloud(AppState& state) {
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group || target_group->environment.points.empty()) {
+        state.log("No hay puntos 3D en el grupo activo para exportar.");
+        return;
+    }
+    std::unordered_set<std::string> hidden_islands;
+    for (const auto& isl : target_group->environment.islands) {
+        if (!isl.visible) hidden_islands.insert(isl.id);
+    }
+    std::vector<EnvironmentPoint> pts;
+    pts.reserve(target_group->environment.points.size());
+    for (const auto& pt : target_group->environment.points) {
+        if (!pt.island_id.empty() && hidden_islands.count(pt.island_id)) continue;
+        if (state.model_only_filter) {
+            if (!state.project.effective_policy(target_group->id, pt.semantic_class).include_in_mesh) continue;
+        }
+        pts.push_back(pt);
+    }
+    if (pts.empty()) {
+        state.log("No hay puntos visibles para exportar.");
+        return;
+    }
+    const std::string def_name = sanitize_filename_component(target_group->name) + "_nube.ply";
+    auto picked = save_point_cloud_ply_dialog(def_name);
+    if (!picked) return;
+
+    std::string err;
+    if (observe::sfm::export_point_cloud_ply(pts, *picked, &err)) {
+        state.log("Nube exportada (" + std::to_string(pts.size()) + " pts): " + path_to_utf8(*picked));
+    } else {
+        state.log("Error al exportar nube PLY: " + err);
+    }
+}
+
+void action_export_mesh(AppState& state, const ModelAsset* explicit_model = nullptr) {
+    const ModelAsset* target = explicit_model;
+    std::string group_name = "malla";
+    if (!target) {
+        Group* target_group = resolve_editable_atomic_group(state);
+        if (target_group) {
+            group_name = target_group->name;
+            for (const auto& m : target_group->models) {
+                if (!m.preview.vertices.empty() && !m.preview.indices.empty()) {
+                    target = &m;
+                    break;
+                }
+            }
+        }
+    } else {
+        group_name = target->name;
+    }
+    if (!target || target->preview.vertices.empty() || target->preview.indices.empty()) {
+        state.log("No hay ninguna malla 3D generada o importada para exportar. Pulsa 'Malla 3D' primero.");
+        return;
+    }
+
+    const std::string def_name = sanitize_filename_component(group_name) + ".ply";
+    auto picked = save_mesh_dialog(def_name);
+    if (!picked) return;
+
+    std::string ext = path_to_utf8(picked->extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string err;
+    const bool ok = (ext == ".obj")
+        ? observe::sfm::export_mesh_obj(target->preview, *picked, &err)
+        : observe::sfm::export_mesh_ply(target->preview, *picked, &err);
+    if (ok) {
+        state.log("Malla 3D exportada (" + std::to_string(target->preview.indices.size() / 3) +
+                  " tris): " + path_to_utf8(*picked));
+    } else {
+        state.log("Error al exportar malla 3D: " + err);
+    }
+}
+
 void move_selected_object_3d(AppState& state,
                              const ResolvedGroupScene& scene,
                              const glm::dvec3& delta_pos,
@@ -1024,7 +1164,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 0.5 — Fotogrametría RootSIFT, Multi-Isla y Semántica",
+        "Observe 0.6 — Fotogrametría Completa (SfM + MVS Denso + Malla 3D)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -1098,6 +1238,43 @@ int main(int argc, char* argv[]) {
                     state.log(sfm_res->summary.empty() ? "SfM cancelado por el usuario." : sfm_res->summary);
                 } else {
                     state.log("[SfM ERROR] " + sfm_res->error);
+                    state.bottom_tab = 1;
+                }
+            }
+            state.sfm_job_project_id.clear();
+        }
+        if (auto mvs_res = state.sfm_runner.take_finished_mvs_result()) {
+            if (!state.sfm_job_project_id.empty() && state.sfm_job_project_id == state.project.id) {
+                for (const auto& l : mvs_res->logs) {
+                    state.log("[MVS] " + l);
+                }
+                if (mvs_res->success) {
+                    observe::sfm::apply_mvs_dense_to_project(state.project, mvs_res->group_id, *mvs_res);
+                    state.show_point_cloud = true;
+                    state.log(mvs_res->summary);
+                } else if (mvs_res->cancelled) {
+                    state.log(mvs_res->summary.empty() ? "MVS Denso cancelado por el usuario." : mvs_res->summary);
+                } else {
+                    state.log("[MVS ERROR] " + mvs_res->error);
+                    state.bottom_tab = 1;
+                }
+            }
+            state.sfm_job_project_id.clear();
+        }
+        if (auto mesh_res = state.sfm_runner.take_finished_mesh_result()) {
+            if (!state.sfm_job_project_id.empty() && state.sfm_job_project_id == state.project.id) {
+                for (const auto& l : mesh_res->logs) {
+                    state.log("[Malla] " + l);
+                }
+                if (mesh_res->success) {
+                    observe::sfm::apply_mesh_result_to_project(state.project, mesh_res->group_id, *mesh_res);
+                    state.show_models_solid = true;
+                    state.show_models_wireframe = false; // Show clean colored solid surface by default
+                    state.log(mesh_res->summary);
+                } else if (mesh_res->cancelled) {
+                    state.log(mesh_res->summary.empty() ? "Generación de malla cancelada por el usuario." : mesh_res->summary);
+                } else {
+                    state.log("[Malla ERROR] " + mesh_res->error);
                     state.bottom_tab = 1;
                 }
             }
@@ -1624,6 +1801,13 @@ int main(int argc, char* argv[]) {
                     action_import_model(state);
                 }
                 ImGui::Separator();
+                if (ImGui::MenuItem("Exportar nube de puntos (.ply)...")) {
+                    action_export_point_cloud(state);
+                }
+                if (ImGui::MenuItem("Exportar malla 3D (.ply / .obj)...")) {
+                    action_export_mesh(state);
+                }
+                ImGui::Separator();
                 if (ImGui::MenuItem("Cargar proyecto Demo (Plaza del Reloj)")) {
                     state.sfm_runner.request_cancel();
                     state.sfm_job_project_id.clear();
@@ -1679,16 +1863,24 @@ int main(int argc, char* argv[]) {
             }
 
             if (ImGui::BeginMenu("Pipeline")) {
-                const bool sfm_busy = state.sfm_runner.is_running();
-                if (ImGui::MenuItem("Calcular Poses y Entorno (SfM Completo)", nullptr, false, !sfm_busy)) {
+                const bool job_busy = state.sfm_runner.is_running();
+                if (ImGui::MenuItem("1. Calcular Poses y Entorno (SfM Completo)", nullptr, false, !job_busy)) {
                     action_start_sfm(state, false);
                 }
-                if (ImGui::MenuItem("Actualizar Aditivo (Solo fotos nuevas)", nullptr, false, !sfm_busy)) {
+                if (ImGui::MenuItem("   Actualizar Aditivo (Solo fotos nuevas)", nullptr, false, !job_busy)) {
                     action_start_sfm(state, true);
                 }
-                if (ImGui::MenuItem("Cancelar cálculo SfM", nullptr, false, sfm_busy)) {
+                ImGui::Separator();
+                if (ImGui::MenuItem("2. Reconstruir Nube Densa (MVS Semántico)", nullptr, false, !job_busy)) {
+                    action_start_dense_mvs(state);
+                }
+                if (ImGui::MenuItem("3. Generar Malla 3D Coloreada (TSDF + Suavizado)", nullptr, false, !job_busy)) {
+                    action_start_mesh_reconstruct(state);
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Cancelar cálculo en curso", nullptr, false, job_busy)) {
                     state.sfm_runner.request_cancel();
-                    state.log("Solicitando cancelación de SfM...");
+                    state.log("Solicitando cancelación del cálculo...");
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Validar semántica y priors del grupo")) {
@@ -2000,9 +2192,9 @@ int main(int argc, char* argv[]) {
             ImGui::SameLine();
             if (state.sfm_runner.is_running()) {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.30f, 0.18f, 1.0f));
-                if (ImGui::Button(" Cancelar SfM ")) {
+                if (ImGui::Button(" Cancelar ")) {
                     state.sfm_runner.request_cancel();
-                    state.log("Solicitando cancelación de SfM...");
+                    state.log("Solicitando cancelación del cálculo...");
                 }
                 ImGui::PopStyleColor();
             } else {
@@ -2016,12 +2208,14 @@ int main(int argc, char* argv[]) {
                 ImGui::PopStyleColor();
 
                 bool has_existing_computed = false;
+                bool has_points_for_mesh = false;
                 if (resolved_opt) {
                     std::size_t comp_n = 0;
                     for (const auto& cam : resolved_opt->cameras) {
                         if (cam.world_computed_pose.has_value()) ++comp_n;
                     }
                     has_existing_computed = (comp_n >= 2);
+                    has_points_for_mesh = (resolved_opt->environment_points.size() >= 16);
                 }
                 if (has_existing_computed) {
                     ImGui::SameLine();
@@ -2031,6 +2225,27 @@ int main(int argc, char* argv[]) {
                     }
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip("Registra solo fotos nuevas sobre las poses SfM ya calculadas (Regla R-09)");
+                    }
+                    ImGui::PopStyleColor();
+
+                    ImGui::SameLine();
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.58f, 0.72f, 1.0f));
+                    if (ImGui::Button("Nube Densa")) {
+                        action_start_dense_mvs(state);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("PatchMatch MVS Semántico: genera decenas de miles de puntos 3D RGB orientados respetando máscaras y reflejos");
+                    }
+                    ImGui::PopStyleColor();
+                }
+                if (has_points_for_mesh) {
+                    ImGui::SameLine();
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.56f, 0.34f, 0.78f, 1.0f));
+                    if (ImGui::Button("Malla 3D")) {
+                        action_start_mesh_reconstruct(state);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Reconstruye malla 3D coloreada TSDF + suavizado Taubin preservando aristas (exportable a .PLY/.OBJ)");
                     }
                     ImGui::PopStyleColor();
                 }
@@ -2706,22 +2921,47 @@ int main(int argc, char* argv[]) {
 
                 // ---- Tab 4: Models & Textures ----
                 if (ImGui::BeginTabItem("Modelos")) {
-                    if (ImGui::Button("+ Importar Modelo 3D (.obj/.ply/.gltf/.fbx)")) {
+                    const bool busy_mod = state.sfm_runner.is_running();
+                    ImGui::BeginDisabled(busy_mod);
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.56f, 0.34f, 0.78f, 1.0f));
+                    if (ImGui::Button("Generar Malla 3D (TSDF)", ImVec2(-1.0f, 0.0f))) {
+                        action_start_mesh_reconstruct(state);
+                    }
+                    ImGui::PopStyleColor();
+                    ImGui::EndDisabled();
+
+                    if (ImGui::Button("+ Importar Modelo 3D")) {
                         action_import_model(state);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Exportar Nube (.ply)")) {
+                        action_export_point_cloud(state);
                     }
                     ImGui::Separator();
                     if (resolved_opt) {
                         ImGui::Text("Modelos visibles (%zu)", resolved_opt->models.size());
-                        for (const auto& m : resolved_opt->models) {
+                        for (std::size_t mi = 0; mi < resolved_opt->models.size(); ++mi) {
+                            const auto& m = resolved_opt->models[mi];
+                            ImGui::PushID(static_cast<int>(mi));
                             ImGui::BulletText("%s", m.asset.name.c_str());
-                            ImGui::TextDisabled("   Capa: %s | %zu verts, %zu tris",
+                            ImGui::TextDisabled("   Capa: %s | %zu verts, %zu tris%s",
                                                 std::string(to_string(m.asset.layer)).c_str(),
                                                 m.asset.preview.vertices.size(),
-                                                m.asset.preview.indices.size() / 3);
+                                                m.asset.preview.indices.size() / 3,
+                                                m.asset.preview.colors.size() == m.asset.preview.vertices.size() && !m.asset.preview.colors.empty()
+                                                    ? " [RGB]" : "");
                             if (!m.asset.instance_id.empty()) {
                                 ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.22f, 1.0f), "   InstanceId: %s",
                                                    m.asset.instance_id.c_str());
                             }
+                            if (!m.asset.preview.vertices.empty() && !m.asset.preview.indices.empty()) {
+                                ImGui::Indent(14.0f);
+                                if (ImGui::SmallButton("Exportar .PLY / .OBJ")) {
+                                    action_export_mesh(state, &m.asset);
+                                }
+                                ImGui::Unindent(14.0f);
+                            }
+                            ImGui::PopID();
                         }
                     }
                     if (!state.project.groups.empty()) {
@@ -2790,19 +3030,27 @@ int main(int argc, char* argv[]) {
             ImGui::SameLine();
             const SfmProgressSnapshot sfm_prog = state.sfm_runner.progress();
             if (sfm_prog.running) {
-                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.24f, 0.78f, 0.44f, 1.0f));
+                const ImVec4 bar_col = (sfm_prog.job_kind == ComputeJobKind::DenseMvs)
+                    ? ImVec4(0.18f, 0.72f, 0.86f, 1.0f)
+                    : (sfm_prog.job_kind == ComputeJobKind::MeshReconstruct)
+                        ? ImVec4(0.64f, 0.42f, 0.88f, 1.0f)
+                        : ImVec4(0.24f, 0.78f, 0.44f, 1.0f);
+                const char* job_tag = (sfm_prog.job_kind == ComputeJobKind::DenseMvs)
+                    ? "MVS"
+                    : (sfm_prog.job_kind == ComputeJobKind::MeshReconstruct) ? "Malla" : "SfM";
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, bar_col);
                 char pbuf[64];
-                std::snprintf(pbuf, sizeof(pbuf), "SfM %.0f%%", sfm_prog.fraction * 100.0f);
-                ImGui::ProgressBar(sfm_prog.fraction, ImVec2(140.0f, 16.0f), pbuf);
+                std::snprintf(pbuf, sizeof(pbuf), "%s %.0f%%", job_tag, sfm_prog.fraction * 100.0f);
+                ImGui::ProgressBar(sfm_prog.fraction, ImVec2(145.0f, 16.0f), pbuf);
                 ImGui::PopStyleColor();
                 ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.38f, 0.92f, 0.56f, 1.0f), "%s: %s",
+                ImGui::TextColored(bar_col, "%s: %s",
                                    sfm_prog.stage.c_str(), sfm_prog.detail.c_str());
                 ImGui::SameLine();
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.24f, 0.20f, 1.0f));
                 if (ImGui::SmallButton("Cancelar")) {
                     state.sfm_runner.request_cancel();
-                    state.log("Solicitando cancelación de SfM...");
+                    state.log("Solicitando cancelación del cálculo...");
                 }
                 ImGui::PopStyleColor();
             } else {
@@ -3208,7 +3456,7 @@ int main(int argc, char* argv[]) {
             ImGui::Text("Tienes cambios sin guardar en el proyecto '%s'.", state.project.name.c_str());
             if (state.sfm_runner.is_running()) {
                 ImGui::TextColored(ImVec4(0.98f, 0.65f, 0.22f, 1.0f),
-                                   "Aviso: hay un cálculo SfM en curso; si sales ahora se cancelará.");
+                                   "Aviso: hay un cálculo en curso; si sales ahora se cancelará.");
             }
             ImGui::Spacing();
             ImGui::Separator();
@@ -3290,7 +3538,8 @@ int main(int argc, char* argv[]) {
                         }
                         gpu_points.push_back({glm::vec3(pt.position), pt.color});
                     }
-                    renderer.draw_point_cloud(gpu_points, 4.5f);
+                    const float pt_sz = (gpu_points.size() > 15000) ? 2.8f : 4.5f;
+                    renderer.draw_point_cloud(gpu_points, pt_sz);
                 }
 
                 // Draw distinct colored bounding boxes for SfM islands + 3D Gizmo on selected island
@@ -3330,8 +3579,15 @@ int main(int argc, char* argv[]) {
                     const glm::vec3 base_col = (m.asset.layer == ModelLayer::InstanceSubmesh)
                         ? glm::vec3(0.95f, 0.78f, 0.20f)
                         : glm::mix(m.source_group_color, glm::vec3(0.75f), 0.45f);
+                    const bool has_vcol = (!m.asset.preview.colors.empty() &&
+                                           m.asset.preview.colors.size() == m.asset.preview.vertices.size());
                     if (state.show_models_solid) {
-                        renderer.draw_mesh_shaded(m.asset.preview.vertices, m.asset.preview.indices, world_m, base_col, 0.32f);
+                        if (has_vcol) {
+                            renderer.draw_mesh_colored(m.asset.preview.vertices, m.asset.preview.colors,
+                                                       m.asset.preview.indices, world_m, 1.0f);
+                        } else {
+                            renderer.draw_mesh_shaded(m.asset.preview.vertices, m.asset.preview.indices, world_m, base_col, 0.32f);
+                        }
                     }
                     if (state.show_models_wireframe) {
                         renderer.draw_mesh_wireframe(m.asset.preview.vertices, m.asset.preview.indices, world_m, base_col);

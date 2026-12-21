@@ -26,17 +26,19 @@ bool SfmJobRunner::start(observe::core::Project project_snapshot,
     if (running_.load(std::memory_order_acquire)) {
         return false;
     }
-    // Join any previous finished thread before starting a new one
     if (worker_.joinable()) {
         worker_.join();
     }
 
     cancel_.store(false, std::memory_order_release);
-    finished_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(mtx_);
         result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
         progress_.running = true;
+        progress_.job_kind = ComputeJobKind::Sfm;
         progress_.fraction = 0.0f;
         progress_.stage = "Iniciando SfM";
         progress_.detail = "Preparando fotos del grupo...";
@@ -66,7 +68,115 @@ bool SfmJobRunner::start(observe::core::Project project_snapshot,
             progress_.fraction = 1.0f;
         }
         running_.store(false, std::memory_order_release);
-        finished_.store(true, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::Sfm), std::memory_order_release);
+    });
+
+    return true;
+}
+
+bool SfmJobRunner::start_dense_mvs(observe::core::Project project_snapshot,
+                                   std::string group_id,
+                                   std::filesystem::path project_root,
+                                   observe::sfm::MvsDenseOptions options) {
+    if (running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    cancel_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
+        progress_.running = true;
+        progress_.job_kind = ComputeJobKind::DenseMvs;
+        progress_.fraction = 0.0f;
+        progress_.stage = "Iniciando MVS Denso";
+        progress_.detail = "Preparando vistas registradas y máscaras...";
+        progress_.group_id = group_id;
+    }
+    running_.store(true, std::memory_order_release);
+
+    worker_ = std::thread([this,
+                           proj = std::move(project_snapshot),
+                           gid = std::move(group_id),
+                           root = std::move(project_root),
+                           opts = std::move(options)]() mutable {
+        auto cb = [this](const observe::sfm::SfmProgress& p) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            progress_.fraction = p.fraction;
+            progress_.stage = p.stage;
+            progress_.detail = p.detail;
+        };
+
+        observe::sfm::MvsDenseResult res = observe::sfm::MvsDenseEngine::reconstruct_dense_group(
+            proj, gid, root, opts, &cancel_, cb);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            mvs_result_ = std::move(res);
+            progress_.running = false;
+            progress_.fraction = 1.0f;
+        }
+        running_.store(false, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::DenseMvs), std::memory_order_release);
+    });
+
+    return true;
+}
+
+bool SfmJobRunner::start_mesh_reconstruct(observe::core::Project project_snapshot,
+                                          std::string group_id,
+                                          observe::sfm::MeshReconstructOptions options) {
+    if (running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    cancel_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
+        progress_.running = true;
+        progress_.job_kind = ComputeJobKind::MeshReconstruct;
+        progress_.fraction = 0.0f;
+        progress_.stage = "Iniciando Malla 3D";
+        progress_.detail = "Preparando volumen TSDF...";
+        progress_.group_id = group_id;
+    }
+    running_.store(true, std::memory_order_release);
+
+    worker_ = std::thread([this,
+                           proj = std::move(project_snapshot),
+                           gid = std::move(group_id),
+                           opts = std::move(options)]() mutable {
+        auto cb = [this](const observe::sfm::SfmProgress& p) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            progress_.fraction = p.fraction;
+            progress_.stage = p.stage;
+            progress_.detail = p.detail;
+        };
+
+        observe::sfm::MeshReconstructResult res = observe::sfm::MeshReconstructor::reconstruct_group_mesh(
+            proj, gid, opts, &cancel_, cb);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            mesh_result_ = std::move(res);
+            progress_.running = false;
+            progress_.fraction = 1.0f;
+        }
+        running_.store(false, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::MeshReconstruct), std::memory_order_release);
     });
 
     return true;
@@ -82,23 +192,54 @@ void SfmJobRunner::cancel_and_join() {
         worker_.join();
     }
     running_.store(false, std::memory_order_release);
-    finished_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
     std::lock_guard<std::mutex> lk(mtx_);
     result_.reset();
+    mvs_result_.reset();
+    mesh_result_.reset();
     progress_.running = false;
+    progress_.job_kind = ComputeJobKind::None;
 }
 
 std::optional<observe::sfm::SfmResult> SfmJobRunner::take_finished_result() {
-    if (!finished_.load(std::memory_order_acquire)) {
+    if (finished_kind_.load(std::memory_order_acquire) != static_cast<int>(ComputeJobKind::Sfm)) {
         return std::nullopt;
     }
     if (worker_.joinable()) {
         worker_.join();
     }
-    finished_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
     std::lock_guard<std::mutex> lk(mtx_);
     auto out = std::move(result_);
     result_.reset();
+    return out;
+}
+
+std::optional<observe::sfm::MvsDenseResult> SfmJobRunner::take_finished_mvs_result() {
+    if (finished_kind_.load(std::memory_order_acquire) != static_cast<int>(ComputeJobKind::DenseMvs)) {
+        return std::nullopt;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto out = std::move(mvs_result_);
+    mvs_result_.reset();
+    return out;
+}
+
+std::optional<observe::sfm::MeshReconstructResult> SfmJobRunner::take_finished_mesh_result() {
+    if (finished_kind_.load(std::memory_order_acquire) != static_cast<int>(ComputeJobKind::MeshReconstruct)) {
+        return std::nullopt;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto out = std::move(mesh_result_);
+    mesh_result_.reset();
     return out;
 }
 

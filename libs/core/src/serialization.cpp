@@ -425,6 +425,9 @@ std::string serialize_project_to_json(const Project& project) {
             w.StartObject();
             w.Key("position"); write_vec3(w, pt.position);
             w.Key("color"); write_vec3f(w, pt.color);
+            if (pt.has_normal) {
+                w.Key("normal"); write_vec3f(w, pt.normal);
+            }
             w.Key("semantic_class"); write_str(w, to_string(pt.semantic_class));
             if (!pt.instance_id.empty()) {
                 w.Key("instance_id"); write_str(w, pt.instance_id);
@@ -490,6 +493,14 @@ std::string serialize_project_to_json(const Project& project) {
                 write_vec3f(w, v);
             }
             w.EndArray();
+            if (!m.preview.colors.empty() && m.preview.colors.size() == m.preview.vertices.size()) {
+                w.Key("preview_colors");
+                w.StartArray();
+                for (const auto& c : m.preview.colors) {
+                    write_vec3f(w, c);
+                }
+                w.EndArray();
+            }
             w.Key("preview_indices");
             w.StartArray();
             for (const auto idx : m.preview.indices) {
@@ -817,6 +828,10 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                         EnvironmentPoint pt;
                         pt.position = read_vec3(ptv, "position", {0.0, 0.0, 0.0});
                         pt.color = read_vec3f(ptv, "color", {0.8f, 0.8f, 0.8f});
+                        if (ptv.HasMember("normal")) {
+                            pt.normal = read_vec3f(ptv, "normal", {0.0f, 1.0f, 0.0f});
+                            pt.has_normal = true;
+                        }
                         if (auto cls = semantic_class_from_string(read_str(ptv, "semantic_class", "Static"))) {
                             pt.semantic_class = *cls;
                         }
@@ -894,6 +909,18 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                                 const float vz = static_cast<float>(vv[2].GetDouble());
                                 if (std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)) {
                                     m.preview.vertices.emplace_back(vx, vy, vz);
+                                }
+                            }
+                        }
+                    }
+                    if (mv.HasMember("preview_colors") && mv["preview_colors"].IsArray()) {
+                        for (const auto& cv : mv["preview_colors"].GetArray()) {
+                            if (cv.IsArray() && cv.Size() == 3 && cv[0].IsNumber() && cv[1].IsNumber() && cv[2].IsNumber()) {
+                                const float r = static_cast<float>(cv[0].GetDouble());
+                                const float g_c = static_cast<float>(cv[1].GetDouble());
+                                const float b = static_cast<float>(cv[2].GetDouble());
+                                if (std::isfinite(r) && std::isfinite(g_c) && std::isfinite(b)) {
+                                    m.preview.colors.emplace_back(r, g_c, b);
                                 }
                             }
                         }

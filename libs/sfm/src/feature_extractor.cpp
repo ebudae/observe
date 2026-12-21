@@ -466,7 +466,7 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
         };
         std::array<std::vector<RawExtremum>, kGridX * kGridY> cells;
 
-        const float contrast_thresh = 3.0f; // ~0.012 on [0..1] scale (rich indoor contrast coverage)
+        const float contrast_thresh = 1.8f; // Captures fine indoor furniture/wall texture for higher SfM recall
         const int border = 6;
 
         for (int s = 1; s <= S; ++s) {
