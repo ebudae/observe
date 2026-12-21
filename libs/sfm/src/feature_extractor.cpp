@@ -17,66 +17,103 @@ namespace {
 
 using namespace observe::core;
 
-struct BriefPair {
-    float x1, y1, x2, y2;
+constexpr float kPiF = 3.14159265358979323846f;
+constexpr float kTwoPiF = 6.28318530717958647692f;
+
+// Deterministic sparse +/-1 random projection table mapping 128-D RootSIFT -> 256-bit SimHash
+// for sub-millisecond coarse visual loop-closure pre-filtering!
+struct SimHashBit {
+    std::uint8_t idx[8];
+    std::int8_t sgn[8];
 };
 
-// Deterministic 256-bit rotated rBRIEF sampling pattern inside a circular patch of radius 12.
-const std::array<BriefPair, 256>& brief_pattern() {
-    static const std::array<BriefPair, 256> kPattern = []() {
-        std::array<BriefPair, 256> pat{};
-        std::uint32_t rng = 0x5EED2026u;
-        auto next_u = [&]() -> double {
+const std::array<SimHashBit, 256>& simhash_table() {
+    static const std::array<SimHashBit, 256> kTable = []() {
+        std::array<SimHashBit, 256> tbl{};
+        std::uint32_t rng = 0x51F72026u;
+        auto next_u = [&]() -> std::uint32_t {
             rng ^= rng << 13;
             rng ^= rng >> 17;
             rng ^= rng << 5;
-            return static_cast<double>(rng) / 4294967296.0;
+            return rng;
         };
-        auto next_gauss = [&]() -> float {
-            const double u1 = std::max(1e-7, next_u());
-            const double u2 = next_u();
-            const double g = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2);
-            return static_cast<float>(std::clamp(g * 4.2, -11.5, 11.5));
-        };
-        for (std::size_t i = 0; i < 256; ++i) {
-            float x1 = next_gauss(), y1 = next_gauss();
-            float x2 = next_gauss(), y2 = next_gauss();
-            // Ensure minimum separation for discriminative gradient comparisons
-            if ((x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2) < 4.0f) {
-                x2 = std::clamp(-x1, -11.5f, 11.5f);
-                y2 = std::clamp(-y1, -11.5f, 11.5f);
+        for (std::size_t b = 0; b < 256; ++b) {
+            for (int k = 0; k < 8; ++k) {
+                tbl[b].idx[k] = static_cast<std::uint8_t>(next_u() & 127u);
+                tbl[b].sgn[k] = (k < 4) ? static_cast<std::int8_t>(1) : static_cast<std::int8_t>(-1);
             }
-            pat[i] = {x1, y1, x2, y2};
         }
-        return pat;
+        return tbl;
     }();
-    return kPattern;
+    return kTable;
 }
 
-std::vector<float> gaussian_blur_5(const std::vector<float>& src, int w, int h) {
-    static constexpr float k[5] = {1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f};
+std::array<std::uint64_t, 4> compute_simhash(const std::array<std::uint8_t, 128>& desc) noexcept {
+    const auto& tbl = simhash_table();
+    std::array<std::uint64_t, 4> sig{0, 0, 0, 0};
+    for (std::size_t b = 0; b < 256; ++b) {
+        int acc = 0;
+        const auto& row = tbl[b];
+        for (int k = 0; k < 8; ++k) {
+            acc += static_cast<int>(row.sgn[k]) * static_cast<int>(desc[row.idx[k]]);
+        }
+        if (acc > 0) {
+            sig[b >> 6] |= (1ull << (b & 63u));
+        }
+    }
+    return sig;
+}
+
+std::vector<float> gaussian_blur_sigma(const std::vector<float>& src, int w, int h, float sigma) {
+    if (sigma < 0.25f) return src;
+    const int rad = std::clamp(static_cast<int>(std::ceil(3.0f * sigma)), 1, 16);
+    std::vector<float> kern(static_cast<std::size_t>(2 * rad + 1));
+    const float inv_2s2 = 1.0f / (2.0f * sigma * sigma);
+    float sum = 0.0f;
+    for (int d = -rad; d <= rad; ++d) {
+        const float val = std::exp(-static_cast<float>(d * d) * inv_2s2);
+        kern[static_cast<std::size_t>(d + rad)] = val;
+        sum += val;
+    }
+    for (float& v : kern) v /= sum;
+
     std::vector<float> tmp(static_cast<std::size_t>(w) * h, 0.0f);
     std::vector<float> dst(static_cast<std::size_t>(w) * h, 0.0f);
 
     for (int y = 0; y < h; ++y) {
         const std::size_t row = static_cast<std::size_t>(y) * w;
         for (int x = 0; x < w; ++x) {
-            float s = 0.0f;
-            for (int d = -2; d <= 2; ++d) {
+            float acc = 0.0f;
+            for (int d = -rad; d <= rad; ++d) {
                 const int sx = std::clamp(x + d, 0, w - 1);
-                s += src[row + static_cast<std::size_t>(sx)] * k[d + 2];
+                acc += src[row + static_cast<std::size_t>(sx)] * kern[static_cast<std::size_t>(d + rad)];
             }
-            tmp[row + static_cast<std::size_t>(x)] = s;
+            tmp[row + static_cast<std::size_t>(x)] = acc;
         }
     }
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
-            float s = 0.0f;
-            for (int d = -2; d <= 2; ++d) {
+            float acc = 0.0f;
+            for (int d = -rad; d <= rad; ++d) {
                 const int sy = std::clamp(y + d, 0, h - 1);
-                s += tmp[static_cast<std::size_t>(sy) * w + static_cast<std::size_t>(x)] * k[d + 2];
+                acc += tmp[static_cast<std::size_t>(sy) * w + static_cast<std::size_t>(x)] *
+                       kern[static_cast<std::size_t>(d + rad)];
             }
-            dst[static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x)] = s;
+            dst[static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x)] = acc;
+        }
+    }
+    return dst;
+}
+
+std::vector<float> downsample_half(const std::vector<float>& src, int sw, int sh, int& dw, int& dh) {
+    dw = std::max(1, sw / 2);
+    dh = std::max(1, sh / 2);
+    std::vector<float> dst(static_cast<std::size_t>(dw) * dh, 0.0f);
+    for (int y = 0; y < dh; ++y) {
+        const int sy = std::min(y * 2, sh - 1);
+        for (int x = 0; x < dw; ++x) {
+            const int sx = std::min(x * 2, sw - 1);
+            dst[static_cast<std::size_t>(y) * dw + x] = src[static_cast<std::size_t>(sy) * sw + sx];
         }
     }
     return dst;
@@ -111,24 +148,6 @@ std::vector<float> downsample_bilinear_gray(const std::vector<float>& src, int s
     return dst;
 }
 
-inline float sample_bilinear(const std::vector<float>& img, int w, int h, float x, float y) noexcept {
-    const float cx = std::clamp(x, 0.0f, static_cast<float>(w - 1));
-    const float cy = std::clamp(y, 0.0f, static_cast<float>(h - 1));
-    const int x0 = static_cast<int>(cx);
-    const int y0 = static_cast<int>(cy);
-    const int x1 = std::min(x0 + 1, w - 1);
-    const int y1 = std::min(y0 + 1, h - 1);
-    const float tx = cx - static_cast<float>(x0);
-    const float ty = cy - static_cast<float>(y0);
-    const float v00 = img[static_cast<std::size_t>(y0) * w + x0];
-    const float v10 = img[static_cast<std::size_t>(y0) * w + x1];
-    const float v01 = img[static_cast<std::size_t>(y1) * w + x0];
-    const float v11 = img[static_cast<std::size_t>(y1) * w + x1];
-    const float top = v00 + (v10 - v00) * tx;
-    const float bot = v01 + (v11 - v01) * tx;
-    return top + (bot - top) * ty;
-}
-
 bool point_in_polygon_uv(const std::vector<glm::vec2>& poly, float u, float v) noexcept {
     if (poly.size() < 3) return false;
     bool inside = false;
@@ -161,7 +180,6 @@ void query_photo_semantics_at_uv(const Project& project,
         return;
     }
 
-    // Fallback: evaluate vector regions (last matching region wins)
     for (const auto& reg : photo.regions) {
         if (point_in_polygon_uv(reg.polygon_uv, u, v)) {
             out_cls = reg.semantic_class;
@@ -217,6 +235,124 @@ std::vector<unsigned char> orient_rgba_buffer(const unsigned char* src, int sw, 
     return std::vector<unsigned char>(src, src + static_cast<std::size_t>(sw) * sh * 4);
 }
 
+// Compute 128-D RootSIFT descriptor at (x, y, sigma_oct, angle) on precomputed gradient magnitude/orientation maps.
+std::array<std::uint8_t, 128> build_rootsift_descriptor(
+    const std::vector<float>& grad_mag,
+    const std::vector<float>& grad_ori,
+    int w,
+    int h,
+    float x,
+    float y,
+    float sigma_oct,
+    float angle) {
+    float hist[4][4][8]{};
+
+    const float ca = std::cos(-angle);
+    const float sa = std::sin(-angle);
+    const float hist_width = 3.0f * sigma_oct;
+    const int rad = std::clamp(static_cast<int>(std::round(hist_width * 1.41421356f * 2.5f)), 4, 24);
+    const int ix0 = static_cast<int>(std::round(x));
+    const int iy0 = static_cast<int>(std::round(y));
+
+    for (int dy = -rad; dy <= rad; ++dy) {
+        const int py = iy0 + dy;
+        if (py < 1 || py >= h - 1) continue;
+        const float fdy = static_cast<float>(py) - y;
+        const std::size_t row = static_cast<std::size_t>(py) * w;
+
+        for (int dx = -rad; dx <= rad; ++dx) {
+            const int px = ix0 + dx;
+            if (px < 1 || px >= w - 1) continue;
+            const float fdx = static_cast<float>(px) - x;
+
+            const float rx = (fdx * ca - fdy * sa) / hist_width;
+            const float ry = (fdx * sa + fdy * ca) / hist_width;
+            const float cbin = rx + 1.5f;
+            const float rbin = ry + 1.5f;
+            if (rbin <= -1.0f || rbin >= 4.0f || cbin <= -1.0f || cbin >= 4.0f) continue;
+
+            const float mag = grad_mag[row + static_cast<std::size_t>(px)];
+            if (mag <= 1e-6f) continue;
+            float ori = grad_ori[row + static_cast<std::size_t>(px)] - angle;
+            while (ori < 0.0f) ori += kTwoPiF;
+            while (ori >= kTwoPiF) ori -= kTwoPiF;
+
+            const float obin = ori * (8.0f / kTwoPiF);
+            const float weight = mag * std::exp(-0.125f * (rx * rx + ry * ry));
+
+            const int r0 = static_cast<int>(std::floor(rbin));
+            const int c0 = static_cast<int>(std::floor(cbin));
+            const int o0 = static_cast<int>(std::floor(obin));
+            const float dr = rbin - static_cast<float>(r0);
+            const float dc = cbin - static_cast<float>(c0);
+            const float do_ = obin - static_cast<float>(o0);
+
+            for (int rr = 0; rr <= 1; ++rr) {
+                const int rb = r0 + rr;
+                if (rb < 0 || rb >= 4) continue;
+                const float wr = (rr == 0) ? (1.0f - dr) : dr;
+                for (int cc = 0; cc <= 1; ++cc) {
+                    const int cb = c0 + cc;
+                    if (cb < 0 || cb >= 4) continue;
+                    const float wrc = weight * wr * ((cc == 0) ? (1.0f - dc) : dc);
+                    const int ob0 = (o0 & 7);
+                    const int ob1 = ((o0 + 1) & 7);
+                    hist[rb][cb][ob0] += wrc * (1.0f - do_);
+                    hist[rb][cb][ob1] += wrc * do_;
+                }
+            }
+        }
+    }
+
+    float vec[128];
+    float norm2 = 0.0f;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            for (int o = 0; o < 8; ++o) {
+                const int idx = (r * 4 + c) * 8 + o;
+                const float v = hist[r][c][o];
+                vec[idx] = v;
+                norm2 += v * v;
+            }
+        }
+    }
+
+    // Standard SIFT L2 normalize -> clip at 0.2 -> L2 normalize
+    if (norm2 > 1e-12f) {
+        const float inv = 1.0f / std::sqrt(norm2);
+        float norm2_c = 0.0f;
+        for (float& v : vec) {
+            v = std::min(0.2f, v * inv);
+            norm2_c += v * v;
+        }
+        if (norm2_c > 1e-12f) {
+            const float inv_c = 1.0f / std::sqrt(norm2_c);
+            for (float& v : vec) v *= inv_c;
+        }
+    }
+
+    // RootSIFT (Arandjelovic & Zisserman): L1-normalize -> sqrt -> L2-normalize -> uint8 [0..255]
+    float l1 = 0.0f;
+    for (float v : vec) l1 += std::max(0.0f, v);
+    if (l1 > 1e-12f) {
+        float l2_sq = 0.0f;
+        for (float& v : vec) {
+            v = std::sqrt(std::max(0.0f, v) / l1);
+            l2_sq += v * v;
+        }
+        if (l2_sq > 1e-12f) {
+            const float inv = 1.0f / std::sqrt(l2_sq);
+            for (float& v : vec) v *= inv;
+        }
+    }
+
+    std::array<std::uint8_t, 128> out{};
+    for (std::size_t i = 0; i < 128; ++i) {
+        out[i] = static_cast<std::uint8_t>(std::clamp(std::round(vec[i] * 512.0f), 0.0f, 255.0f));
+    }
+    return out;
+}
+
 } // namespace
 
 ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
@@ -228,13 +364,12 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
                                          const FeatureExtractOptions& opts) {
     ImageFeatures out;
     out.photo_id = photo.id;
-    // Always use the actual oriented RGBA pixel dimensions so keypoints & intrinsics have exact 1:1 square pixels
-    // even if saved project metadata had pre-EXIF-rotation width/height!
+    // Always use actual oriented RGBA pixel dimensions so keypoints & intrinsics have exact 1:1 square pixels!
     out.orig_width = img_w;
     out.orig_height = img_h;
     if (!rgba || img_w < 32 || img_h < 32) return out;
 
-    // Convert RGBA to float grayscale [0..255] and cap working resolution for fast, clean extraction
+    // Convert RGBA -> grayscale [0..255] and cap working resolution
     std::vector<float> full_gray(static_cast<std::size_t>(img_w) * img_h);
     for (int y = 0; y < img_h; ++y) {
         for (int x = 0; x < img_w; ++x) {
@@ -255,128 +390,163 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
         base_gray = std::move(full_gray);
     }
 
-    const int levels = std::clamp(opts.pyramid_levels, 1, 5);
-    const int kBorder = 16;
-    const auto& pattern = brief_pattern();
-    static constexpr float kLevelWeights[5] = {0.38f, 0.25f, 0.17f, 0.12f, 0.08f};
-
-    std::vector<float> level_gray = base_gray;
-    int lw = base_w;
-    int lh = base_h;
-    float cur_scale = 1.0f;
+    const int S = std::clamp(opts.scales_per_octave, 2, 4);
+    const int num_octaves = std::clamp(opts.num_octaves, 1, 5);
+    const float sigma0 = 1.6f;
+    const float k_factor = std::pow(2.0f, 1.0f / static_cast<float>(S));
+    static constexpr float kOctaveWeights[5] = {0.42f, 0.30f, 0.18f, 0.08f, 0.02f};
 
     std::vector<FeatureKeypoint> all_kps;
-    all_kps.reserve(static_cast<std::size_t>(opts.max_keypoints) + 64);
+    all_kps.reserve(static_cast<std::size_t>(opts.max_keypoints) + 128);
 
-    for (int lvl = 0; lvl < levels; ++lvl) {
-        if (lvl > 0) {
-            cur_scale *= opts.pyramid_scale;
-            const int nw = static_cast<int>(std::round(static_cast<float>(base_w) / cur_scale));
-            const int nh = static_cast<int>(std::round(static_cast<float>(base_h) / cur_scale));
-            if (nw < 48 || nh < 48) break;
-            level_gray = downsample_bilinear_gray(base_gray, base_w, base_h, nw, nh);
-            lw = nw;
-            lh = nh;
+    // Initial base image blurred to sigma0 (assuming input pixel blur ~0.5)
+    std::vector<float> oct_base = gaussian_blur_sigma(base_gray, base_w, base_h, std::sqrt(sigma0 * sigma0 - 0.25f));
+    int ow = base_w;
+    int oh = base_h;
+    float oct_scale = 1.0f;
+
+    for (int oct = 0; oct < num_octaves; ++oct) {
+        if (ow < 40 || oh < 40) break;
+
+        // Build S + 3 Gaussian levels and S + 2 DoG levels
+        const int n_gauss = S + 3;
+        std::vector<std::vector<float>> G(static_cast<std::size_t>(n_gauss));
+        std::vector<float> sigmas(static_cast<std::size_t>(n_gauss), sigma0);
+        G[0] = oct_base;
+        for (int s = 1; s < n_gauss; ++s) {
+            const float prev_s = sigmas[static_cast<std::size_t>(s - 1)];
+            const float cur_s = prev_s * k_factor;
+            const float inc_s = std::sqrt(std::max(0.01f, cur_s * cur_s - prev_s * prev_s));
+            sigmas[static_cast<std::size_t>(s)] = cur_s;
+            G[static_cast<std::size_t>(s)] = gaussian_blur_sigma(G[static_cast<std::size_t>(s - 1)], ow, oh, inc_s);
         }
 
-        const std::vector<float> smooth = gaussian_blur_5(level_gray, lw, lh);
-        // Second Gaussian pass for ORB-style sigma ~2.0 descriptor invariance against JPEG compression & mild blur
-        const std::vector<float> desc_img = gaussian_blur_5(smooth, lw, lh);
-
-        // Compute Harris response (det(M) - 0.04 * trace(M)^2) over 3x3 structure tensor
-        std::vector<float> ixx(static_cast<std::size_t>(lw) * lh, 0.0f);
-        std::vector<float> iyy(static_cast<std::size_t>(lw) * lh, 0.0f);
-        std::vector<float> ixy(static_cast<std::size_t>(lw) * lh, 0.0f);
-
-        for (int y = 1; y < lh - 1; ++y) {
-            const std::size_t r = static_cast<std::size_t>(y) * lw;
-            for (int x = 1; x < lw - 1; ++x) {
-                const float gx = 0.5f * (smooth[r + x + 1] - smooth[r + x - 1]);
-                const float gy = 0.5f * (smooth[r + lw + x] - smooth[r - lw + x]);
-                ixx[r + x] = gx * gx;
-                iyy[r + x] = gy * gy;
-                ixy[r + x] = gx * gy;
+        const int n_dog = S + 2;
+        std::vector<std::vector<float>> D(static_cast<std::size_t>(n_dog),
+                                          std::vector<float>(static_cast<std::size_t>(ow) * oh, 0.0f));
+        for (int s = 0; s < n_dog; ++s) {
+            const auto& g0 = G[static_cast<std::size_t>(s)];
+            const auto& g1 = G[static_cast<std::size_t>(s + 1)];
+            auto& d = D[static_cast<std::size_t>(s)];
+            for (std::size_t i = 0; i < d.size(); ++i) {
+                d[i] = g1[i] - g0[i];
             }
         }
 
-        const float min_harris = 220.0f / (cur_scale * cur_scale);
-        std::vector<float> resp(static_cast<std::size_t>(lw) * lh, 0.0f);
-        for (int y = 2; y < lh - 2; ++y) {
-            for (int x = 2; x < lw - 2; ++x) {
-                float sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    const std::size_t rr = static_cast<std::size_t>(y + dy) * lw;
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const std::size_t idx = rr + static_cast<std::size_t>(x + dx);
-                        sxx += ixx[idx];
-                        syy += iyy[idx];
-                        sxy += ixy[idx];
-                    }
-                }
-                const float det = sxx * syy - sxy * sxy;
-                const float tr = sxx + syy;
-                const float h_val = det - 0.04f * tr * tr;
-                if (h_val > min_harris) {
-                    resp[static_cast<std::size_t>(y) * lw + x] = h_val;
+        // Precompute gradient magnitude & orientation maps for scales 1..S
+        std::vector<std::vector<float>> gmag(static_cast<std::size_t>(n_gauss));
+        std::vector<std::vector<float>> gori(static_cast<std::size_t>(n_gauss));
+        for (int s = 1; s <= S; ++s) {
+            const auto& img = G[static_cast<std::size_t>(s)];
+            auto& mg = gmag[static_cast<std::size_t>(s)];
+            auto& og = gori[static_cast<std::size_t>(s)];
+            mg.assign(static_cast<std::size_t>(ow) * oh, 0.0f);
+            og.assign(static_cast<std::size_t>(ow) * oh, 0.0f);
+            for (int y = 1; y < oh - 1; ++y) {
+                const std::size_t row = static_cast<std::size_t>(y) * ow;
+                for (int x = 1; x < ow - 1; ++x) {
+                    const float gx = 0.5f * (img[row + x + 1] - img[row + x - 1]);
+                    const float gy = 0.5f * (img[row + ow + x] - img[row - ow + x]);
+                    mg[row + x] = std::sqrt(gx * gx + gy * gy);
+                    float ang = std::atan2(gy, gx);
+                    if (ang < 0.0f) ang += kTwoPiF;
+                    og[row + x] = ang;
                 }
             }
         }
 
-        // Grid-distributed non-maximum suppression (16x12 tiles for wide geometric coverage)
+        // Grid-distributed 3D DoG extrema detection
         constexpr int kGridX = 16;
         constexpr int kGridY = 12;
-        struct RawCorner {
-            float x, y, r;
+        struct RawExtremum {
+            float x, y;
+            int s;
+            float sigma_oct;
+            float response;
         };
-        std::array<std::vector<RawCorner>, kGridX * kGridY> cells;
+        std::array<std::vector<RawExtremum>, kGridX * kGridY> cells;
 
-        for (int y = kBorder; y < lh - kBorder; ++y) {
-            const std::size_t row = static_cast<std::size_t>(y) * lw;
-            for (int x = kBorder; x < lw - kBorder; ++x) {
-                const float val = resp[row + x];
-                if (val <= 0.0f) continue;
+        const float contrast_thresh = 3.0f; // ~0.012 on [0..1] scale (rich indoor contrast coverage)
+        const int border = 6;
 
-                // 3x3 local maximum check
-                if (val < resp[row + x - 1] || val < resp[row + x + 1] ||
-                    val < resp[row - lw + x] || val < resp[row + lw + x] ||
-                    val < resp[row - lw + x - 1] || val < resp[row - lw + x + 1] ||
-                    val < resp[row + lw + x - 1] || val < resp[row + lw + x + 1]) {
-                    continue;
+        for (int s = 1; s <= S; ++s) {
+            const auto& dm = D[static_cast<std::size_t>(s - 1)];
+            const auto& dc = D[static_cast<std::size_t>(s)];
+            const auto& dp = D[static_cast<std::size_t>(s + 1)];
+
+            for (int y = border; y < oh - border; ++y) {
+                const std::size_t row = static_cast<std::size_t>(y) * ow;
+                for (int x = border; x < ow - border; ++x) {
+                    const float v = dc[row + x];
+                    if (std::abs(v) < contrast_thresh) continue;
+
+                    const bool is_pos = (v > 0.0f);
+                    bool extremum = true;
+                    for (int dy = -1; dy <= 1 && extremum; ++dy) {
+                        const std::size_t rr = static_cast<std::size_t>(y + dy) * ow;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const std::size_t idx = rr + static_cast<std::size_t>(x + dx);
+                            if (is_pos) {
+                                if (dm[idx] >= v || dp[idx] >= v) { extremum = false; break; }
+                                if ((dx != 0 || dy != 0) && dc[idx] >= v) { extremum = false; break; }
+                            } else {
+                                if (dm[idx] <= v || dp[idx] <= v) { extremum = false; break; }
+                                if ((dx != 0 || dy != 0) && dc[idx] <= v) { extremum = false; break; }
+                            }
+                        }
+                    }
+                    if (!extremum) continue;
+
+                    // Edge rejection via 2x2 Hessian curvature ratio (r = 10 -> (r+1)^2 / r = 12.1)
+                    const float dxx = dc[row + x + 1] - 2.0f * v + dc[row + x - 1];
+                    const float dyy = dc[row + ow + x] - 2.0f * v + dc[row - ow + x];
+                    const float dxy = 0.25f * (dc[row + ow + x + 1] - dc[row + ow + x - 1] -
+                                               dc[row - ow + x + 1] + dc[row - ow + x - 1]);
+                    const float tr = dxx + dyy;
+                    const float det = dxx * dyy - dxy * dxy;
+                    if (det <= 1e-6f || (tr * tr * 10.0f) >= (121.0f * det)) continue;
+
+                    // Subpixel quadratic refinement in x, y, s
+                    const float gx = 0.5f * (dc[row + x + 1] - dc[row + x - 1]);
+                    const float gy = 0.5f * (dc[row + ow + x] - dc[row - ow + x]);
+                    const float gs = 0.5f * (dp[row + x] - dm[row + x]);
+                    const float dss = dp[row + x] - 2.0f * v + dm[row + x];
+
+                    float sub_x = static_cast<float>(x);
+                    float sub_y = static_cast<float>(y);
+                    float sub_s = static_cast<float>(s);
+                    if (std::abs(dxx) > 1e-4f) sub_x += std::clamp(-gx / dxx, -0.5f, 0.5f);
+                    if (std::abs(dyy) > 1e-4f) sub_y += std::clamp(-gy / dyy, -0.5f, 0.5f);
+                    if (std::abs(dss) > 1e-4f) sub_s += std::clamp(-gs / dss, -0.5f, 0.5f);
+
+                    const float peak_val = std::abs(v + 0.5f * (gx * (sub_x - x) + gy * (sub_y - y) + gs * (sub_s - s)));
+                    if (peak_val < contrast_thresh) continue;
+
+                    const float sig_oct = sigma0 * std::pow(2.0f, sub_s / static_cast<float>(S));
+                    const int gx_i = std::clamp((x * kGridX) / ow, 0, kGridX - 1);
+                    const int gy_i = std::clamp((y * kGridY) / oh, 0, kGridY - 1);
+                    cells[static_cast<std::size_t>(gy_i * kGridX + gx_i)].push_back({sub_x, sub_y, s, sig_oct, peak_val});
                 }
-
-                // Subpixel parabolic refinement in X and Y
-                float sub_x = static_cast<float>(x);
-                float sub_y = static_cast<float>(y);
-                const float dl = resp[row + x - 1], dr = resp[row + x + 1];
-                const float du = resp[row - lw + x], dd = resp[row + lw + x];
-                const float denom_x = (dl - 2.0f * val + dr);
-                const float denom_y = (du - 2.0f * val + dd);
-                if (std::abs(denom_x) > 1e-4f) sub_x += std::clamp(0.5f * (dl - dr) / denom_x, -0.5f, 0.5f);
-                if (std::abs(denom_y) > 1e-4f) sub_y += std::clamp(0.5f * (du - dd) / denom_y, -0.5f, 0.5f);
-
-                const int gx = std::clamp((x * kGridX) / lw, 0, kGridX - 1);
-                const int gy = std::clamp((y * kGridY) / lh, 0, kGridY - 1);
-                cells[static_cast<std::size_t>(gy * kGridX + gx)].push_back({sub_x, sub_y, val});
             }
         }
 
-        // Strict per-level quota preserves coarse pyramid scales (1.0x..2.2x) for true scale invariance!
-        const int lvl_budget = std::max(60, static_cast<int>(std::round(static_cast<float>(opts.max_keypoints) * kLevelWeights[lvl])));
-        const int per_cell = std::max(2, (lvl_budget + kGridX * kGridY - 1) / (kGridX * kGridY));
-        std::vector<FeatureKeypoint> lvl_kps;
-        lvl_kps.reserve(static_cast<std::size_t>(lvl_budget) + 64);
+        const int oct_budget = std::max(80, static_cast<int>(std::round(static_cast<float>(opts.max_keypoints) * kOctaveWeights[oct])));
+        const int per_cell = std::max(2, (oct_budget + kGridX * kGridY - 1) / (kGridX * kGridY));
+        std::vector<FeatureKeypoint> oct_kps;
+        oct_kps.reserve(static_cast<std::size_t>(oct_budget) + 64);
 
         for (auto& cell : cells) {
             if (cell.empty()) continue;
             if (static_cast<int>(cell.size()) > per_cell) {
                 std::partial_sort(cell.begin(), cell.begin() + per_cell, cell.end(),
-                                  [](const RawCorner& a, const RawCorner& b) { return a.r > b.r; });
+                                  [](const RawExtremum& a, const RawExtremum& b) { return a.response > b.response; });
                 cell.resize(static_cast<std::size_t>(per_cell));
             }
 
-            for (const auto& c : cell) {
-                const float u = c.x / static_cast<float>(lw);
-                const float v = c.y / static_cast<float>(lh);
+            for (const auto& e : cell) {
+                const float u = (e.x + 0.5f) / static_cast<float>(ow);
+                const float v = (e.y + 0.5f) / static_cast<float>(oh);
+                if (u <= 0.0f || u >= 1.0f || v <= 0.0f || v >= 1.0f) continue;
 
                 // Rule R-05: Query semantic mask & discard excluded classes right at extraction!
                 SemanticClass cls = SemanticClass::Static;
@@ -387,63 +557,116 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
                     continue;
                 }
 
-                // Compute intensity centroid orientation inside circular patch (radius 10)
-                float m10 = 0.0f, m01 = 0.0f;
-                const int cx = static_cast<int>(std::round(c.x));
-                const int cy = static_cast<int>(std::round(c.y));
-                for (int dy = -10; dy <= 10; ++dy) {
-                    const int max_dx = static_cast<int>(std::sqrt(std::max(0.0f, 100.0f - static_cast<float>(dy * dy))));
-                    const std::size_t rr = static_cast<std::size_t>(cy + dy) * lw;
-                    for (int dx = -max_dx; dx <= max_dx; ++dx) {
-                        const float intensity = desc_img[rr + static_cast<std::size_t>(cx + dx)];
-                        m10 += static_cast<float>(dx) * intensity;
-                        m01 += static_cast<float>(dy) * intensity;
-                    }
-                }
-                const float angle = std::atan2(m01, m10);
-                const float ca = std::cos(angle);
-                const float sa = std::sin(angle);
+                // 36-bin dominant gradient orientation histogram
+                const auto& mg = gmag[static_cast<std::size_t>(e.s)];
+                const auto& og = gori[static_cast<std::size_t>(e.s)];
+                float ohist[36]{};
+                const float sig_ori = 1.5f * e.sigma_oct;
+                const int orad = std::clamp(static_cast<int>(std::round(3.0f * sig_ori)), 3, 18);
+                const float inv_2s2 = 1.0f / (2.0f * sig_ori * sig_ori);
+                const int ix = static_cast<int>(std::round(e.x));
+                const int iy = static_cast<int>(std::round(e.y));
 
-                // Compute 256-bit rotated rBRIEF descriptor on double-smoothed pyramid level (sigma ~2.0)
-                std::array<std::uint64_t, 4> desc{0, 0, 0, 0};
-                for (std::size_t b = 0; b < 256; ++b) {
-                    const auto& bp = pattern[b];
-                    const float rx1 = c.x + (bp.x1 * ca - bp.y1 * sa);
-                    const float ry1 = c.y + (bp.x1 * sa + bp.y1 * ca);
-                    const float rx2 = c.x + (bp.x2 * ca - bp.y2 * sa);
-                    const float ry2 = c.y + (bp.x2 * sa + bp.y2 * ca);
-                    if (sample_bilinear(desc_img, lw, lh, rx1, ry1) < sample_bilinear(desc_img, lw, lh, rx2, ry2)) {
-                        desc[b >> 6] |= (1ull << (b & 63u));
+                for (int dy = -orad; dy <= orad; ++dy) {
+                    const int py = iy + dy;
+                    if (py < 1 || py >= oh - 1) continue;
+                    const std::size_t rr = static_cast<std::size_t>(py) * ow;
+                    for (int dx = -orad; dx <= orad; ++dx) {
+                        const int px = ix + dx;
+                        if (px < 1 || px >= ow - 1) continue;
+                        const float r2 = static_cast<float>(dx * dx + dy * dy);
+                        if (r2 > static_cast<float>(orad * orad)) continue;
+                        const float w = mg[rr + static_cast<std::size_t>(px)] * std::exp(-r2 * inv_2s2);
+                        int bin = static_cast<int>(std::floor(og[rr + static_cast<std::size_t>(px)] * (36.0f / kTwoPiF))) % 36;
+                        if (bin < 0) bin += 36;
+                        ohist[bin] += w;
                     }
                 }
 
-                // Sample RGB color from original image
+                // Smooth orientation histogram twice
+                for (int sm = 0; sm < 2; ++sm) {
+                    float tmp[36];
+                    for (int b = 0; b < 36; ++b) {
+                        tmp[b] = (ohist[(b + 35) % 36] + ohist[b] + ohist[(b + 1) % 36]) / 3.0f;
+                    }
+                    std::copy(std::begin(tmp), std::end(tmp), std::begin(ohist));
+                }
+
+                float max_h = 0.0f;
+                int best_b = 0;
+                for (int b = 0; b < 36; ++b) {
+                    if (ohist[b] > max_h) {
+                        max_h = ohist[b];
+                        best_b = b;
+                    }
+                }
+                if (max_h <= 1e-6f) continue;
+
+                // Collect dominant peak + up to 1 strong secondary peak (>= 80% of max)
+                std::vector<float> peak_angles;
+                peak_angles.reserve(2);
+                auto emit_bin = [&](int b) {
+                    const float vl = ohist[(b + 35) % 36];
+                    const float vc = ohist[b];
+                    const float vr = ohist[(b + 1) % 36];
+                    const float denom = vl - 2.0f * vc + vr;
+                    float sub_b = static_cast<float>(b);
+                    if (std::abs(denom) > 1e-6f) sub_b += std::clamp(0.5f * (vl - vr) / denom, -0.5f, 0.5f);
+                    float ang = (sub_b + 0.5f) * (kTwoPiF / 36.0f);
+                    while (ang < 0.0f) ang += kTwoPiF;
+                    while (ang >= kTwoPiF) ang -= kTwoPiF;
+                    peak_angles.push_back(ang);
+                };
+                emit_bin(best_b);
+                int second_b = -1;
+                float second_h = 0.80f * max_h;
+                for (int b = 0; b < 36; ++b) {
+                    if (b == best_b) continue;
+                    const float vc = ohist[b];
+                    if (vc >= second_h && vc > ohist[(b + 35) % 36] && vc > ohist[(b + 1) % 36]) {
+                        second_h = vc;
+                        second_b = b;
+                    }
+                }
+                if (second_b >= 0) emit_bin(second_b);
+
                 const int ox = std::clamp(static_cast<int>(std::round(u * static_cast<float>(img_w - 1))), 0, img_w - 1);
                 const int oy = std::clamp(static_cast<int>(std::round(v * static_cast<float>(img_h - 1))), 0, img_h - 1);
                 const std::size_t ci = (static_cast<std::size_t>(oy) * img_w + ox) * 4;
+                const glm::vec3 rgb(rgba[ci + 0] / 255.0f, rgba[ci + 1] / 255.0f, rgba[ci + 2] / 255.0f);
 
-                FeatureKeypoint kp;
-                kp.px = {static_cast<double>(u) * static_cast<double>(out.orig_width),
-                         static_cast<double>(v) * static_cast<double>(out.orig_height)};
-                kp.scale = cur_scale;
-                kp.angle_rad = angle;
-                kp.response = c.r;
-                kp.color_rgb = {rgba[ci + 0] / 255.0f, rgba[ci + 1] / 255.0f, rgba[ci + 2] / 255.0f};
-                kp.semantic_class = cls;
-                kp.instance_id = std::move(inst_id);
-                kp.descriptor = desc;
-                lvl_kps.push_back(std::move(kp));
+                for (float ang : peak_angles) {
+                    FeatureKeypoint kp;
+                    kp.px = {static_cast<double>(u) * static_cast<double>(out.orig_width),
+                             static_cast<double>(v) * static_cast<double>(out.orig_height)};
+                    kp.scale = e.sigma_oct * oct_scale;
+                    kp.angle_rad = ang;
+                    kp.response = e.response;
+                    kp.color_rgb = rgb;
+                    kp.semantic_class = cls;
+                    kp.instance_id = inst_id;
+                    kp.sift_desc = build_rootsift_descriptor(mg, og, ow, oh, e.x, e.y, e.sigma_oct, ang);
+                    kp.binary_sig = compute_simhash(kp.sift_desc);
+                    oct_kps.push_back(std::move(kp));
+                }
             }
         }
 
-        if (static_cast<int>(lvl_kps.size()) > lvl_budget) {
-            std::partial_sort(lvl_kps.begin(), lvl_kps.begin() + lvl_budget, lvl_kps.end(),
+        if (static_cast<int>(oct_kps.size()) > oct_budget) {
+            std::partial_sort(oct_kps.begin(), oct_kps.begin() + oct_budget, oct_kps.end(),
                               [](const FeatureKeypoint& a, const FeatureKeypoint& b) { return a.response > b.response; });
-            lvl_kps.resize(static_cast<std::size_t>(lvl_budget));
+            oct_kps.resize(static_cast<std::size_t>(oct_budget));
         }
         all_kps.insert(all_kps.end(),
-                       std::make_move_iterator(lvl_kps.begin()),
-                       std::make_move_iterator(lvl_kps.end()));
+                       std::make_move_iterator(oct_kps.begin()),
+                       std::make_move_iterator(oct_kps.end()));
+
+        // Prepare next octave base from G[S] (exact 2*sigma0) downsampled 2x
+        int nw = 0, nh = 0;
+        oct_base = downsample_half(G[static_cast<std::size_t>(S)], ow, oh, nw, nh);
+        ow = nw;
+        oh = nh;
+        oct_scale *= 2.0f;
     }
 
     out.keypoints = std::move(all_kps);
@@ -489,6 +712,16 @@ ImageFeatures extract_features_from_file(const Project& project,
     return extract_features_from_rgba(oriented.data(), ow, oh, project, photo, group_id, opts);
 }
 
+int sift_l2_sq_dist(const std::array<std::uint8_t, 128>& a,
+                    const std::array<std::uint8_t, 128>& b) noexcept {
+    int sum = 0;
+    for (std::size_t i = 0; i < 128; ++i) {
+        const int d = static_cast<int>(a[i]) - static_cast<int>(b[i]);
+        sum += d * d;
+    }
+    return sum;
+}
+
 int hamming_distance_256(const std::array<std::uint64_t, 4>& a,
                          const std::array<std::uint64_t, 4>& b) noexcept {
     return std::popcount(a[0] ^ b[0]) +
@@ -505,13 +738,29 @@ std::vector<FeatureMatch> match_image_features(const ImageFeatures& fa,
                                                std::string_view group_id,
                                                bool prior_consistent,
                                                double ratio_thresh,
-                                               int max_hamming) {
+                                               int max_l2_dist,
+                                               std::string_view restrict_instance_id) {
     std::vector<FeatureMatch> matches;
     const std::size_t na = fa.keypoints.size();
     const std::size_t nb = fb.keypoints.size();
-    if (na < 8 || nb < 8) return matches;
+    if (na < 4 || nb < 4) return matches;
 
-    // Build effective policy matrix for this group
+    // Build filtered index lists if matching is focused inside a shared #InstanceId
+    std::vector<std::size_t> idx_a_list, idx_b_list;
+    idx_a_list.reserve(na);
+    idx_b_list.reserve(nb);
+    for (std::size_t i = 0; i < na; ++i) {
+        if (restrict_instance_id.empty() || fa.keypoints[i].instance_id == restrict_instance_id) {
+            idx_a_list.push_back(i);
+        }
+    }
+    for (std::size_t j = 0; j < nb; ++j) {
+        if (restrict_instance_id.empty() || fb.keypoints[j].instance_id == restrict_instance_id) {
+            idx_b_list.push_back(j);
+        }
+    }
+    if (idx_a_list.size() < 4 || idx_b_list.size() < 4) return matches;
+
     SemanticPolicyMatrix group_matrix = project.policy_matrix;
     if (const Group* g = project.find_group(group_id)) {
         for (const auto& [cls, pol] : g->policy_overrides) {
@@ -519,24 +768,26 @@ std::vector<FeatureMatch> match_image_features(const ImageFeatures& fa,
         }
     }
 
-    // Forward pass A -> B with Lowe's ratio test
+    const int max_l2_sq = max_l2_dist * max_l2_dist;
+    const double ratio_sq = ratio_thresh * ratio_thresh;
+    constexpr int kInf = 0x3FFFFFFF;
+
+    // Forward pass A -> B with Lowe's ratio test on 128-D RootSIFT L2^2
     std::vector<int> best_b_for_a(na, -1);
-    std::vector<int> best_dist_for_a(na, 257);
+    std::vector<int> best_dist_for_a(na, kInf);
     std::vector<double> best_weight_for_a(na, 1.0);
 
-    for (std::size_t i = 0; i < na; ++i) {
+    for (std::size_t i : idx_a_list) {
         const auto& ka = fa.keypoints[i];
-        int d1 = 257, d2 = 257;
+        int d1 = kInf, d2 = kInf;
         int idx1 = -1;
-        double w1 = 1.0;
 
-        for (std::size_t j = 0; j < nb; ++j) {
+        for (std::size_t j : idx_b_list) {
             const auto& kb = fb.keypoints[j];
-            // Fast InstanceId conflict pre-check before Hamming
             if (!ka.instance_id.empty() && !kb.instance_id.empty() && ka.instance_id != kb.instance_id) {
                 continue;
             }
-            const int d = hamming_distance_256(ka.descriptor, kb.descriptor);
+            const int d = sift_l2_sq_dist(ka.sift_desc, kb.sift_desc);
             if (d < d1) {
                 d2 = d1;
                 d1 = d;
@@ -546,7 +797,7 @@ std::vector<FeatureMatch> match_image_features(const ImageFeatures& fa,
             }
         }
 
-        if (idx1 >= 0 && d1 <= max_hamming && static_cast<double>(d1) <= ratio_thresh * static_cast<double>(d2)) {
+        if (idx1 >= 0 && d1 <= max_l2_sq && static_cast<double>(d1) <= ratio_sq * static_cast<double>(d2)) {
             const auto& kb = fb.keypoints[static_cast<std::size_t>(idx1)];
             FeatureCorrespondenceCandidate cand;
             cand.photo_a_id = photo_a.id;
@@ -564,16 +815,14 @@ std::vector<FeatureMatch> match_image_features(const ImageFeatures& fa,
                 best_b_for_a[i] = idx1;
                 best_dist_for_a[i] = d1;
                 best_weight_for_a[i] = dec.weight;
-                w1 = dec.weight;
-                (void)w1;
             }
         }
     }
 
-    // Mutual cross-check B -> A (keeps only symmetric best matches -> huge outlier reduction!)
+    // Mutual cross-check B -> A
     std::vector<int> best_a_for_b(nb, -1);
-    std::vector<int> best_dist_for_b(nb, 257);
-    for (std::size_t i = 0; i < na; ++i) {
+    std::vector<int> best_dist_for_b(nb, kInf);
+    for (std::size_t i : idx_a_list) {
         const int j = best_b_for_a[i];
         if (j < 0) continue;
         if (best_dist_for_a[i] < best_dist_for_b[static_cast<std::size_t>(j)]) {
@@ -582,17 +831,16 @@ std::vector<FeatureMatch> match_image_features(const ImageFeatures& fa,
         }
     }
 
-    matches.reserve(std::min(na, nb) / 2);
-    for (std::size_t j = 0; j < nb; ++j) {
+    matches.reserve(std::min(idx_a_list.size(), idx_b_list.size()) / 2);
+    for (std::size_t j : idx_b_list) {
         const int i = best_a_for_b[j];
         if (i < 0) continue;
-        // Verify reciprocal nearest neighbor in B -> A
         const auto& kb = fb.keypoints[j];
         const int target_d = best_dist_for_b[j];
         bool is_best_reverse = true;
-        for (std::size_t ii = 0; ii < na; ++ii) {
+        for (std::size_t ii : idx_a_list) {
             if (static_cast<int>(ii) == i) continue;
-            if (hamming_distance_256(fa.keypoints[ii].descriptor, kb.descriptor) < target_d) {
+            if (sift_l2_sq_dist(fa.keypoints[ii].sift_desc, kb.sift_desc) < target_d) {
                 is_best_reverse = false;
                 break;
             }

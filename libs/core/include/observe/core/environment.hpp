@@ -15,6 +15,7 @@ struct EnvironmentPoint {
     std::string instance_id;
     float confidence = 1.0f;
     std::string source_group_id; // Filled when composing merged groups
+    std::string island_id;       // Optional SfM connected component ("island-1", "island-2", ...)
 };
 
 enum class ChunkState {
@@ -68,12 +69,25 @@ struct ProxyGuideObject {
     bool visible = true;
 };
 
+struct SfmIsland {
+    std::string id;
+    std::string name;
+    glm::vec3 accent_color{0.24f, 0.82f, 0.45f};
+    std::vector<std::string> photo_ids;
+    glm::dvec3 bbox_min{0.0, 0.0, 0.0};
+    glm::dvec3 bbox_max{0.0, 0.0, 0.0};
+    std::size_t point_count = 0;
+    double mean_reprojection_error_px = 0.0;
+    bool visible = true;
+};
+
 struct Environment {
     ScalePreset scale_preset = ScalePreset::RoomOrBuilding;
     double chunk_size_m = 2.0;
     std::vector<SpatialChunk> chunks;
     std::vector<EnvironmentPoint> points;
-    std::vector<ProxyGuideObject> guide_objects; // Non-destructive 3D semantic proxy guides
+    std::vector<SfmIsland> islands;               // Reconstructed SfM connected components (can be stitched by #InstanceId)
+    std::vector<ProxyGuideObject> guide_objects;  // Non-destructive 3D semantic proxy guides
     bool has_ground_plane = true;
     glm::dvec3 ground_plane_normal{0.0, 1.0, 0.0};
     double ground_plane_height = 0.0;

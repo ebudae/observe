@@ -549,6 +549,137 @@ void test_end_to_end_multiview_sfm_and_additive() {
     check(res_wall.success && res_wall.registered_photos >= 5 && res_wall.mean_reprojection_error_px < 1.8,
           "Near-planar flat wall/shelf 6-view SfM registers >= 5/6 (got " +
           std::to_string(res_wall.registered_photos) + ", err=" + std::to_string(res_wall.mean_reprojection_error_px) + "px)");
+
+    // Multi-island SfM test: 2 completely separate scenes (4 views each = 8 views) -> must reconstruct BOTH islands side-by-side!
+    const std::vector<AabbBox> scene_b = {
+        {{-2.0, 0.0, -1.5}, {2.0, 0.2, 0.9}, 7701u, {0.32f, 0.72f, 0.68f}},
+        {{-0.9, 0.2, -0.8}, {0.8, 1.3, -0.3}, 8802u, {0.86f, 0.42f, 0.58f}},
+        {{0.95, 0.2, -0.4}, {1.65, 1.0, 0.3}, 9903u, {0.92f, 0.78f, 0.25f}},
+    };
+    Project proj_mi;
+    proj_mi.id = "sfm-multi-island";
+    proj_mi.camera_profiles.push_back(cp);
+    Group g_mi;
+    g_mi.id = "grp-mi";
+    g_mi.name = "MultiIsland";
+    g_mi.kind = GroupKind::Atomic;
+    std::vector<std::vector<unsigned char>> mi_bufs;
+    std::vector<InMemoryImageView> mi_views;
+    for (int i = 0; i < 4; ++i) {
+        mi_bufs.push_back(rendered_buffers[static_cast<std::size_t>(i)]);
+        Photo ph;
+        ph.id = "islA-" + std::to_string(i);
+        ph.name = "ISLA_" + std::to_string(i) + ".png";
+        ph.width = W; ph.height = H;
+        ph.camera_profile_id = cp.id;
+        ph.intrinsics = cp.intrinsics;
+        g_mi.photo_ids.push_back(ph.id);
+        proj_mi.photos.push_back(std::move(ph));
+    }
+    for (int i = 0; i < 4; ++i) {
+        mi_bufs.push_back(render_synthetic_view(scene_b, gt_poses[static_cast<std::size_t>(i)], K_gt, W, H));
+        Photo ph;
+        ph.id = "islB-" + std::to_string(i);
+        ph.name = "ISLB_" + std::to_string(i) + ".png";
+        ph.width = W; ph.height = H;
+        ph.camera_profile_id = cp.id;
+        ph.intrinsics = cp.intrinsics;
+        g_mi.photo_ids.push_back(ph.id);
+        proj_mi.photos.push_back(std::move(ph));
+    }
+    proj_mi.groups.push_back(std::move(g_mi));
+    for (int i = 0; i < 4; ++i) mi_views.push_back({"islA-" + std::to_string(i), mi_bufs[static_cast<std::size_t>(i)].data(), W, H});
+    for (int i = 0; i < 4; ++i) mi_views.push_back({"islB-" + std::to_string(i), mi_bufs[static_cast<std::size_t>(4 + i)].data(), W, H});
+
+    const SfmResult res_mi = SfmEngine::reconstruct_from_rgba(proj_mi, "grp-mi", mi_views, opts);
+    std::cout << "    [Info Multi-Island] " << res_mi.summary << "\n";
+    check(res_mi.success && res_mi.islands.size() == 2 && res_mi.registered_photos >= 7,
+          "Multi-island SfM reconstructs BOTH disconnected islands side-by-side (islands=" +
+          std::to_string(res_mi.islands.size()) + ", cams=" + std::to_string(res_mi.registered_photos) + "/8)");
+
+    apply_sfm_result_to_project(proj_mi, "grp-mi", res_mi, false);
+    // Verify JSON roundtrip preserves SfmIsland metadata & EnvironmentPoint::island_id
+    const std::string mi_json = serialize_project_to_json(proj_mi);
+    auto mi_reloaded = deserialize_project_from_json(mi_json);
+    check(mi_reloaded.has_value() && mi_reloaded->groups[0].environment.islands.size() == 2,
+          "JSON roundtrip preserves SfmIsland metadata & island_id");
+
+    // Test #InstanceId Island Stitching (3-ID exact Sim(3), 2-ID upright similarity, and 1-ID centroid snap)
+    {
+        Project ps;
+        ps.id = "stitch-test";
+        Group gs;
+        gs.id = "g1";
+        gs.kind = GroupKind::Atomic;
+
+        SfmIsland ia; ia.id = "island-1"; ia.name = "Isla 1"; ia.photo_ids = {"p1"};
+        SfmIsland ib; ib.id = "island-2"; ib.name = "Isla 2"; ib.photo_ids = {"p2"};
+        Photo p1; p1.id = "p1"; p1.computed_pose = CameraPose::look_at({0, 1, 3}, {0, 0, 0}, Provenance::Computed);
+        Photo p2; p2.id = "p2"; p2.computed_pose = CameraPose::look_at({10, 2, 5}, {10, 0, 0}, Provenance::Computed);
+        ps.photos = {p1, p2};
+        gs.photo_ids = {"p1", "p2"};
+
+        // True shared landmarks in Island 1
+        const glm::dvec3 a0(0.0, 0.5, 0.0), a1(2.0, 0.5, 0.0), a2(0.5, 1.5, -1.5);
+        // Island 2 has scale 0.5x, rotated 90 deg around Y, shifted by (+8, +1, -3)
+        const double s_inv = 0.5;
+        const glm::dmat3 R_inv = so3_exp(glm::dvec3(0.0, glm::radians(-90.0), 0.0));
+        const glm::dvec3 t_inv(8.0, 1.0, -3.0);
+        const glm::dvec3 b0 = s_inv * (R_inv * a0) + t_inv;
+        const glm::dvec3 b1 = s_inv * (R_inv * a1) + t_inv;
+        const glm::dvec3 b2 = s_inv * (R_inv * a2) + t_inv;
+
+        auto add_pt = [&](const glm::dvec3& pos, const std::string& isl, const std::string& iid) {
+            EnvironmentPoint ep;
+            ep.position = pos;
+            ep.semantic_class = SemanticClass::Identified;
+            ep.island_id = isl;
+            ep.instance_id = iid;
+            gs.environment.points.push_back(ep);
+        };
+        add_pt(a0, "island-1", "mesa"); add_pt(a1, "island-1", "monitor"); add_pt(a2, "island-1", "panda");
+        add_pt(b0, "island-2", "mesa"); add_pt(b1, "island-2", "monitor"); add_pt(b2, "island-2", "panda");
+        gs.environment.islands = {ia, ib};
+        ps.groups.push_back(gs);
+
+        // 3-ID Sim(3) stitch
+        Project ps3 = ps;
+        IslandStitchOptions so3; so3.island_a_id = "island-1"; so3.island_b_id = "island-2";
+        const auto sr3 = stitch_sfm_islands_by_instance_ids(ps3, "g1", so3);
+        double max_stitch_err = 0.0;
+        for (const auto& pt : ps3.groups[0].environment.points) {
+            if (pt.instance_id == "mesa") max_stitch_err = std::max(max_stitch_err, glm::length(pt.position - a0));
+            if (pt.instance_id == "monitor") max_stitch_err = std::max(max_stitch_err, glm::length(pt.position - a1));
+            if (pt.instance_id == "panda") max_stitch_err = std::max(max_stitch_err, glm::length(pt.position - a2));
+        }
+        check(sr3.success && sr3.merged && sr3.method == "sim3_3ids" &&
+              ps3.groups[0].environment.islands.size() == 1 && max_stitch_err < 1e-4,
+              "3-#InstanceId Sim(3) island stitch recovers exact alignment (err=" + std::to_string(max_stitch_err) + "m)");
+
+        // 2-ID Upright Similarity stitch
+        Project ps2 = ps;
+        IslandStitchOptions so2; so2.island_a_id = "island-1"; so2.island_b_id = "island-2";
+        so2.shared_instance_ids = {"mesa", "monitor"};
+        const auto sr2 = stitch_sfm_islands_by_instance_ids(ps2, "g1", so2);
+        double err2 = 0.0;
+        for (const auto& pt : ps2.groups[0].environment.points) {
+            if (pt.instance_id == "mesa") err2 = std::max(err2, glm::length(pt.position - a0));
+            if (pt.instance_id == "monitor") err2 = std::max(err2, glm::length(pt.position - a1));
+        }
+        check(sr2.success && sr2.merged && sr2.method == "upright_2ids" &&
+              std::abs(sr2.scale - 2.0) < 1e-4 && err2 < 1e-4,
+              "2-#InstanceId Upright island stitch recovers exact scale, yaw & position");
+
+        // 1-ID Centroid snap (keeps Island B separate for quick Gizmo rotation/scale)
+        Project ps1 = ps;
+        IslandStitchOptions so1; so1.island_a_id = "island-1"; so1.island_b_id = "island-2";
+        so1.shared_instance_ids = {"mesa"};
+        so1.keep_separate_on_single_id = true;
+        const auto sr1 = stitch_sfm_islands_by_instance_ids(ps1, "g1", so1);
+        check(sr1.success && !sr1.merged && sr1.method == "centroid_1id" &&
+              ps1.groups[0].environment.islands.size() == 2,
+              "1-#InstanceId centroid snap aligns object and keeps island ready for Gizmo spin");
+    }
 }
 
 } // namespace

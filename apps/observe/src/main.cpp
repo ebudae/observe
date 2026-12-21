@@ -28,8 +28,11 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -51,7 +54,8 @@ enum class GizmoMode {
 
 enum class SelectionKind {
     PhotoCamera,
-    GuideObject
+    GuideObject,
+    Island
 };
 
 enum class PhotoFilter {
@@ -77,6 +81,10 @@ struct AppState {
     std::size_t selected_camera_idx = 0;
     SelectionKind selection_kind = SelectionKind::PhotoCamera;
     std::string selected_guide_id;
+    std::string selected_island_id;
+    std::string stitch_island_a_id;
+    std::string stitch_island_b_id;
+    bool focus_islands_tab = false;
 
     CenterViewMode center_mode = CenterViewMode::Model3D;
     LayoutMetrics layout;
@@ -92,6 +100,8 @@ struct AppState {
     bool show_computed = true;
     bool show_camera_thumbnails = true;
     bool show_guides = true;
+    bool show_island_boxes = true;
+    float camera_frustum_scale = 0.28f;
     bool show_point_cloud = true;
     bool show_models_solid = true;
     bool show_models_wireframe = true;
@@ -114,6 +124,8 @@ struct AppState {
     glm::dvec3 gizmo_drag_start_scale{1.0, 1.0, 1.0};
     float gizmo_drag_start_t = 0.0f;
     float gizmo_drag_start_angle = 0.0f;
+    float gizmo_island_prev_t = 0.0f;
+    float gizmo_island_prev_angle = 0.0f;
     bool alt_rotate_dragging = false;
     double blur_threshold = kDefaultBlurThreshold;
 
@@ -1012,7 +1024,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 0.4 — Fotogrametría Guiada por Semántica, Priors y SfM",
+        "Observe 0.5 — Fotogrametría RootSIFT, Multi-Isla y Semántica",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -1070,6 +1082,16 @@ int main(int argc, char* argv[]) {
                     observe::sfm::apply_sfm_result_to_project(state.project, sfm_res->group_id, *sfm_res, false);
                     state.show_computed = true;
                     state.show_point_cloud = true;
+                    state.selected_island_id.clear();
+                    if (!sfm_res->islands.empty()) {
+                        state.stitch_island_a_id = sfm_res->islands[0].id;
+                        if (sfm_res->islands.size() >= 2) {
+                            state.stitch_island_b_id = sfm_res->islands[1].id;
+                            state.focus_islands_tab = true;
+                        } else {
+                            state.stitch_island_b_id.clear();
+                        }
+                    }
                     auto_frame_camera_to_sfm(state, *sfm_res);
                     state.log(sfm_res->summary);
                 } else if (sfm_res->cancelled) {
@@ -1226,15 +1248,32 @@ int main(int argc, char* argv[]) {
             std::string cur_guide_grp;
             ProxyGuideObject* cur_sel_guide = find_guide_in_project(state.project, state.selected_guide_id, &cur_guide_grp);
 
-            const bool editing_guide = (state.selection_kind == SelectionKind::GuideObject &&
+            std::string cur_island_grp;
+            SfmIsland* cur_sel_island = nullptr;
+            if (!state.selected_island_id.empty() && !state.project.groups.empty()) {
+                auto& ag = state.project.groups[state.active_group_idx % state.project.groups.size()];
+                for (auto& isl : ag.environment.islands) {
+                    if (isl.id == state.selected_island_id) {
+                        cur_sel_island = &isl;
+                        cur_island_grp = ag.id;
+                        break;
+                    }
+                }
+            }
+
+            const bool editing_island = (state.selection_kind == SelectionKind::Island &&
+                                         cur_sel_island != nullptr && cur_sel_island->visible);
+            const bool editing_guide = (!editing_island && state.selection_kind == SelectionKind::GuideObject &&
                                         cur_sel_guide != nullptr && cur_sel_guide->visible && state.show_guides);
-            const bool editing_photo = (!editing_guide && cur_sel_photo != nullptr &&
+            const bool editing_photo = (!editing_island && !editing_guide && cur_sel_photo != nullptr &&
                                         cur_sel_photo->prior_pose.has_value() && state.show_priors);
             const GizmoMode effective_gizmo_mode =
-                (state.gizmo_mode == GizmoMode::Scale && !editing_guide) ? GizmoMode::Translate : state.gizmo_mode;
-            const glm::vec3 active_gizmo_origin = editing_guide
-                ? glm::vec3(cur_sel_guide->transform.position)
-                : (editing_photo ? glm::vec3(cur_sel_photo->prior_pose->position) : glm::vec3(0.0f));
+                (state.gizmo_mode == GizmoMode::Scale && !editing_guide && !editing_island) ? GizmoMode::Translate : state.gizmo_mode;
+            const glm::vec3 active_gizmo_origin = editing_island
+                ? glm::vec3(0.5 * (cur_sel_island->bbox_min + cur_sel_island->bbox_max))
+                : (editing_guide
+                    ? glm::vec3(cur_sel_guide->transform.position)
+                    : (editing_photo ? glm::vec3(cur_sel_photo->prior_pose->position) : glm::vec3(0.0f)));
 
             if (ev.type == SDL_MOUSEBUTTONDOWN && in_3d_rect) {
                 const SDL_Keymod mods = SDL_GetModState();
@@ -1243,13 +1282,13 @@ int main(int argc, char* argv[]) {
                 const float mx = static_cast<float>(ev.button.x);
                 const float my = static_cast<float>(ev.button.y);
 
-                // Alt + Left-Drag smoothly rotates the selected photo or 3D guide in Yaw + Pitch with the mouse
-                if (ev.button.button == SDL_BUTTON_LEFT && alt_held && (editing_photo || editing_guide)) {
+                // Alt + Left-Drag smoothly rotates the selected photo, 3D guide, or SfM island with the mouse
+                if (ev.button.button == SDL_BUTTON_LEFT && alt_held && (editing_photo || editing_guide || editing_island)) {
                     state.alt_rotate_dragging = true;
                     continue;
                 }
 
-                if (ev.button.button == SDL_BUTTON_LEFT && !shift_held && (editing_photo || editing_guide)) {
+                if (ev.button.button == SDL_BUTTON_LEFT && !shift_held && (editing_photo || editing_guide || editing_island)) {
                     int hit_axis = -1;
                     float hit_angle = 0.0f;
                     if (effective_gizmo_mode == GizmoMode::Rotate) {
@@ -1267,7 +1306,11 @@ int main(int argc, char* argv[]) {
                         state.gizmo_hovered_axis = hit_axis;
                         state.gizmo_drag_start_t = ray_closest_axis_param(ray, active_gizmo_origin, dirs[hit_axis]);
                         state.gizmo_drag_start_angle = hit_angle;
-                        if (editing_guide) {
+                        state.gizmo_island_prev_t = state.gizmo_drag_start_t;
+                        state.gizmo_island_prev_angle = hit_angle;
+                        if (editing_island) {
+                            state.gizmo_drag_start_pos = 0.5 * (cur_sel_island->bbox_min + cur_sel_island->bbox_max);
+                        } else if (editing_guide) {
                             state.gizmo_drag_start_pos = cur_sel_guide->transform.position;
                             state.gizmo_drag_start_rot = cur_sel_guide->transform.rotation;
                             state.gizmo_drag_start_scale = cur_sel_guide->transform.scale;
@@ -1323,19 +1366,62 @@ int main(int argc, char* argv[]) {
                 const float mx = static_cast<float>(ev.motion.x);
                 const float my = static_cast<float>(ev.motion.y);
 
-                if (state.alt_rotate_dragging && (editing_photo || editing_guide)) {
+                if (state.alt_rotate_dragging && (editing_photo || editing_guide || editing_island)) {
                     const float dx = static_cast<float>(ev.motion.xrel);
                     const float dy = static_cast<float>(ev.motion.yrel);
-                    if (editing_guide) {
+                    if (editing_island) {
+                        const glm::dvec3 pivot = 0.5 * (cur_sel_island->bbox_min + cur_sel_island->bbox_max);
+                        const double yaw_r = glm::radians(static_cast<double>(-dx) * 0.35);
+                        const double pitch_r = glm::radians(static_cast<double>(-dy) * 0.25);
+                        const glm::dmat3 R = glm::mat3_cast(
+                            glm::angleAxis(yaw_r, glm::dvec3(0.0, 1.0, 0.0)) *
+                            glm::angleAxis(pitch_r, glm::dvec3(1.0, 0.0, 0.0)));
+                        observe::sfm::transform_sfm_island(
+                            state.project, cur_island_grp, cur_sel_island->id, 1.0, R, pivot - R * pivot);
+                    } else if (editing_guide) {
                         apply_free_mouse_rotation(cur_sel_guide->transform.rotation, dx, dy);
                         cur_sel_guide->provenance = Provenance::Manual;
                     } else {
                         apply_free_mouse_rotation(cur_sel_photo->prior_pose->orientation, dx, dy);
                         cur_sel_photo->prior_pose->provenance = Provenance::Manual;
                     }
-                } else if (state.gizmo_active_axis >= 0 && (editing_photo || editing_guide)) {
+                } else if (state.gizmo_active_axis >= 0 && (editing_photo || editing_guide || editing_island)) {
                     const glm::vec3 dirs[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-                    if (effective_gizmo_mode == GizmoMode::Rotate) {
+                    if (editing_island) {
+                        const glm::dvec3 pivot = 0.5 * (cur_sel_island->bbox_min + cur_sel_island->bbox_max);
+                        if (effective_gizmo_mode == GizmoMode::Rotate) {
+                            const float cur_angle = compute_rotation_ring_angle(
+                                state.camera, center_3d_rect, glm::vec3(pivot),
+                                state.gizmo_active_axis, mx, my, state.gizmo_island_prev_angle);
+                            const double d_rad = static_cast<double>(cur_angle - state.gizmo_island_prev_angle);
+                            state.gizmo_island_prev_angle = cur_angle;
+                            if (std::abs(d_rad) > 1e-6 && std::abs(d_rad) < 1.5) {
+                                const glm::dmat3 R = glm::mat3_cast(glm::angleAxis(d_rad, glm::dvec3(dirs[state.gizmo_active_axis])));
+                                observe::sfm::transform_sfm_island(
+                                    state.project, cur_island_grp, cur_sel_island->id, 1.0, R, pivot - R * pivot);
+                            }
+                        } else if (effective_gizmo_mode == GizmoMode::Scale) {
+                            const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
+                            const float cur_t = ray_closest_axis_param(ray, glm::vec3(pivot), dirs[state.gizmo_active_axis]);
+                            const double dt = std::clamp(static_cast<double>(cur_t - state.gizmo_island_prev_t), -0.5, 0.5);
+                            state.gizmo_island_prev_t = cur_t;
+                            const double s = std::clamp(1.0 + dt * 0.35, 0.75, 1.35);
+                            if (std::abs(s - 1.0) > 1e-5) {
+                                observe::sfm::transform_sfm_island(
+                                    state.project, cur_island_grp, cur_sel_island->id, s, glm::dmat3(1.0), (1.0 - s) * pivot);
+                            }
+                        } else {
+                            const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
+                            const float cur_t = ray_closest_axis_param(ray, glm::vec3(pivot), dirs[state.gizmo_active_axis]);
+                            const double dt = std::clamp(static_cast<double>(cur_t - state.gizmo_island_prev_t), -5.0, 5.0);
+                            state.gizmo_island_prev_t = cur_t;
+                            if (std::abs(dt) > 1e-5) {
+                                observe::sfm::transform_sfm_island(
+                                    state.project, cur_island_grp, cur_sel_island->id, 1.0, glm::dmat3(1.0),
+                                    glm::dvec3(dirs[state.gizmo_active_axis]) * dt);
+                            }
+                        }
+                    } else if (effective_gizmo_mode == GizmoMode::Rotate) {
                         const float cur_angle = compute_rotation_ring_angle(
                             state.camera, center_3d_rect, glm::vec3(state.gizmo_drag_start_pos),
                             state.gizmo_active_axis, mx, my, state.gizmo_drag_start_angle);
@@ -1374,7 +1460,7 @@ int main(int argc, char* argv[]) {
                     state.camera.pan(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
                 } else if (vp_orbit_dragging) {
                     state.camera.orbit(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
-                } else if (in_3d_rect && (editing_photo || editing_guide)) {
+                } else if (in_3d_rect && (editing_photo || editing_guide || editing_island)) {
                     if (effective_gizmo_mode == GizmoMode::Rotate) {
                         state.gizmo_hovered_axis = hit_test_rotation_gizmo(
                             state.camera, center_3d_rect, active_gizmo_origin, gizmo_len * 0.92f, mx, my);
@@ -1977,11 +2063,16 @@ int main(int argc, char* argv[]) {
                 ImGui::Checkbox("Calculadas", &state.show_computed); ImGui::SameLine();
                 ImGui::Checkbox("Miniaturas", &state.show_camera_thumbnails); ImGui::SameLine();
                 ImGui::Checkbox("Guías 3D", &state.show_guides); ImGui::SameLine();
+                ImGui::Checkbox("Islas", &state.show_island_boxes); ImGui::SameLine();
                 ImGui::Checkbox("Ocultar [X]", &state.hide_excluded_in_3d); ImGui::SameLine();
                 ImGui::Checkbox("Puntos", &state.show_point_cloud); ImGui::SameLine();
                 ImGui::Checkbox("Sólido", &state.show_models_solid); ImGui::SameLine();
                 ImGui::Checkbox("Malla", &state.show_models_wireframe); ImGui::SameLine();
                 ImGui::Checkbox("Rejilla", &state.show_grid); ImGui::SameLine();
+                ImGui::TextDisabled("Cám:"); ImGui::SameLine();
+                ImGui::SetNextItemWidth(54.0f);
+                ImGui::SliderFloat("##camsize", &state.camera_frustum_scale, 0.08f, 0.85f, "%.2f");
+                ImGui::SameLine();
 
                 ImGui::PushStyleColor(ImGuiCol_Button, state.model_only_filter
                     ? ImVec4(0.86f, 0.45f, 0.14f, 1.0f) : ImVec4(0.20f, 0.22f, 0.26f, 1.0f));
@@ -2450,7 +2541,170 @@ int main(int argc, char* argv[]) {
                     ImGui::EndTabItem();
                 }
 
-                // ---- Tab 3: Models & Textures ----
+                // ---- Tab 3: SfM Islands & #InstanceId Stitching ----
+                ImGuiTabItemFlags islands_tab_flags = state.focus_islands_tab ? ImGuiTabItemFlags_SetSelected : 0;
+                state.focus_islands_tab = false;
+                if (ImGui::BeginTabItem("Islas", nullptr, islands_tab_flags)) {
+                    Group* active_grp = (!state.project.groups.empty())
+                        ? &state.project.groups[state.active_group_idx % state.project.groups.size()]
+                        : nullptr;
+                    if (!active_grp || active_grp->environment.islands.empty()) {
+                        ImGui::TextWrapped("Sin islas SfM todavía. Pulsa 'Calcular SfM' para reconstruir todos los bloques conectados y visualizarlos lado a lado.");
+                    } else {
+                        auto& islands = active_grp->environment.islands;
+                        ImGui::TextColored(ImVec4(0.38f, 0.90f, 0.56f, 1.0f), "Islas reconstruidas (%zu)", islands.size());
+                        ImGui::TextDisabled("Selecciona una isla para moverla/girarla o unirla por #IDs.");
+                        ImGui::Separator();
+
+                        for (std::size_t ii = 0; ii < islands.size(); ++ii) {
+                            auto& isl = islands[ii];
+                            const bool is_sel = (state.selection_kind == SelectionKind::Island && state.selected_island_id == isl.id);
+                            ImGui::PushID(static_cast<int>(ii));
+                            ImGui::Checkbox("##vis", &isl.visible);
+                            ImGui::SameLine();
+                            ImGui::ColorButton("##icol", ImVec4(isl.accent_color.r, isl.accent_color.g, isl.accent_color.b, 1.0f),
+                                               ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker, ImVec2(12.0f, 12.0f));
+                            ImGui::SameLine();
+                            if (ImGui::Selectable(isl.name.c_str(), is_sel)) {
+                                state.selected_island_id = isl.id;
+                                state.selection_kind = SelectionKind::Island;
+                                state.center_mode = CenterViewMode::Model3D;
+                            }
+                            ImGui::TextDisabled("   %zu pts 3D | err %.2f px", isl.point_count, isl.mean_reprojection_error_px);
+                            const auto isl_ids = observe::sfm::collect_island_instance_ids(state.project, active_grp->id, isl.id);
+                            if (!isl_ids.empty()) {
+                                std::string id_str = "   #IDs:";
+                                for (const auto& id : isl_ids) id_str += " #" + id;
+                                ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.24f, 1.0f), "%s", id_str.c_str());
+                            }
+                            if (ImGui::SmallButton("Enfocar")) {
+                                const glm::vec3 c = glm::vec3(0.5 * (isl.bbox_min + isl.bbox_max));
+                                const float r = std::max(1.0f, glm::length(glm::vec3(isl.bbox_max - isl.bbox_min)) * 0.5f);
+                                state.camera.target = c;
+                                state.camera.distance = std::clamp(r * 2.0f, 2.0f, 60.0f);
+                                state.center_mode = CenterViewMode::Model3D;
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Gizmo Isla")) {
+                                state.selected_island_id = isl.id;
+                                state.selection_kind = SelectionKind::Island;
+                                state.center_mode = CenterViewMode::Model3D;
+                                state.log("Gizmo activo sobre " + isl.name + " (Mover/Rotar/Escala o Alt+Arrastrar).");
+                            }
+                            ImGui::SameLine();
+                            if (!isl.photo_ids.empty() && ImGui::SmallButton("Ver fotos")) {
+                                if (resolved_opt) {
+                                    for (std::size_t ci = 0; ci < resolved_opt->cameras.size(); ++ci) {
+                                        if (resolved_opt->cameras[ci].photo_id == isl.photo_ids[0]) {
+                                            state.selected_camera_idx = ci;
+                                            state.selection_kind = SelectionKind::PhotoCamera;
+                                            state.scroll_to_selected_photo = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            ImGui::Separator();
+                            ImGui::PopID();
+                        }
+
+                        if (islands.size() >= 2) {
+                            ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.24f, 1.0f), "UNIR ISLAS POR OBJETOS (#ID)");
+                            ImGui::TextWrapped("Marca el mismo #InstanceId (ej. #mesa, #monitor, #panda) en fotos de ambas islas en 'Capas 2D' y pulsa Unir:");
+
+                            auto island_exists = [&](const std::string& id) {
+                                for (const auto& x : islands) if (x.id == id) return true;
+                                return false;
+                            };
+                            if (!island_exists(state.stitch_island_a_id)) state.stitch_island_a_id = islands[0].id;
+                            if (!island_exists(state.stitch_island_b_id) || state.stitch_island_b_id == state.stitch_island_a_id) {
+                                for (const auto& x : islands) {
+                                    if (x.id != state.stitch_island_a_id) { state.stitch_island_b_id = x.id; break; }
+                                }
+                            }
+
+                            auto island_label = [&](const std::string& id) -> const char* {
+                                for (const auto& x : islands) if (x.id == id) return x.name.c_str();
+                                return "-";
+                            };
+
+                            if (ImGui::BeginCombo("Isla fija (A)", island_label(state.stitch_island_a_id))) {
+                                for (const auto& x : islands) {
+                                    if (ImGui::Selectable(x.name.c_str(), state.stitch_island_a_id == x.id)) {
+                                        state.stitch_island_a_id = x.id;
+                                    }
+                                }
+                                ImGui::EndCombo();
+                            }
+                            if (ImGui::BeginCombo("Isla a mover (B)", island_label(state.stitch_island_b_id))) {
+                                for (const auto& x : islands) {
+                                    if (x.id == state.stitch_island_a_id) continue;
+                                    if (ImGui::Selectable(x.name.c_str(), state.stitch_island_b_id == x.id)) {
+                                        state.stitch_island_b_id = x.id;
+                                    }
+                                }
+                                ImGui::EndCombo();
+                            }
+
+                            const auto ids_a = observe::sfm::collect_island_instance_ids(state.project, active_grp->id, state.stitch_island_a_id);
+                            const auto ids_b = observe::sfm::collect_island_instance_ids(state.project, active_grp->id, state.stitch_island_b_id);
+                            std::set<std::string> set_b(ids_b.begin(), ids_b.end());
+                            std::vector<std::string> shared_ids;
+                            for (const auto& id : ids_a) if (set_b.count(id)) shared_ids.push_back(id);
+
+                            if (shared_ids.empty()) {
+                                ImGui::TextColored(ImVec4(0.96f, 0.56f, 0.28f, 1.0f), "Compartidos: ninguno aún.");
+                            } else {
+                                std::string sh = "Compartidos (" + std::to_string(shared_ids.size()) + "):";
+                                for (const auto& id : shared_ids) sh += " #" + id;
+                                ImGui::TextColored(ImVec4(0.35f, 0.94f, 0.52f, 1.0f), "%s", sh.c_str());
+                            }
+                            ImGui::TextDisabled("1 #ID: encaja centro | 2 #IDs: escala+giro | 3+ #IDs: Sim(3)");
+
+                            if (ImGui::SmallButton("Pintar #ID en foto actual (Capas 2D)")) {
+                                state.layer_editor.active_class = SemanticClass::Identified;
+                                state.center_mode = CenterViewMode::PhotoLayers2D;
+                            }
+
+                            ImGui::Spacing();
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.62f, 0.34f, 1.0f));
+                            if (ImGui::Button("Unir Isla B -> Isla A por #IDs", ImVec2(-1.0f, 0.0f))) {
+                                observe::sfm::IslandStitchOptions sopts;
+                                sopts.island_a_id = state.stitch_island_a_id;
+                                sopts.island_b_id = state.stitch_island_b_id;
+                                sopts.keep_separate_on_single_id = true;
+                                const auto sres = observe::sfm::stitch_sfm_islands_by_instance_ids(
+                                    state.project, active_grp->id, sopts);
+                                if (sres.success) {
+                                    state.log("[Islas] " + sres.summary);
+                                    if (!sres.merged) {
+                                        state.selected_island_id = sopts.island_b_id;
+                                        state.selection_kind = SelectionKind::Island;
+                                        state.gizmo_mode = GizmoMode::Rotate;
+                                    } else {
+                                        state.selected_island_id = sopts.island_a_id;
+                                    }
+                                    state.center_mode = CenterViewMode::Model3D;
+                                } else {
+                                    state.log("[Islas ERROR] " + sres.error);
+                                }
+                            }
+                            ImGui::PopStyleColor();
+
+                            if (ImGui::Button("Fusionar en posición actual (manual)", ImVec2(-1.0f, 0.0f))) {
+                                const std::string a_id = state.stitch_island_a_id;
+                                const std::string b_id = state.stitch_island_b_id;
+                                if (observe::sfm::merge_sfm_islands_in_place(state.project, active_grp->id, a_id, b_id)) {
+                                    state.selected_island_id = a_id;
+                                    state.log("[Islas] Fusionadas manualmente " + b_id + " -> " + a_id);
+                                }
+                            }
+                        }
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                // ---- Tab 4: Models & Textures ----
                 if (ImGui::BeginTabItem("Modelos")) {
                     if (ImGui::Button("+ Importar Modelo 3D (.obj/.ply/.gltf/.fbx)")) {
                         action_import_model(state);
@@ -3010,10 +3264,26 @@ int main(int argc, char* argv[]) {
             if (resolved_opt) {
                 const auto& scene = *resolved_opt;
 
+                // Build active island visibility & accent-color lookup for 3D rendering
+                std::unordered_set<std::string> hidden_islands;
+                std::unordered_map<std::string, const SfmIsland*> photo_to_island;
+                const Group* active_grp_3d = (!state.project.groups.empty())
+                    ? &state.project.groups[state.active_group_idx % state.project.groups.size()]
+                    : nullptr;
+                if (active_grp_3d) {
+                    for (const auto& isl : active_grp_3d->environment.islands) {
+                        if (!isl.visible) hidden_islands.insert(isl.id);
+                        for (const auto& pid : isl.photo_ids) {
+                            photo_to_island[pid] = &isl;
+                        }
+                    }
+                }
+
                 if (state.show_point_cloud) {
                     std::vector<RenderPoint> gpu_points;
                     gpu_points.reserve(scene.environment_points.size());
                     for (const auto& pt : scene.environment_points) {
+                        if (!pt.island_id.empty() && hidden_islands.count(pt.island_id)) continue;
                         if (state.model_only_filter) {
                             const auto pol = state.project.effective_policy(pt.source_group_id, pt.semantic_class);
                             if (!pol.include_in_mesh) continue;
@@ -3021,6 +3291,38 @@ int main(int argc, char* argv[]) {
                         gpu_points.push_back({glm::vec3(pt.position), pt.color});
                     }
                     renderer.draw_point_cloud(gpu_points, 4.5f);
+                }
+
+                // Draw distinct colored bounding boxes for SfM islands + 3D Gizmo on selected island
+                if (active_grp_3d && !active_grp_3d->environment.islands.empty()) {
+                    static const MeshPreview island_box_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
+                    const bool multi_isl = active_grp_3d->environment.islands.size() > 1;
+                    for (const auto& isl : active_grp_3d->environment.islands) {
+                        if (!isl.visible) continue;
+                        const bool is_sel_isl = (state.selection_kind == SelectionKind::Island &&
+                                                 state.selected_island_id == isl.id);
+                        if ((state.show_island_boxes && multi_isl) || is_sel_isl) {
+                            const glm::dvec3 center = 0.5 * (isl.bbox_min + isl.bbox_max);
+                            const glm::dvec3 extent = glm::max(isl.bbox_max - isl.bbox_min, glm::dvec3(0.4));
+                            Transform3D box_tf;
+                            box_tf.position = center;
+                            box_tf.scale = extent;
+                            const glm::vec3 box_col = is_sel_isl ? glm::vec3(1.0f, 0.90f, 0.25f) : isl.accent_color;
+                            renderer.draw_mesh_wireframe(island_box_mesh.vertices, island_box_mesh.indices,
+                                                         glm::mat4(box_tf.to_matrix()), box_col);
+                            if (is_sel_isl) {
+                                const float gizmo_len = std::clamp(state.camera.distance * 0.14f, 0.55f, 3.0f);
+                                const glm::vec3 origin = glm::vec3(center);
+                                if (state.gizmo_mode == GizmoMode::Rotate) {
+                                    renderer.draw_rotation_gizmo(origin, gizmo_len * 0.92f, state.gizmo_hovered_axis, state.gizmo_active_axis);
+                                } else if (state.gizmo_mode == GizmoMode::Scale) {
+                                    renderer.draw_scale_gizmo(origin, gizmo_len, state.gizmo_hovered_axis, state.gizmo_active_axis);
+                                } else {
+                                    renderer.draw_translation_gizmo(origin, gizmo_len, state.gizmo_hovered_axis, state.gizmo_active_axis);
+                                }
+                            }
+                        }
+                    }
                 }
 
                 for (const auto& m : scene.models) {
@@ -3092,12 +3394,18 @@ int main(int argc, char* argv[]) {
                         }
                     }
 
+                    const SfmIsland* cam_isl = nullptr;
+                    if (auto iit = photo_to_island.find(cam.photo_id); iit != photo_to_island.end()) {
+                        cam_isl = iit->second;
+                    }
+                    const bool isl_hidden = (cam_isl != nullptr && !cam_isl->visible);
+
                     if (state.show_priors && cam.world_prior_pose.has_value()) {
                         const glm::vec3 col = is_sel ? glm::vec3(1.0f, 0.88f, 0.22f) : glm::vec3(0.28f, 0.82f, 0.98f);
                         renderer.draw_camera_frustum(glm::mat4(cam.world_prior_pose->to_world_matrix()),
                                                      static_cast<float>(cam.fov_y_deg),
                                                      static_cast<float>(cam.aspect_ratio),
-                                                     is_sel ? 0.65f : 0.48f,
+                                                     (is_sel ? 1.35f : 1.05f) * state.camera_frustum_scale,
                                                      col,
                                                      is_sel,
                                                      thumb_tex_id);
@@ -3111,18 +3419,19 @@ int main(int argc, char* argv[]) {
                             }
                         }
                     }
-                    if (state.show_computed && cam.world_computed_pose.has_value()) {
-                        const glm::vec3 col = is_sel ? glm::vec3(0.35f, 1.0f, 0.45f) : glm::vec3(0.24f, 0.80f, 0.42f);
+                    if (state.show_computed && cam.world_computed_pose.has_value() && !isl_hidden) {
+                        const glm::vec3 base_c = cam_isl ? cam_isl->accent_color : glm::vec3(0.24f, 0.80f, 0.42f);
+                        const glm::vec3 col = is_sel ? glm::vec3(1.0f, 0.92f, 0.28f) : base_c;
                         const std::uint32_t comp_tex = (!state.show_priors || !cam.world_prior_pose.has_value()) ? thumb_tex_id : 0;
                         renderer.draw_camera_frustum(glm::mat4(cam.world_computed_pose->to_world_matrix()),
                                                      static_cast<float>(cam.fov_y_deg),
                                                      static_cast<float>(cam.aspect_ratio),
-                                                     0.44f,
+                                                     (is_sel ? 1.25f : 1.0f) * state.camera_frustum_scale,
                                                      col,
                                                      false,
                                                      comp_tex);
                     }
-                    if (state.show_priors && state.show_computed &&
+                    if (state.show_priors && state.show_computed && !isl_hidden &&
                         cam.world_prior_pose.has_value() && cam.world_computed_pose.has_value()) {
                         const glm::vec3 lc = is_sel ? glm::vec3(1.0f, 0.84f, 0.25f) : glm::vec3(0.60f, 0.63f, 0.70f);
                         links.push_back({glm::vec3(cam.world_prior_pose->position), lc});

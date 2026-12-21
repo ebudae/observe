@@ -429,7 +429,29 @@ std::string serialize_project_to_json(const Project& project) {
             if (!pt.instance_id.empty()) {
                 w.Key("instance_id"); write_str(w, pt.instance_id);
             }
+            if (!pt.island_id.empty()) {
+                w.Key("island_id"); write_str(w, pt.island_id);
+            }
             w.Key("confidence"); w.Double(static_cast<double>(pt.confidence));
+            w.EndObject();
+        }
+        w.EndArray();
+        w.Key("islands");
+        w.StartArray();
+        for (const auto& isl : g.environment.islands) {
+            w.StartObject();
+            w.Key("id"); write_str(w, isl.id);
+            w.Key("name"); write_str(w, isl.name);
+            w.Key("accent_color"); write_vec3f(w, isl.accent_color);
+            w.Key("photo_ids");
+            w.StartArray();
+            for (const auto& pid : isl.photo_ids) write_str(w, pid);
+            w.EndArray();
+            w.Key("bbox_min"); write_vec3(w, isl.bbox_min);
+            w.Key("bbox_max"); write_vec3(w, isl.bbox_max);
+            w.Key("point_count"); w.Uint64(static_cast<std::uint64_t>(isl.point_count));
+            w.Key("mean_reprojection_error_px"); w.Double(isl.mean_reprojection_error_px);
+            w.Key("visible"); w.Bool(isl.visible);
             w.EndObject();
         }
         w.EndArray();
@@ -799,8 +821,32 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                             pt.semantic_class = *cls;
                         }
                         pt.instance_id = read_str(ptv, "instance_id");
+                        pt.island_id = read_str(ptv, "island_id");
                         pt.confidence = static_cast<float>(read_double(ptv, "confidence", 1.0));
                         g.environment.points.push_back(std::move(pt));
+                    }
+                }
+
+                if (env.HasMember("islands") && env["islands"].IsArray()) {
+                    for (const auto& iv : env["islands"].GetArray()) {
+                        if (!iv.IsObject()) continue;
+                        SfmIsland isl;
+                        isl.id = read_str(iv, "id");
+                        isl.name = read_str(iv, "name");
+                        isl.accent_color = read_vec3f(iv, "accent_color", {0.24f, 0.82f, 0.45f});
+                        if (iv.HasMember("photo_ids") && iv["photo_ids"].IsArray()) {
+                            for (const auto& pid : iv["photo_ids"].GetArray()) {
+                                if (pid.IsString()) isl.photo_ids.push_back(pid.GetString());
+                            }
+                        }
+                        isl.bbox_min = read_vec3(iv, "bbox_min", {0.0, 0.0, 0.0});
+                        isl.bbox_max = read_vec3(iv, "bbox_max", {0.0, 0.0, 0.0});
+                        if (iv.HasMember("point_count") && iv["point_count"].IsUint64()) {
+                            isl.point_count = static_cast<std::size_t>(iv["point_count"].GetUint64());
+                        }
+                        isl.mean_reprojection_error_px = read_double(iv, "mean_reprojection_error_px", 0.0);
+                        isl.visible = read_bool(iv, "visible", true);
+                        g.environment.islands.push_back(std::move(isl));
                     }
                 }
 
