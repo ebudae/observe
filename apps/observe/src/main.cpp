@@ -228,6 +228,10 @@ void action_open_project(AppState& state) {
             state.project.root_directory = path->parent_path().string();
             state.active_group_idx = 0;
             state.selected_camera_idx = 0;
+            state.gizmo_active_axis = -1;
+            state.gizmo_hovered_axis = -1;
+            state.layer_editor.cached_photo_id.clear();
+            state.layer_editor.draft_polygon_uv.clear();
             state.tex_cache.clear();
             state.log("Proyecto abierto: " + path->filename().string());
         } else {
@@ -659,6 +663,16 @@ int main(int argc, char* argv[]) {
             } else if (frame_counter == 4) {
                 state.log("[UI-Test] Switching to photo index 2 in PhotoLayers2D");
                 state.selected_camera_idx = 2;
+            } else if (frame_counter == 5) {
+                state.log("[UI-Test] Simulating hot project reload (JSON roundtrip)");
+                const std::string json = serialize_project_to_json(state.project);
+                if (auto reloaded = deserialize_project_from_json(json)) {
+                    state.project = std::move(*reloaded);
+                    state.active_group_idx = 0;
+                    state.selected_camera_idx = 0;
+                    state.layer_editor.cached_photo_id.clear();
+                    state.tex_cache.clear();
+                }
             } else if (frame_counter == 6) {
                 state.log("[UI-Test] Switching back to Model3D");
                 state.center_mode = CenterViewMode::Model3D;
@@ -667,15 +681,33 @@ int main(int argc, char* argv[]) {
                 running = false;
             }
         }
-        if (!state.project.groups.empty()) {
-            state.active_group_idx %= state.project.groups.size();
-        }
-
         std::string resolve_err;
         std::optional<ResolvedGroupScene> resolved_opt;
-        if (!state.project.groups.empty()) {
-            resolved_opt = state.project.resolve_group_scene(state.project.groups[state.active_group_idx].id, &resolve_err);
-        }
+        Photo* selected_photo = nullptr;
+        std::string selected_photo_group_id;
+
+        auto refresh_resolved_scene = [&]() {
+            resolved_opt.reset();
+            selected_photo = nullptr;
+            selected_photo_group_id.clear();
+            if (!state.project.groups.empty()) {
+                state.active_group_idx %= state.project.groups.size();
+                resolved_opt = state.project.resolve_group_scene(state.project.groups[state.active_group_idx].id, &resolve_err);
+                if (resolved_opt && !resolved_opt->cameras.empty()) {
+                    state.selected_camera_idx %= resolved_opt->cameras.size();
+                    const auto& cam = resolved_opt->cameras[state.selected_camera_idx];
+                    selected_photo = state.project.find_photo(cam.photo_id);
+                    selected_photo_group_id = cam.source_group_id;
+                } else {
+                    state.selected_camera_idx = 0;
+                }
+            } else {
+                state.active_group_idx = 0;
+                state.selected_camera_idx = 0;
+            }
+        };
+
+        refresh_resolved_scene();
 
         // ==================== SDL Events ====================
         SDL_Event ev;
@@ -791,6 +823,7 @@ int main(int argc, char* argv[]) {
                     action_save_project(state, false);
                 } else if (ctrl && key == SDLK_o) {
                     action_open_project(state);
+                    refresh_resolved_scene();
                 } else if (ctrl && key == SDLK_n) {
                     state.open_new_project_modal = true;
                 } else if (key == SDLK_r && state.center_mode == CenterViewMode::Model3D) {
@@ -818,23 +851,7 @@ int main(int argc, char* argv[]) {
         }
 
         // Re-resolve active group after input updates
-        if (!state.project.groups.empty()) {
-            state.active_group_idx %= state.project.groups.size();
-            resolved_opt = state.project.resolve_group_scene(state.project.groups[state.active_group_idx].id, &resolve_err);
-            if (resolved_opt && !resolved_opt->cameras.empty()) {
-                state.selected_camera_idx %= resolved_opt->cameras.size();
-            } else {
-                state.selected_camera_idx = 0;
-            }
-        }
-
-        Photo* selected_photo = nullptr;
-        std::string selected_photo_group_id;
-        if (resolved_opt && !resolved_opt->cameras.empty()) {
-            const auto& cam = resolved_opt->cameras[state.selected_camera_idx];
-            selected_photo = state.project.find_photo(cam.photo_id);
-            selected_photo_group_id = cam.source_group_id;
-        }
+        refresh_resolved_scene();
 
         // ==================== Compute Fixed Ableton-Style Tiled Geometry ====================
         int draw_w = win_w;
@@ -884,6 +901,10 @@ int main(int argc, char* argv[]) {
                     state.current_project_path.clear();
                     state.active_group_idx = 0;
                     state.selected_camera_idx = 0;
+                    state.gizmo_active_axis = -1;
+                    state.gizmo_hovered_axis = -1;
+                    state.layer_editor.cached_photo_id.clear();
+                    state.layer_editor.draft_polygon_uv.clear();
                     state.tex_cache.clear();
                     state.camera.reset();
                     state.log("Proyecto Demo recargado.");
@@ -946,6 +967,10 @@ int main(int argc, char* argv[]) {
 
             ImGui::EndMainMenuBar();
         }
+
+        // Critical: Menu actions (Open Project, Load Demo, Add Photos/Folder, Import Model)
+        // may replace or reallocate state.project.photos/groups; refresh all pointers before drawing panes!
+        refresh_resolved_scene();
 
         // Clamp splitter layout cleanly on window resize
         const float sp = state.layout.splitter_thickness;
@@ -1031,6 +1056,9 @@ int main(int argc, char* argv[]) {
             ImGui::EndChild();
         }
         ImGui::End();
+
+        // Refresh after LeftPane (group switch, photo selection, or '+ Añadir' photo reallocation)
+        refresh_resolved_scene();
 
         // ==================== 2. CENTER FIXED PANE: MODELO 3D <-> CAPAS DE FOTO 2D ====================
         const float center_header_h = 68.0f;
@@ -1514,6 +1542,10 @@ int main(int argc, char* argv[]) {
                 }
                 state.current_project_path.clear();
                 state.selected_camera_idx = 0;
+                state.gizmo_active_axis = -1;
+                state.gizmo_hovered_axis = -1;
+                state.layer_editor.cached_photo_id.clear();
+                state.layer_editor.draft_polygon_uv.clear();
                 state.tex_cache.clear();
                 state.camera.reset();
                 state.log(std::string("Nuevo proyecto creado: ") + state.project.name);
@@ -1551,6 +1583,9 @@ int main(int argc, char* argv[]) {
             }
             ImGui::EndPopup();
         }
+
+        // Refresh after modals (New Project / New Group) before 3D viewport render pass
+        refresh_resolved_scene();
 
         // ==================== RENDER FRAME ====================
         ImGui::Render();
