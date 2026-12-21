@@ -21,7 +21,8 @@ enum class SemanticClass : std::size_t {
     Ground = 6,
     Identified = 7,
     Repetitive = 8,
-    Count = 9
+    Reflective = 9,
+    Count = 10
 };
 
 constexpr std::size_t kSemanticClassCount = static_cast<std::size_t>(SemanticClass::Count);
@@ -51,6 +52,7 @@ struct SemanticClassPolicy {
     bool requires_prior_gating = false;
     bool supports_instance_id = false;
     bool isolate_submesh_by_id = false;
+    bool compensate_reflections = false;
 };
 
 class SemanticPolicyMatrix {

@@ -25,7 +25,7 @@ enum class BitmapPaintTool {
 
 struct PhotoLayerEditorState {
     std::array<bool, observe::core::kSemanticClassCount> layer_visible{
-        true, true, true, true, true, true, true, true, true};
+        true, true, true, true, true, true, true, true, true, true};
     float overlay_opacity = 0.45f;
 
     BitmapPaintTool tool = BitmapPaintTool::Brush;

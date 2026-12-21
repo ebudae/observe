@@ -145,7 +145,26 @@ SemanticPolicyMatrix::SemanticPolicyMatrix() {
         p.requires_prior_gating = true;
         p.supports_instance_id = true;
         p.isolate_submesh_by_id = false;
+        p.compensate_reflections = false;
         policies_[static_cast<std::size_t>(SemanticClass::Repetitive)] = p;
+    }
+
+    // 10. Reflective: excluded from raw SfM/triangulation to prevent phantom geometry behind mirrors/glass,
+    // reconstructed via boundary/planar interpolation with multi-view specular/reflection compensation in textures.
+    {
+        SemanticClassPolicy p;
+        p.sfm_intra_group = SfmUsage::Exclude;
+        p.sfm_inter_group = SfmUsage::Exclude;
+        p.sfm_weight = 0.0;
+        p.include_in_mesh = true;
+        p.separate_mesh_layer = false;
+        p.include_in_texture = true;
+        p.environment_role = EnvironmentRole::None;
+        p.requires_prior_gating = false;
+        p.supports_instance_id = true;
+        p.isolate_submesh_by_id = false;
+        p.compensate_reflections = true;
+        policies_[static_cast<std::size_t>(SemanticClass::Reflective)] = p;
     }
 }
 
@@ -181,6 +200,7 @@ std::string_view to_string(SemanticClass cls) noexcept {
         case SemanticClass::Ground: return "Ground";
         case SemanticClass::Identified: return "Identified";
         case SemanticClass::Repetitive: return "Repetitive";
+        case SemanticClass::Reflective: return "Reflective";
         case SemanticClass::Count: break;
     }
     return "Static";
@@ -197,6 +217,7 @@ std::string_view display_name_es(SemanticClass cls) noexcept {
         case SemanticClass::Ground: return "Suelo";
         case SemanticClass::Identified: return "Con ID";
         case SemanticClass::Repetitive: return "Repetitivo";
+        case SemanticClass::Reflective: return "Reflejo";
         case SemanticClass::Count: break;
     }
     return "Estatico";
@@ -212,6 +233,7 @@ std::optional<SemanticClass> semantic_class_from_string(std::string_view s) noex
     if (s == "Ground") return SemanticClass::Ground;
     if (s == "Identified") return SemanticClass::Identified;
     if (s == "Repetitive") return SemanticClass::Repetitive;
+    if (s == "Reflective") return SemanticClass::Reflective;
     return std::nullopt;
 }
 
@@ -226,6 +248,7 @@ glm::vec3 default_color_for(SemanticClass cls) noexcept {
         case SemanticClass::Ground: return {0.52f, 0.46f, 0.38f};
         case SemanticClass::Identified: return {0.98f, 0.82f, 0.18f};
         case SemanticClass::Repetitive: return {0.62f, 0.45f, 0.94f};
+        case SemanticClass::Reflective: return {0.20f, 0.92f, 0.92f};
         case SemanticClass::Count: break;
     }
     return {0.8f, 0.8f, 0.8f};

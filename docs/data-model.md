@@ -66,7 +66,7 @@ erDiagram
 ### 2.4 `SemanticBitmapMask` (Mapa de bits panóptico) y `SemanticRegion`
 Cada foto dispone de un **mapa de bits semántico por píxel** (`SemanticBitmapMask`, almacenamiento principal para consulta `O(1)` en fotogrametría e IA) más regiones vectoriales opcionales (`SemanticRegion` que se rasterizan sobre el mapa):
 - `width`, `height`: resolución del mapa de bits (1:1 o proxy escalado siempre con `NEAREST`)
-- `class_map`: `std::vector<uint8_t>` (`width * height`) — `0 = Unassigned`, `1 = Sky`, `2 = Static`, `3 = Intermittent`, `4 = Dynamic`, `5 = Person`, `6 = Tree`, `7 = Ground`, `8 = Identified`, `9 = Repetitive`
+- `class_map`: `std::vector<uint8_t>` (`width * height`) — `0 = Unassigned`, `1 = Sky`, `2 = Static`, `3 = Intermittent`, `4 = Dynamic`, `5 = Person`, `6 = Tree`, `7 = Ground`, `8 = Identified`, `9 = Repetitive`, `10 = Reflective`
 - `instance_map`: `std::vector<uint16_t>` (`width * height`) — `0 = sin ID`, `1..65535 = índice en instance_palette`
 - `instance_palette`: tabla `index -> InstanceId` del catálogo del proyecto
 - `class_mask_file_path`: ruta relativa a PNG indexado de 8 bits en la carpeta de máscaras del proyecto

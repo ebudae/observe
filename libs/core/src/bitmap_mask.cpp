@@ -300,9 +300,10 @@ void SemanticBitmapMask::rasterize_regions(const std::vector<SemanticRegion>& re
             case SemanticClass::Repetitive: return 3;
             case SemanticClass::Tree: return 4;
             case SemanticClass::Identified: return 5;
-            case SemanticClass::Intermittent: return 6;
-            case SemanticClass::Dynamic: return 7;
-            case SemanticClass::Person: return 8;
+            case SemanticClass::Reflective: return 6;
+            case SemanticClass::Intermittent: return 7;
+            case SemanticClass::Dynamic: return 8;
+            case SemanticClass::Person: return 9;
             case SemanticClass::Count: break;
         }
         return 2;

@@ -89,12 +89,26 @@ void test_default_semantic_policy_matrix() {
     CHECK(rep.sfm_intra_group == SfmUsage::PriorGated);
     CHECK(rep.requires_prior_gating);
     CHECK(rep.supports_instance_id);
+
+    // Reflective: excluded from raw SfM, included in mesh & texture with reflection compensation enabled
+    const auto& refl = m.policy_for(SemanticClass::Reflective);
+    CHECK(refl.sfm_intra_group == SfmUsage::Exclude);
+    CHECK(refl.sfm_inter_group == SfmUsage::Exclude);
+    CHECK(refl.include_in_mesh);
+    CHECK(refl.include_in_texture);
+    CHECK(refl.compensate_reflections);
 }
 
 void test_correspondence_rules() {
     const auto m = SemanticPolicyMatrix::make_default();
 
-    // Dynamic & Person rejected
+    // Dynamic, Person & Reflective rejected in raw SfM matching
+    {
+        FeatureCorrespondenceCandidate c;
+        c.class_a = SemanticClass::Reflective;
+        c.class_b = SemanticClass::Reflective;
+        CHECK(!evaluate_correspondence(m, c, MatchContext::IntraGroup).allowed);
+    }
     {
         FeatureCorrespondenceCandidate c;
         c.class_a = SemanticClass::Person;
@@ -387,10 +401,12 @@ void test_additive_chunks_and_camera_profiles() {
 }
 
 void test_panoptic_bitmap_mask() {
-    // 1. Label encoding (0 = Unassigned, 1..9 = Sky..Repetitive)
+    // 1. Label encoding (0 = Unassigned, 1..10 = Sky..Reflective)
     CHECK(!decode_semantic_label(kUnassignedLabel).has_value());
     CHECK(encode_semantic_label(SemanticClass::Sky) == 1);
     CHECK(encode_semantic_label(SemanticClass::Repetitive) == 9);
+    CHECK(encode_semantic_label(SemanticClass::Reflective) == 10);
+    CHECK(decode_semantic_label(10) == SemanticClass::Reflective);
     CHECK(decode_semantic_label(8) == SemanticClass::Identified);
 
     SemanticBitmapMask mask(64, 64);

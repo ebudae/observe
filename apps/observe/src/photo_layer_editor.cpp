@@ -38,6 +38,7 @@ const char* class_label_es_utf8(observe::core::SemanticClass cls) {
         case SC::Ground: return "Suelo";
         case SC::Identified: return "Con ID";
         case SC::Repetitive: return "Repetitivo";
+        case SC::Reflective: return "Reflejo";
         case SC::Count: break;
     }
     return "Estático";
@@ -727,7 +728,7 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         ImGui::TextDisabled("Mapa %dx%d  |  Píxel (%d, %d) -> [%s]  |  Clic der. cierra polígono, Ctrl+Z deshacer",
                             mask.width(), mask.height(), hover_mx, hover_my, cls_desc.c_str());
     } else {
-        ImGui::TextDisabled("%s (%dx%d)  |  Mapa de bits %dx%d (0=Sin asignar, 1..9=Clases)  |  %s",
+        ImGui::TextDisabled("%s (%dx%d)  |  Mapa de bits %dx%d (0=Sin asignar, 1..10=Clases)  |  %s",
                             photo->name.c_str(), photo->width, photo->height,
                             mask.width(), mask.height(),
                             photo_tex.is_placeholder ? "Demo (usa '+ Fotos' para cargar fotos reales)" : "Foto real");

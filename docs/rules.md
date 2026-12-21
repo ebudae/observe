@@ -34,7 +34,7 @@ Este documento define las **invariantes no negociables** de **Observe**. Toda de
 
 ## R-05 · Matriz de políticas semánticas y mapa de bits panóptico
 
-Toda foto soporta segmentación mediante un **mapa de bits panóptico indexado por píxel** (`class_map: uint8_t` + `instance_map: uint16_t` opcional), con `0 = Sin asignar` y `1..9` para las 9 clases semánticas:
+Toda foto soporta segmentación mediante un **mapa de bits panóptico indexado por píxel** (`class_map: uint8_t` + `instance_map: uint16_t` opcional), con `0 = Sin asignar` y `1..10` para las 10 clases semánticas:
 - **Escalado obligatorio `NEAREST`** (vecino más cercano): prohibido usar interpolación lineal sobre mapas de clases o instancias para no mezclar etiquetas.
 - Todas las herramientas manuales (pincel, goma `= 0`, líneas, rectángulos, polígonos, relleno) y las futuras salidas de IA (SAM 2 / segmentación semántica) escriben sobre el mismo mapa de bits (persistido como PNG indexado de 8 bits / RLE).
 
@@ -52,6 +52,7 @@ Valores por defecto obligatorios de la matriz de políticas configurables:
 | `7` | `Ground` (Suelo) | Sí (peso alto) | Sí (peso alto) | Sí (malla principal) | Sí | Aporta restricción geométrica de plano base, eje vertical y escala |
 | `8` | `Identified` (Con ID) | Sí (ancla fuerte) | Sí (**ancla fuerte por ID**) | Sí (malla principal o **sub-malla aislada por ID**) | Sí | Requiere `InstanceId` (`instance_map > 0`) para correspondencia inequívoca entre fotos y grupos |
 | `9` | `Repetitive` (Repetitivos) | **Restringido por prior/vecinos** | **Restringido por prior/ID** | Sí | Sí | Prohibido emparejar libremente por apariencia; requiere coherencia con prior de cámara o `InstanceId` |
+| `10` | `Reflective` (Reflejo) | **No** | **No** | Sí (interpolado/plano) | Sí (**compensado**) | Excluido de triangulación SfM para evitar geometría fantasma tras cristales/espejos; activa `compensate_reflections` (rechazo especular multi-vista y rugosidad PBR) |
 
 ## R-06 · Convenciones matemáticas y espaciales
 

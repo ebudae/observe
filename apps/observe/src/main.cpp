@@ -103,6 +103,7 @@ const char* semantic_label_es(SemanticClass cls) {
         case SemanticClass::Ground: return "Suelo";
         case SemanticClass::Identified: return "Con ID";
         case SemanticClass::Repetitive: return "Repetitivo";
+        case SemanticClass::Reflective: return "Reflejo";
         case SemanticClass::Count: break;
     }
     return "Estático";
@@ -1196,6 +1197,7 @@ int main(int argc, char* argv[]) {
                             ImGui::Checkbox("Incluir en texturas", &pol.include_in_texture);
                             ImGui::Checkbox("Capa separada (malla)", &pol.separate_mesh_layer);
                             ImGui::Checkbox("Restringir por prior", &pol.requires_prior_gating);
+                            ImGui::Checkbox("Compensar reflejos", &pol.compensate_reflections);
                             float w = static_cast<float>(pol.sfm_weight);
                             if (ImGui::SliderFloat("Peso SfM", &w, 0.0f, 2.0f, "%.2f")) {
                                 pol.sfm_weight = w;

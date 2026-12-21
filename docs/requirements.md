@@ -63,6 +63,7 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
 7. **Suelo (`Ground`)**: usado en cálculo y modelo, y además aporta restricción geométrica para estimar el plano base, orientación vertical y referencia al fusionar grupos.
 8. **Objetos con ID (`Identified`)**: regiones etiquetadas con un identificador de instancia persistente en el proyecto (ej. `puerta-principal`, `estatua-01`). Sirven como anclas fuertes de correspondencia entre fotos del mismo grupo, para alinear fusiones entre grupos distintos y para poder separar/exportar ese objeto como sub-malla independiente.
 9. **Cosas que se repiten (`Repetitive`)**: ventanas idénticas, columnas, farolas, patrones arquitectónicos repetidos. El matcher restringe sus emparejamientos usando los priors de cámara y geometría vecina (evitando falsos positivos que colapsen la escena), permitiendo además asignar un `InstanceId` cuando el usuario o la IA desambigüen una instancia concreta.
+10. **Reflejo (`Reflective`)**: cristales, espejos, suelos pulidos, superficies mojadas o brillantes. Se excluye del emparejamiento SfM directo para evitar geometría fantasma detrás del plano reflejante; su superficie se reconstruye limpiamente desde su contorno/restricciones planas y sus texturas aplican **compensación multi-vista de reflejos** (`compensate_reflections`) para no hornear brillos en el albedo y estimar rugosidad/reflectividad PBR.
 
 > Todas las políticas por clase son **configurables** a nivel de proyecto y sobrescribibles por grupo.
 

@@ -75,6 +75,7 @@ void write_policy(Writer& w, const SemanticClassPolicy& p) {
     w.Key("requires_prior_gating"); w.Bool(p.requires_prior_gating);
     w.Key("supports_instance_id"); w.Bool(p.supports_instance_id);
     w.Key("isolate_submesh_by_id"); w.Bool(p.isolate_submesh_by_id);
+    w.Key("compensate_reflections"); w.Bool(p.compensate_reflections);
     w.EndObject();
 }
 
@@ -164,6 +165,7 @@ SemanticClassPolicy read_policy(const rapidjson::Value& v) {
     p.requires_prior_gating = read_bool(v, "requires_prior_gating", false);
     p.supports_instance_id = read_bool(v, "supports_instance_id", false);
     p.isolate_submesh_by_id = read_bool(v, "isolate_submesh_by_id", false);
+    p.compensate_reflections = read_bool(v, "compensate_reflections", false);
     return p;
 }
 
