@@ -94,6 +94,52 @@ void OpenGLRenderBackend::draw_axes(const glm::mat4& world_transform, float axis
     draw_lines(axes, 2.2f);
 }
 
+void OpenGLRenderBackend::draw_translation_gizmo(const glm::vec3& origin,
+                                                 float length,
+                                                 int hovered_axis,
+                                                 int active_axis) {
+    // Draw interactive X/Y/Z arrows on top of geometry so gizmo is always easy to grab
+    glDisable(GL_DEPTH_TEST);
+
+    const glm::vec3 dirs[3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+    const glm::vec3 perps_a[3] = {{0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}};
+    const glm::vec3 perps_b[3] = {{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}};
+    const glm::vec3 base_cols[3] = {
+        {0.96f, 0.28f, 0.28f}, // X = Red
+        {0.28f, 0.94f, 0.40f}, // Y = Green
+        {0.32f, 0.60f, 0.98f}  // Z = Blue
+    };
+
+    const float head_len = length * 0.22f;
+    const float head_rad = length * 0.08f;
+
+    for (int a = 0; a < 3; ++a) {
+        const bool hot = (a == hovered_axis || a == active_axis);
+        const glm::vec3 col = hot ? glm::vec3(1.0f, 0.92f, 0.26f) : base_cols[a];
+        const glm::vec3 tip = origin + dirs[a] * length;
+        const glm::vec3 base = origin + dirs[a] * (length - head_len);
+
+        const std::vector<RenderLineVertex> shaft = {{origin, col}, {tip, col}};
+        draw_lines(shaft, hot ? 4.2f : 2.8f);
+
+        // Crisp 4-sided pyramid arrowhead
+        const glm::vec3 c0 = base + perps_a[a] * head_rad;
+        const glm::vec3 c1 = base + perps_b[a] * head_rad;
+        const glm::vec3 c2 = base - perps_a[a] * head_rad;
+        const glm::vec3 c3 = base - perps_b[a] * head_rad;
+
+        glColor4f(col.r, col.g, col.b, 0.95f);
+        glBegin(GL_TRIANGLES);
+        glVertex3fv(glm::value_ptr(tip)); glVertex3fv(glm::value_ptr(c0)); glVertex3fv(glm::value_ptr(c1));
+        glVertex3fv(glm::value_ptr(tip)); glVertex3fv(glm::value_ptr(c1)); glVertex3fv(glm::value_ptr(c2));
+        glVertex3fv(glm::value_ptr(tip)); glVertex3fv(glm::value_ptr(c2)); glVertex3fv(glm::value_ptr(c3));
+        glVertex3fv(glm::value_ptr(tip)); glVertex3fv(glm::value_ptr(c3)); glVertex3fv(glm::value_ptr(c0));
+        glEnd();
+    }
+
+    glEnable(GL_DEPTH_TEST);
+}
+
 void OpenGLRenderBackend::draw_point_cloud(const std::vector<RenderPoint>& points, float point_size) {
     if (points.empty()) return;
 
@@ -129,7 +175,8 @@ void OpenGLRenderBackend::draw_camera_frustum(const glm::mat4& camera_to_world,
                                               float aspect_ratio,
                                               float depth,
                                               const glm::vec3& color,
-                                              bool highlight) {
+                                              bool highlight,
+                                              std::uint32_t preview_texture_id) {
     const float half_h = depth * std::tan(glm::radians(fov_y_deg) * 0.5f);
     const float half_w = half_h * (aspect_ratio > 0.1f ? aspect_ratio : 1.5f);
 
@@ -146,6 +193,21 @@ void OpenGLRenderBackend::draw_camera_frustum(const glm::mat4& camera_to_world,
     const glm::vec3 up_l = xform(-half_w * 0.25f, half_h, -depth);
     const glm::vec3 up_r = xform( half_w * 0.25f, half_h, -depth);
 
+    // Optional photo thumbnail mapped onto the frustum image plane
+    if (preview_texture_id != 0) {
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(preview_texture_id));
+        glColor4f(1.0f, 1.0f, 1.0f, highlight ? 0.96f : 0.82f);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0.0f, 0.0f); glVertex3fv(glm::value_ptr(tl));
+        glTexCoord2f(1.0f, 0.0f); glVertex3fv(glm::value_ptr(tr));
+        glTexCoord2f(1.0f, 1.0f); glVertex3fv(glm::value_ptr(br));
+        glTexCoord2f(0.0f, 1.0f); glVertex3fv(glm::value_ptr(bl));
+        glEnd();
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDisable(GL_TEXTURE_2D);
+    }
+
     const std::vector<RenderLineVertex> lines = {
         {origin, color}, {tl, color},
         {origin, color}, {tr, color},
@@ -159,10 +221,6 @@ void OpenGLRenderBackend::draw_camera_frustum(const glm::mat4& camera_to_world,
         {up_r, color}, {up_tip, color},
     };
     draw_lines(lines, highlight ? 2.6f : 1.5f);
-
-    if (highlight) {
-        draw_axes(camera_to_world, depth * 0.9f);
-    }
 }
 
 void OpenGLRenderBackend::draw_mesh_shaded(const std::vector<glm::vec3>& vertices,

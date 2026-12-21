@@ -71,10 +71,11 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
 
 ## 3. Requisitos funcionales
 
-### RF-01 · Gestión de proyectos, fotografías y perfiles de cámara
+### RF-01 · Gestión de proyectos, fotografías, nitidez y perfiles de cámara
 - Crear, abrir y guardar proyectos en formato `.observe.json`.
-- Importar fotos sueltas o carpetas creando grupos o añadiéndolas dinámicamente a un grupo existente (incluso cuando el modelo ya esté construido).
-- Gestionar perfiles de cámara/lente (`CameraProfile`) a partir de EXIF (fabricante, modelo, distancia focal, zoom, GPS) permitiendo mezclar móviles, cámaras réflex y drones dentro de un mismo grupo.
+- Importar fotos sueltas o carpetas completas creando grupos o añadiéndolas dinámicamente a un grupo existente (incluso cuando el modelo ya esté construido). Las fotos importadas entran sin pose previa obligatoria (`prior_pose = nullopt`).
+- Gestionar perfiles de cámara/lente (`CameraProfile`) a partir de EXIF (fabricante, modelo, distancia focal, zoom, orientación, GPS) permitiendo mezclar móviles, cámaras réflex y drones dentro del mismo grupo.
+- **Detección automática de desenfoque / fotos borrosas** (*blur score* por varianza del Laplaciano a resolución real) para marcar fotos movidas/borrosas y permitir excluirlas del cálculo o del texturizado con un clic.
 
 ### RF-02 · Gestión de grupos (y fusión futura en `v0.6`)
 - Listar, crear, renombrar y seleccionar grupos atómicos en el panel izquierdo; cada foto pertenece a un único grupo activo a la vez.
@@ -84,7 +85,7 @@ Cada foto puede seccionarse en regiones (polígonos, pinceles/máscaras rasteriz
 ### RF-03 · Interfaz de paneles fijos (estilo Ableton) y visor espacial 3D
 - Layout desktop de **paneles fijos acoplados (*tiled panes*)** con divisores redimensionables sin ventanas flotantes accidentales: barra de menú superior, explorador izquierdo (grupos y fotos), área central con conmutador rápido entre **Modelo 3D / Entorno** y **Capas de la Foto (2D)**, inspector derecho (pose, capas, modelos, políticas) y panel inferior (tira de fotos con miniaturas y consola de pipeline).
 - Visualizar el **entorno** (nube de puntos de geometría) y el **modelo/texturas** (incluyendo modelos 3D importados `.obj/.ply/.gltf/.glb/.fbx`) del grupo activo o de la fusión activa.
-- Visualizar la posición y orientación de todas las fotos del grupo mediante frustums 3D (diferenciando *prior* vs. *calculada* y foto seleccionada).
+- Visualizar la posición y orientación de todas las fotos del grupo mediante frustums 3D con **miniaturas proyectadas sobre el plano imagen de cada cámara** (diferenciando *prior* vs. *calculada* y foto seleccionada).
 - Cámara orbital fluida (orbitar, pan, zoom, enfocar modelos importados).
 - Filtros de visualización por clase semántica (ej. ocultar clases excluidas del modelo para previsualizar el resultado limpio).
 - Selección interactiva de fotos y grupos desde paneles y tira inferior.

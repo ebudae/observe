@@ -550,6 +550,19 @@ void test_structural_constraints_and_exif() {
     auto& p3 = phone_proj.find_or_create_camera_profile_from_exif(zoomed, 4000, 3000);
     CHECK(p3.id != p1_id);
     CHECK(phone_proj.camera_profiles.size() == 2);
+
+    // 3. Sharpness / blur detector (Laplacian variance)
+    std::vector<std::uint8_t> blurry(32 * 32, 128);
+    std::vector<std::uint8_t> sharp(32 * 32, 0);
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            sharp[static_cast<std::size_t>(y) * 32 + x] = ((x + y) & 1) ? 240 : 15;
+        }
+    }
+    const double blur_var = compute_laplacian_variance(blurry.data(), 32, 32);
+    const double sharp_var = compute_laplacian_variance(sharp.data(), 32, 32);
+    CHECK(blur_var < 1.0);
+    CHECK(sharp_var > 5000.0);
 }
 
 } // namespace

@@ -1,8 +1,15 @@
 #pragma once
 
+#include "observe/render/render_backend.hpp"
+
 #include <glm/glm.hpp>
 
 namespace observe::render {
+
+struct Ray3D {
+    glm::vec3 origin{0.0f};
+    glm::vec3 direction{0.0f, 0.0f, -1.0f};
+};
 
 class OrbitCamera {
 public:
@@ -22,6 +29,18 @@ public:
     [[nodiscard]] glm::vec3 position() const noexcept;
     [[nodiscard]] glm::mat4 view_matrix() const noexcept;
     [[nodiscard]] glm::mat4 projection_matrix(float aspect_ratio) const noexcept;
+    [[nodiscard]] Ray3D screen_to_ray(float mouse_x, float mouse_y, const ViewportRect& vp) const noexcept;
 };
+
+// Computes closest parameter t along axis (axis_origin + t * axis_dir) to ray, and optionally perpendicular distance.
+[[nodiscard]] float ray_closest_axis_param(const Ray3D& ray,
+                                           const glm::vec3& axis_origin,
+                                           const glm::vec3& axis_dir,
+                                           float* out_distance = nullptr) noexcept;
+
+// Computes shortest distance from ray to a 3D point (for picking camera frustums in 3D).
+[[nodiscard]] float ray_distance_to_point(const Ray3D& ray,
+                                          const glm::vec3& point,
+                                          float* out_ray_t = nullptr) noexcept;
 
 } // namespace observe::render

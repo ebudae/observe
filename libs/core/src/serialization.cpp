@@ -246,6 +246,8 @@ std::string serialize_project_to_json(const Project& project) {
         w.Key("camera_profile_id"); write_str(w, photo.camera_profile_id);
         w.Key("additive_mode"); write_str(w, to_string(photo.additive_mode));
         w.Key("integrated_in_model"); w.Bool(photo.integrated_in_model);
+        w.Key("sharpness_score"); w.Double(photo.sharpness_score);
+        w.Key("excluded_blurry"); w.Bool(photo.excluded_blurry);
         w.Key("class_mask_file_path"); write_str(w, photo.class_mask_file_path);
 
         w.Key("intrinsics");
@@ -555,6 +557,8 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                 photo.additive_mode = *am;
             }
             photo.integrated_in_model = read_bool(pv, "integrated_in_model", false);
+            photo.sharpness_score = read_double(pv, "sharpness_score", -1.0);
+            photo.excluded_blurry = read_bool(pv, "excluded_blurry", false);
             photo.class_mask_file_path = read_str(pv, "class_mask_file_path", "");
 
             if (pv.HasMember("intrinsics") && pv["intrinsics"].IsObject()) {

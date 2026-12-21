@@ -17,9 +17,9 @@ Este roadmap organiza el desarrollo en versiones incrementales y tareas concreta
 
 ## `v0.2` · UI Desktop Completa (Dear ImGui), Importación de Fotos y Gizmos 3D
 
-- [ ] **T-0201** Integrar paneles acoplables con **Dear ImGui (docking)**: explorador de proyecto/grupos, inspector de foto/cámara, inspector de políticas semánticas y consola de pipeline.
-- [ ] **T-0202** Añadir lector EXIF/GPS/focal completo generando automáticamente perfiles `CameraProfile` (soporte para mezclar móviles, réflex, drones y zooms en un mismo grupo).
-- [ ] **T-0203** Implementar las tres herramientas de pre-posicionamiento manual: **gizmo 3D interactivo** (traslación/rotación), **trazado de ruta/curva** para repartir lotes de fotos y **vista en planta 2D**.
+- [x] **T-0201** Integrar paneles acoplables fijos estilo Ableton con **Dear ImGui + Segoe UI**: explorador de proyecto/grupos, inspector de pose/capas/modelos/políticas y tira inferior/consola.
+- [x] **T-0202** Añadir importación de carpetas + lector EXIF/focal/orientación (`CameraProfile`) + **detección automática de fotos borrosas** (varianza del Laplaciano).
+- [ ] **T-0203** Completar las herramientas de pre-posicionamiento manual: **gizmo 3D de traslación/selección en viewport (hecho)** + aros de rotación 3D + **trazado de ruta/curva** para lotes + **vista en planta 2D**.
 - [ ] **T-0204** Añadir selección por raycasting 3D de cámaras, grupos y puntos de geometría en el viewport.
 - [ ] **T-0205** Incorporar diálogos nativos de archivo (abrir/guardar proyecto, importar carpetas de fotos) y soporte *Undo/Redo* (Command Pattern).
 

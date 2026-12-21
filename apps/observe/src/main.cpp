@@ -61,11 +61,19 @@ struct AppState {
     // 3D viewport layer toggles
     bool show_priors = true;
     bool show_computed = true;
+    bool show_camera_thumbnails = true;
     bool show_point_cloud = true;
     bool show_models_solid = true;
     bool show_models_wireframe = true;
     bool show_grid = true;
     bool model_only_filter = false;
+
+    // 3D interactive gizmo state (0=X, 1=Y, 2=Z, -1=none)
+    int gizmo_hovered_axis = -1;
+    int gizmo_active_axis = -1;
+    glm::dvec3 gizmo_drag_start_pos{0.0};
+    float gizmo_drag_start_t = 0.0f;
+    double blur_threshold = kDefaultBlurThreshold;
 
     // Modals
     bool open_new_project_modal = false;
@@ -252,8 +260,6 @@ void import_photo_files_into_group(AppState& state,
     if (!target_group || files.empty()) return;
 
     const std::size_t n = files.size();
-    const std::size_t start_count = target_group->photo_ids.size();
-    const double ring_radius = (n > 40) ? 4.2 : 3.2;
 
     for (std::size_t i = 0; i < n; ++i) {
         const auto& fp = files[i];
@@ -264,6 +270,8 @@ void import_photo_files_into_group(AppState& state,
         ph.capture_session_id = "session-" + target_group->id;
         ph.additive_mode = AdditiveMode::FillAndRefine;
         ph.integrated_in_model = false; // Pending additive update (Rule R-09)
+        // Rule R-03: Priors are optional — imported photos start without a fake auto-generated pose.
+        ph.prior_pose = std::nullopt;
 
         int w = 1920, h = 1080;
         if (probe_photo_dimensions(fp, w, h)) {
@@ -280,19 +288,8 @@ void import_photo_files_into_group(AppState& state,
         ph.camera_profile_id = cam_prof.id;
         ph.intrinsics = cam_prof.intrinsics;
 
-        // Distribute initial editable manual priors cleanly around a full circle (handles 5 to 500+ photos cleanly)
-        const double denom = static_cast<double>(std::max<std::size_t>(1, start_count + n));
-        const double angle = (2.0 * 3.14159265358979323846) * static_cast<double>(start_count + i) / denom;
-        const double height = 1.35 + 0.15 * std::sin(angle * 2.0);
-        ph.prior_pose = CameraPose::look_at(
-            {ring_radius * std::sin(angle), height, ring_radius * std::cos(angle)},
-            {0.0, 0.75, 0.0},
-            Provenance::Manual,
-            0.5);
-
         target_group->photo_ids.push_back(ph.id);
         state.project.photos.push_back(std::move(ph));
-        state.project.mark_chunks_dirty_for_photo(target_group->id, target_group->photo_ids.back());
     }
 
     state.project.mark_dependents_dirty(target_group->id);
@@ -306,8 +303,55 @@ void import_photo_files_into_group(AppState& state,
             cam_summary = fbuf;
         }
     }
-    state.log("Añadidas " + std::to_string(files.size()) + " foto(s) a '" + target_group->name +
-              "' (" + std::to_string(pending.size()) + " pendientes aditivas)" + cam_summary);
+    state.log("Añadidas " + std::to_string(files.size()) + " foto(s) sin pose previa a '" + target_group->name +
+              "' (" + std::to_string(pending.size()) + " pendientes)" + cam_summary);
+}
+
+int hit_test_translation_gizmo(const OrbitCamera& camera,
+                               const ViewportRect& vp,
+                               const glm::vec3& origin,
+                               float gizmo_len,
+                               float mouse_x,
+                               float mouse_y) {
+    const Ray3D ray = camera.screen_to_ray(mouse_x, mouse_y, vp);
+    const glm::vec3 dirs[3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+    int best_axis = -1;
+    float best_dist = gizmo_len * 0.18f;
+
+    for (int a = 0; a < 3; ++a) {
+        float dist = 1e9f;
+        const float t = ray_closest_axis_param(ray, origin, dirs[a], &dist);
+        if (t >= 0.05f && t <= gizmo_len * 1.15f && dist < best_dist) {
+            best_dist = dist;
+            best_axis = a;
+        }
+    }
+    return best_axis;
+}
+
+int pick_camera_in_viewport(const OrbitCamera& camera,
+                            const ViewportRect& vp,
+                            const ResolvedGroupScene& scene,
+                            float mouse_x,
+                            float mouse_y) {
+    const Ray3D ray = camera.screen_to_ray(mouse_x, mouse_y, vp);
+    int best_idx = -1;
+    float best_ray_t = 1e9f;
+    const float hit_radius = std::clamp(camera.distance * 0.05f, 0.35f, 1.2f);
+
+    for (std::size_t i = 0; i < scene.cameras.size(); ++i) {
+        const auto& cam = scene.cameras[i];
+        const auto& pose_opt = cam.world_prior_pose.has_value() ? cam.world_prior_pose : cam.world_computed_pose;
+        if (!pose_opt.has_value()) continue;
+
+        float ray_t = 1e9f;
+        const float dist = ray_distance_to_point(ray, glm::vec3(pose_opt->position), &ray_t);
+        if (dist <= hit_radius && ray_t < best_ray_t) {
+            best_ray_t = ray_t;
+            best_idx = static_cast<int>(i);
+        }
+    }
+    return best_idx;
 }
 
 void action_add_photos(AppState& state) {
@@ -660,21 +704,79 @@ int main(int argc, char* argv[]) {
                        io.MousePos.y <= static_cast<float>(center_3d_rect.y + center_3d_rect.height))
                     : false);
 
+            const float gizmo_len = std::clamp(state.camera.distance * 0.14f, 0.55f, 3.0f);
+            Photo* cur_sel_photo = nullptr;
+            std::string cur_sel_grp;
+            if (resolved_opt && !resolved_opt->cameras.empty()) {
+                const auto idx = std::min(state.selected_camera_idx, resolved_opt->cameras.size() - 1);
+                cur_sel_photo = state.project.find_photo(resolved_opt->cameras[idx].photo_id);
+                cur_sel_grp = resolved_opt->cameras[idx].source_group_id;
+            }
+
             if (ev.type == SDL_MOUSEBUTTONDOWN && in_3d_rect) {
                 const bool shift_held = (SDL_GetModState() & KMOD_SHIFT) != 0;
+                const float mx = static_cast<float>(ev.button.x);
+                const float my = static_cast<float>(ev.button.y);
+
+                if (ev.button.button == SDL_BUTTON_LEFT && !shift_held && cur_sel_photo &&
+                    cur_sel_photo->prior_pose.has_value() && state.show_priors) {
+                    const glm::vec3 g_orig = glm::vec3(cur_sel_photo->prior_pose->position);
+                    const int hit_axis = hit_test_translation_gizmo(state.camera, center_3d_rect, g_orig, gizmo_len, mx, my);
+                    if (hit_axis >= 0) {
+                        const glm::vec3 dirs[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+                        const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
+                        state.gizmo_active_axis = hit_axis;
+                        state.gizmo_hovered_axis = hit_axis;
+                        state.gizmo_drag_start_pos = cur_sel_photo->prior_pose->position;
+                        state.gizmo_drag_start_t = ray_closest_axis_param(ray, g_orig, dirs[hit_axis]);
+                        continue;
+                    }
+                }
+
+                if (ev.button.button == SDL_BUTTON_LEFT && !shift_held && resolved_opt) {
+                    const int picked = pick_camera_in_viewport(state.camera, center_3d_rect, *resolved_opt, mx, my);
+                    if (picked >= 0) {
+                        state.selected_camera_idx = static_cast<std::size_t>(picked);
+                        state.log("Cámara seleccionada en 3D: " + resolved_opt->cameras[picked].photo_name);
+                        continue;
+                    }
+                }
+
                 if (ev.button.button == SDL_BUTTON_MIDDLE || (ev.button.button == SDL_BUTTON_LEFT && shift_held)) {
                     vp_pan_dragging = true;
                 } else if (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT) {
                     vp_orbit_dragging = true;
                 }
             } else if (ev.type == SDL_MOUSEBUTTONUP) {
+                if (ev.button.button == SDL_BUTTON_LEFT) {
+                    if (state.gizmo_active_axis >= 0 && cur_sel_photo) {
+                        state.project.mark_chunks_dirty_for_photo(cur_sel_grp, cur_sel_photo->id);
+                        state.project.mark_dependents_dirty(cur_sel_grp);
+                    }
+                    state.gizmo_active_axis = -1;
+                }
                 if (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT) vp_orbit_dragging = false;
                 if (ev.button.button == SDL_BUTTON_MIDDLE || ev.button.button == SDL_BUTTON_LEFT) vp_pan_dragging = false;
             } else if (ev.type == SDL_MOUSEMOTION) {
-                if (vp_pan_dragging) {
+                const float mx = static_cast<float>(ev.motion.x);
+                const float my = static_cast<float>(ev.motion.y);
+
+                if (state.gizmo_active_axis >= 0 && cur_sel_photo && cur_sel_photo->prior_pose.has_value()) {
+                    const glm::vec3 dirs[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+                    const Ray3D ray = state.camera.screen_to_ray(mx, my, center_3d_rect);
+                    const float cur_t = ray_closest_axis_param(ray, glm::vec3(state.gizmo_drag_start_pos), dirs[state.gizmo_active_axis]);
+                    const double delta = static_cast<double>(cur_t - state.gizmo_drag_start_t);
+                    cur_sel_photo->prior_pose->position = state.gizmo_drag_start_pos + glm::dvec3(dirs[state.gizmo_active_axis]) * delta;
+                    cur_sel_photo->prior_pose->provenance = Provenance::Manual;
+                } else if (vp_pan_dragging) {
                     state.camera.pan(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
                 } else if (vp_orbit_dragging) {
                     state.camera.orbit(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
+                } else if (in_3d_rect && cur_sel_photo && cur_sel_photo->prior_pose.has_value() && state.show_priors) {
+                    state.gizmo_hovered_axis = hit_test_translation_gizmo(
+                        state.camera, center_3d_rect, glm::vec3(cur_sel_photo->prior_pose->position), gizmo_len, mx, my);
+                } else {
+                    state.gizmo_hovered_axis = -1;
                 }
             } else if (ev.type == SDL_MOUSEWHEEL && in_3d_rect) {
                 state.camera.zoom(static_cast<float>(ev.wheel.y));
@@ -906,8 +1008,13 @@ int main(int argc, char* argv[]) {
                     for (std::size_t i = 0; i < resolved_opt->cameras.size(); ++i) {
                         const auto& cam = resolved_opt->cameras[i];
                         const bool is_sel = (i == state.selected_camera_idx);
+                        const Photo* lph = state.project.find_photo(cam.photo_id);
                         ImGui::PushID(static_cast<int>(i));
-                        std::string row = cam.photo_name + "  (" + std::to_string(cam.region_count) + " capas)";
+                        std::string row;
+                        if (lph && lph->excluded_blurry) row += "[X] ";
+                        else if (lph && lph->sharpness_score >= 0.0 && lph->sharpness_score < state.blur_threshold) row += "[!] ";
+                        if (cam.world_prior_pose.has_value()) row += "[P] ";
+                        row += cam.photo_name;
                         if (ImGui::Selectable(row.c_str(), is_sel, ImGuiSelectableFlags_AllowDoubleClick)) {
                             state.selected_camera_idx = i;
                             selected_photo = state.project.find_photo(cam.photo_id);
@@ -953,6 +1060,7 @@ int main(int argc, char* argv[]) {
                 // Quick 3D display toggles inside the header strip (never overlapping the 3D scene!)
                 ImGui::Checkbox("Priors", &state.show_priors); ImGui::SameLine();
                 ImGui::Checkbox("Calculadas", &state.show_computed); ImGui::SameLine();
+                ImGui::Checkbox("Miniaturas 3D", &state.show_camera_thumbnails); ImGui::SameLine();
                 ImGui::Checkbox("Puntos", &state.show_point_cloud); ImGui::SameLine();
                 ImGui::Checkbox("Sólido", &state.show_models_solid); ImGui::SameLine();
                 ImGui::Checkbox("Malla", &state.show_models_wireframe); ImGui::SameLine();
@@ -1005,6 +1113,17 @@ int main(int argc, char* argv[]) {
                             selected_photo->integrated_in_model ? ImVec4(0.35f, 0.90f, 0.50f, 1.0f) : ImVec4(0.95f, 0.68f, 0.24f, 1.0f),
                             selected_photo->integrated_in_model ? "Estado: Integrada en el modelo" : "Estado: Pendiente de actualización aditiva");
 
+                        if (selected_photo->sharpness_score >= 0.0) {
+                            const bool is_blurry = selected_photo->sharpness_score < state.blur_threshold;
+                            ImGui::TextColored(
+                                is_blurry ? ImVec4(0.96f, 0.42f, 0.28f, 1.0f) : ImVec4(0.35f, 0.90f, 0.50f, 1.0f),
+                                is_blurry ? "Nitidez: BORROSA (%.0f)" : "Nitidez: Buena (%.0f)",
+                                selected_photo->sharpness_score);
+                        } else {
+                            ImGui::TextDisabled("Nitidez: pendiente de carga");
+                        }
+                        ImGui::Checkbox("Excluir foto borrosa de SfM/textura", &selected_photo->excluded_blurry);
+
                         int am_idx = (selected_photo->additive_mode == AdditiveMode::FillAndRefine) ? 0 : 1;
                         const char* am_items[] = {"Rellenar y mejorar detalle", "Solo rellenar huecos"};
                         if (ImGui::Combo("Modo aditivo", &am_idx, am_items, 2)) {
@@ -1012,16 +1131,21 @@ int main(int argc, char* argv[]) {
                         }
                         ImGui::Separator();
 
-                        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "Pose Previa (Prior)");
+                        ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "Pose Previa (Prior opcional)");
                         if (!selected_photo->prior_pose.has_value()) {
-                            if (ImGui::Button("Crear Prior Manual")) {
+                            ImGui::TextDisabled("Sin pose previa (SfM la calculará automáticamente).");
+                            if (ImGui::Button("+ Colocar Prior aquí (arrastrable en 3D)")) {
+                                const glm::dvec3 target(state.camera.target);
+                                const glm::dvec3 eye = target + glm::normalize(glm::dvec3(state.camera.position()) - target) * 3.0;
                                 selected_photo->set_prior_pose_safe(
-                                    CameraPose::look_at({0.0, 1.7, 5.0}, {0.0, 1.2, 0.0}, Provenance::Manual, 0.8));
+                                    CameraPose::look_at(eye, target, Provenance::Manual, 0.8));
+                                state.project.mark_chunks_dirty_for_photo(selected_photo_group_id, selected_photo->id);
                                 state.project.mark_dependents_dirty(selected_photo_group_id);
+                                state.log("Prior manual colocado para " + selected_photo->name + " (arrastra las flechas X/Y/Z en 3D).");
                             }
                         } else {
                             auto& p = *selected_photo->prior_pose;
-                            ImGui::TextDisabled("Origen: %s", std::string(to_string(p.provenance)).c_str());
+                            ImGui::TextDisabled("Origen: %s  |  Arrastra las flechas RGB en 3D", std::string(to_string(p.provenance)).c_str());
 
                             float pos[3] = {static_cast<float>(p.position.x),
                                             static_cast<float>(p.position.y),
@@ -1044,8 +1168,12 @@ int main(int argc, char* argv[]) {
                                 state.project.mark_dependents_dirty(selected_photo_group_id);
                             }
                             ImGui::SameLine();
-                            if (ImGui::SmallButton("Mirar origen")) {
-                                p = CameraPose::look_at(p.position, {0.0, 1.3, 0.0}, Provenance::Manual, p.confidence);
+                            if (ImGui::SmallButton("Mirar centro")) {
+                                p = CameraPose::look_at(p.position, glm::dvec3(state.camera.target), Provenance::Manual, p.confidence);
+                                state.project.mark_dependents_dirty(selected_photo_group_id);
+                            }
+                            if (ImGui::SmallButton("Quitar Prior")) {
+                                selected_photo->prior_pose.reset();
                                 state.project.mark_dependents_dirty(selected_photo_group_id);
                             }
 
@@ -1293,18 +1421,21 @@ int main(int argc, char* argv[]) {
                             if (i > 0) ImGui::SameLine();
                             const auto& cam = resolved_opt->cameras[i];
                             const bool is_sel = (i == state.selected_camera_idx);
-                            const Photo* ph = state.project.find_photo(cam.photo_id);
 
                             ImGui::PushID(static_cast<int>(i));
                             ImGui::PushStyleColor(ImGuiCol_ChildBg, is_sel ? ImVec4(0.24f, 0.22f, 0.16f, 1.0f) : ImVec4(0.15f, 0.16f, 0.19f, 1.0f));
                             ImGui::PushStyleColor(ImGuiCol_Border, is_sel ? ImVec4(0.95f, 0.68f, 0.22f, 1.0f) : ImVec4(0.25f, 0.28f, 0.33f, 1.0f));
 
+                            Photo* mut_ph = state.project.find_photo(cam.photo_id);
                             if (ImGui::BeginChild("##card", ImVec2(card_w, card_h), true, ImGuiWindowFlags_NoScrollbar)) {
                                 // Only decode/upload thumbnail if this card is actually visible in the scroll strip!
                                 const bool card_visible = ImGui::IsRectVisible(ImVec2(card_w, card_h));
-                                const LoadedTexture* tex = (ph && card_visible)
-                                    ? state.tex_cache.get_thumbnail_lazy(*ph, state.project.root_directory)
+                                const LoadedTexture* tex = (mut_ph && card_visible)
+                                    ? state.tex_cache.get_thumbnail_lazy(*mut_ph, state.project.root_directory)
                                     : nullptr;
+                                if (tex && mut_ph && mut_ph->sharpness_score < 0.0 && tex->sharpness_score >= 0.0) {
+                                    mut_ph->sharpness_score = tex->sharpness_score;
+                                }
                                 if (tex && tex->gl_id != 0) {
                                     if (ImGui::ImageButton("##thumb",
                                                            static_cast<ImTextureID>(static_cast<uintptr_t>(tex->gl_id)),
@@ -1478,6 +1609,20 @@ int main(int argc, char* argv[]) {
                     const auto& cam = scene.cameras[i];
                     const bool is_sel = (i == state.selected_camera_idx);
 
+                    std::uint32_t thumb_tex_id = 0;
+                    if (state.show_camera_thumbnails &&
+                        ((state.show_priors && cam.world_prior_pose.has_value()) ||
+                         (state.show_computed && cam.world_computed_pose.has_value()))) {
+                        if (Photo* cph = state.project.find_photo(cam.photo_id)) {
+                            if (const LoadedTexture* t = state.tex_cache.get_thumbnail_lazy(*cph, state.project.root_directory)) {
+                                thumb_tex_id = t->gl_id;
+                                if (cph->sharpness_score < 0.0 && t->sharpness_score >= 0.0) {
+                                    cph->sharpness_score = t->sharpness_score;
+                                }
+                            }
+                        }
+                    }
+
                     if (state.show_priors && cam.world_prior_pose.has_value()) {
                         const glm::vec3 col = is_sel ? glm::vec3(1.0f, 0.88f, 0.22f) : glm::vec3(0.28f, 0.82f, 0.98f);
                         renderer.draw_camera_frustum(glm::mat4(cam.world_prior_pose->to_world_matrix()),
@@ -1485,16 +1630,26 @@ int main(int argc, char* argv[]) {
                                                      static_cast<float>(cam.aspect_ratio),
                                                      is_sel ? 0.65f : 0.48f,
                                                      col,
-                                                     is_sel);
+                                                     is_sel,
+                                                     thumb_tex_id);
+                        if (is_sel) {
+                            const float gizmo_len = std::clamp(state.camera.distance * 0.14f, 0.55f, 3.0f);
+                            renderer.draw_translation_gizmo(glm::vec3(cam.world_prior_pose->position),
+                                                            gizmo_len,
+                                                            state.gizmo_hovered_axis,
+                                                            state.gizmo_active_axis);
+                        }
                     }
                     if (state.show_computed && cam.world_computed_pose.has_value()) {
                         const glm::vec3 col = is_sel ? glm::vec3(0.35f, 1.0f, 0.45f) : glm::vec3(0.24f, 0.80f, 0.42f);
+                        const std::uint32_t comp_tex = (!state.show_priors || !cam.world_prior_pose.has_value()) ? thumb_tex_id : 0;
                         renderer.draw_camera_frustum(glm::mat4(cam.world_computed_pose->to_world_matrix()),
                                                      static_cast<float>(cam.fov_y_deg),
                                                      static_cast<float>(cam.aspect_ratio),
                                                      0.44f,
                                                      col,
-                                                     false);
+                                                     false,
+                                                     comp_tex);
                     }
                     if (state.show_priors && state.show_computed &&
                         cam.world_prior_pose.has_value() && cam.world_computed_pose.has_value()) {

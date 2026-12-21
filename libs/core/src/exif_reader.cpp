@@ -193,4 +193,31 @@ ExifMetadata read_jpeg_exif_file(const std::filesystem::path& file_path) {
     return parse_jpeg_exif_bytes(buf.data(), bytes_read);
 }
 
+double compute_laplacian_variance(const std::uint8_t* gray, int width, int height) noexcept {
+    if (!gray || width < 3 || height < 3) return 0.0;
+
+    const std::size_t count = static_cast<std::size_t>(width - 2) * static_cast<std::size_t>(height - 2);
+    double sum = 0.0;
+    double sum_sq = 0.0;
+
+    for (int y = 1; y < height - 1; ++y) {
+        const std::size_t row = static_cast<std::size_t>(y) * width;
+        for (int x = 1; x < width - 1; ++x) {
+            const double center = static_cast<double>(gray[row + x]);
+            const double lap =
+                static_cast<double>(gray[row - width + x]) +
+                static_cast<double>(gray[row + width + x]) +
+                static_cast<double>(gray[row + x - 1]) +
+                static_cast<double>(gray[row + x + 1]) -
+                4.0 * center;
+            sum += lap;
+            sum_sq += lap * lap;
+        }
+    }
+
+    const double mean = sum / static_cast<double>(count);
+    const double var = (sum_sq / static_cast<double>(count)) - (mean * mean);
+    return var > 0.0 ? var : 0.0;
+}
+
 } // namespace observe::core

@@ -17,9 +17,10 @@ Este documento define las **invariantes no negociables** de **Observe**. Toda de
 - Toda operación de negocio (crear/editar grupos, mover priors, editar regiones semánticas, resolver fusiones no destructivas, guardar/cargar proyectos, filtrar correspondencias) debe residir en `observe_core` y ser verificable con pruebas unitarias headless (`observe_tests`).
 - `observe_render` implementa una interfaz `IRenderBackend` desacoplada de la API gráfica concreta (OpenGL inicial, Vulkan futuro).
 
-## R-03 · Manual primero, IA preparada desde el día 1
+## R-03 · Manual primero, priors opcionales e IA preparada desde el día 1
 
 - Todas las operaciones de posicionamiento previo (*priors*) y segmentación semántica deben ser **100% utilizables de forma manual** sin requerir ningún modelo de IA ni acceso a red.
+- **Los *priors* de cámara son estrictamente opcionales**: al importar fotos nuevas nacen **sin pose previa** (`prior_pose = nullopt`) y nunca se les inventa una pose falsa automática; el usuario (o la IA) puede colocar solo fotos clave, trazar rutas aproximadas o dejar que SfM calcule todas las poses automáticamente.
 - Todo dato que pueda ser producido por un humano o por IA (poses previas, regiones/máscaras, asignaciones de `InstanceId`, propuestas de alineación entre grupos) **debe almacenar explícitamente**:
   - `provenance`: `Manual | AiSuggested | AiVerified | Computed`
   - `confidence`: valor normalizado `[0.0, 1.0]`

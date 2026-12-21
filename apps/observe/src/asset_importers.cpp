@@ -267,6 +267,21 @@ LoadedTexture load_photo_texture_with_cap(const observe::core::Photo& photo,
         const auto exif = observe::core::read_jpeg_exif_file(resolved);
         int sw = 0, sh = 0, comp = 0;
         if (unsigned char* data = stbi_load(resolved.string().c_str(), &sw, &sh, &comp, 4)) {
+            // Compute full-resolution sharpness (Laplacian variance) on a center <= 512x512 crop (~1ms, zero extra disk I/O)
+            const int cw = std::min(sw, 512);
+            const int ch = std::min(sh, 512);
+            const int ox = (sw - cw) / 2;
+            const int oy = (sh - ch) / 2;
+            std::vector<std::uint8_t> gray(static_cast<std::size_t>(cw) * ch);
+            for (int y = 0; y < ch; ++y) {
+                for (int x = 0; x < cw; ++x) {
+                    const std::size_t si = (static_cast<std::size_t>(oy + y) * sw + (ox + x)) * 4;
+                    const int lum = (77 * data[si + 0] + 150 * data[si + 1] + 29 * data[si + 2]) >> 8;
+                    gray[static_cast<std::size_t>(y) * cw + x] = static_cast<std::uint8_t>(lum);
+                }
+            }
+            loaded.sharpness_score = observe::core::compute_laplacian_variance(gray.data(), cw, ch);
+
             int dw = 0, dh = 0;
             auto scaled = downsample_and_orient_rgba(data, sw, sh, max_dim, exif.orientation, dw, dh);
             stbi_image_free(data);

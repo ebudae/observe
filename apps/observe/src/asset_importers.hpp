@@ -40,6 +40,7 @@ struct LoadedTexture {
     int width = 0;
     int height = 0;
     bool is_placeholder = false;
+    double sharpness_score = -1.0; // Computed on center full-res crop during image load
 };
 
 class PhotoTextureCache {

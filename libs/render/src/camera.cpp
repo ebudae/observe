@@ -55,4 +55,61 @@ glm::mat4 OrbitCamera::projection_matrix(float aspect_ratio) const noexcept {
     return glm::perspective(glm::radians(fov_y_deg), safe_aspect, near_plane, far_plane);
 }
 
+Ray3D OrbitCamera::screen_to_ray(float mouse_x, float mouse_y, const ViewportRect& vp) const noexcept {
+    const float w = static_cast<float>(std::max(1, vp.width));
+    const float h = static_cast<float>(std::max(1, vp.height));
+    const float ndc_x = ((mouse_x - static_cast<float>(vp.x)) / w) * 2.0f - 1.0f;
+    const float ndc_y = 1.0f - ((mouse_y - static_cast<float>(vp.y)) / h) * 2.0f;
+
+    const glm::mat4 inv_vp = glm::inverse(projection_matrix(w / h) * view_matrix());
+    glm::vec4 p_near = inv_vp * glm::vec4(ndc_x, ndc_y, -1.0f, 1.0f);
+    glm::vec4 p_far = inv_vp * glm::vec4(ndc_x, ndc_y, 1.0f, 1.0f);
+    if (std::abs(p_near.w) > 1e-6f) p_near /= p_near.w;
+    if (std::abs(p_far.w) > 1e-6f) p_far /= p_far.w;
+
+    const glm::vec3 orig = glm::vec3(p_near);
+    const glm::vec3 dir = glm::normalize(glm::vec3(p_far) - orig);
+    return {orig, dir};
+}
+
+float ray_closest_axis_param(const Ray3D& ray,
+                             const glm::vec3& axis_origin,
+                             const glm::vec3& axis_dir,
+                             float* out_distance) noexcept {
+    const glm::vec3 rd = glm::normalize(ray.direction);
+    const glm::vec3 ad = glm::normalize(axis_dir);
+    const glm::vec3 w0 = ray.origin - axis_origin;
+    const float b = glm::dot(rd, ad);
+    const float d = glm::dot(rd, w0);
+    const float e = glm::dot(ad, w0);
+    const float denom = 1.0f - b * b;
+
+    float t = 0.0f;
+    float s = 0.0f;
+    if (denom > 1e-5f) {
+        t = (e - b * d) / denom;
+        s = (b * e - d) / denom;
+    } else {
+        t = e;
+    }
+
+    if (out_distance) {
+        const glm::vec3 p_ray = ray.origin + rd * std::max(0.0f, s);
+        const glm::vec3 p_axis = axis_origin + ad * t;
+        *out_distance = glm::length(p_ray - p_axis);
+    }
+    return t;
+}
+
+float ray_distance_to_point(const Ray3D& ray,
+                            const glm::vec3& point,
+                            float* out_ray_t) noexcept {
+    const glm::vec3 rd = glm::normalize(ray.direction);
+    const float t = glm::dot(point - ray.origin, rd);
+    if (out_ray_t) *out_ray_t = t;
+    if (t < 0.0f) return 1e9f;
+    const glm::vec3 closest = ray.origin + rd * t;
+    return glm::length(point - closest);
+}
+
 } // namespace observe::render

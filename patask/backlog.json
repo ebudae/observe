@@ -40,9 +40,9 @@
     },
     {
       "id": "R-03",
-      "title": "Manual primero, IA preparada",
+      "title": "Manual primero, priors opcionales e IA preparada",
       "severity": "hard",
-      "rule": "Toda pose previa y región semántica registra provenance y confidence. La IA nunca sobrescribe datos Manual o AiVerified."
+      "rule": "Las fotos importadas entran sin pose previa obligatoria (priors opcionales). Toda pose previa y región semántica registra provenance y confidence. La IA nunca sobrescribe datos Manual o AiVerified."
     },
     {
       "id": "R-04",
@@ -112,9 +112,9 @@
       "name": "UI Dear ImGui, Importador de Fotos y Gizmos 3D",
       "status": "planned",
       "tasks": [
-        { "id": "T-0201", "title": "Paneles acoplables Dear ImGui", "status": "todo" },
-        { "id": "T-0202", "title": "Lector EXIF/GPS/focal y catálogo CameraProfile heterogéneo", "status": "todo" },
-        { "id": "T-0203", "title": "Pre-posicionamiento manual: Gizmo 3D + Trazado de ruta + Vista en planta 2D", "status": "todo" },
+        { "id": "T-0201", "title": "Paneles fijos estilo Ableton con Dear ImGui + Segoe UI", "status": "done" },
+        { "id": "T-0202", "title": "Importación de carpetas, lector EXIF/CameraProfile y detector de fotos borrosas", "status": "done" },
+        { "id": "T-0203", "title": "Pre-posicionamiento manual: Gizmo 3D (traslación hecha) + rotación + ruta + vista en planta 2D", "status": "in_progress" },
         { "id": "T-0204", "title": "Selección por raycasting 3D en viewport", "status": "todo" },
         { "id": "T-0205", "title": "Diálogos nativos de archivo y Undo/Redo", "status": "todo" }
       ]

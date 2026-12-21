@@ -49,7 +49,9 @@ erDiagram
 - `capture_session_id`: identificador de sesión temporal (clave para decidir si los objetos `Intermittent` pertenecen a la misma toma)
 - `additive_mode`: `FillAndRefine | FillGapsOnly` (comportamiento al integrarse sobre geometría ya construida)
 - `integrated_in_model`: `bool` (indica si esta foto ya fue integrada en el entorno/chunks del grupo o está pendiente de actualización aditiva)
-- `prior_pose`: `std::optional<CameraPose>` (estimación manual o IA previa al cálculo)
+- `sharpness_score`: `double` (puntuación de nitidez por varianza del Laplaciano; `< 0` si aún no se ha evaluado)
+- `excluded_blurry`: `bool` (permite excluir fotos borrosas/movidas del cálculo y texturas sin borrarlas del proyecto)
+- `prior_pose`: `std::optional<CameraPose>` (estimación opcional manual o IA previa al cálculo; `nullopt` al importar)
 - `computed_pose`: `std::optional<CameraPose>` (pose calculada por SfM)
 - `regions`: vector de `SemanticRegion`
 - `structural_constraints`: vector de `StructuralConstraint` (guías geométricas del mundo real en coordenadas normalizadas `points_uv`: `VerticalLine`, `HorizontalLine`, `FlatHorizontalPlane`, `FlatVerticalPlane`, `FlatArbitraryPlane`, `SmoothSurface`, con `known_length_m` opcional y `enforce_zero_roughness`)

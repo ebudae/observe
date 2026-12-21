@@ -24,6 +24,8 @@ struct Photo {
     std::string camera_profile_id; // Optional reference into Project::camera_profiles (Rule R-10)
     AdditiveMode additive_mode = AdditiveMode::FillAndRefine;
     bool integrated_in_model = false;
+    double sharpness_score = -1.0; // Laplacian variance (< 0 means not analyzed yet)
+    bool excluded_blurry = false;  // Excludes blurry/shaken photos from SfM & texturing
     CameraIntrinsics intrinsics;
     std::optional<CameraPose> prior_pose;
     std::optional<CameraPose> computed_pose;
