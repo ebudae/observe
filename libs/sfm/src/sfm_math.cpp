@@ -641,10 +641,12 @@ RansacEssentialResult estimate_essential_ransac(const std::vector<glm::dvec2>& p
                                                 const IntrinsicsMatrix& K2,
                                                 double inlier_thresh_px,
                                                 int max_iterations,
-                                                std::uint32_t seed) {
+                                                std::uint32_t seed,
+                                                int min_inliers) {
     RansacEssentialResult best;
     const std::size_t n = pts1_px.size();
-    if (n < 8 || pts2_px.size() != n) return best;
+    const std::size_t req_inliers = static_cast<std::size_t>(std::max(8, min_inliers));
+    if (n < req_inliers || pts2_px.size() != n) return best;
 
     std::vector<glm::dvec2> n1(n), n2(n);
     std::vector<glm::dvec3> x1_std(n), x2_std(n);
@@ -697,9 +699,9 @@ RansacEssentialResult estimate_essential_ransac(const std::vector<glm::dvec2>& p
         }
     }
 
-    if (best_inliers.size() < 12) return best;
+    if (best_inliers.size() < req_inliers) return best;
 
-    // Refit Essential Matrix on all inliers
+    // Refit Essential Matrix on all inliers and only accept if inlier count does not degrade
     std::vector<glm::dvec2> in_n1, in_n2;
     in_n1.reserve(best_inliers.size());
     in_n2.reserve(best_inliers.size());
@@ -709,7 +711,22 @@ RansacEssentialResult estimate_essential_ransac(const std::vector<glm::dvec2>& p
     }
     glm::dmat3 E_ref = best_E;
     if (estimate_essential_8point(in_n1, in_n2, E_ref)) {
-        best_E = E_ref;
+        const glm::dmat3 Et_ref = glm::transpose(E_ref);
+        std::vector<std::size_t> ref_inliers;
+        ref_inliers.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const glm::dvec3 Ex1 = E_ref * x1_std[i];
+            const glm::dvec3 Etx2 = Et_ref * x2_std[i];
+            const double num = glm::dot(x2_std[i], Ex1);
+            const double denom = Ex1.x * Ex1.x + Ex1.y * Ex1.y + Etx2.x * Etx2.x + Etx2.y * Etx2.y;
+            if (denom > 1e-18 && (num * num / denom) <= thresh_norm_sq) {
+                ref_inliers.push_back(i);
+            }
+        }
+        if (ref_inliers.size() >= best_inliers.size()) {
+            best_E = E_ref;
+            best_inliers = std::move(ref_inliers);
+        }
     }
 
     // Decompose E_std into 4 candidate (R_std, t_std) pairs and test cheirality in Observe coords
@@ -753,11 +770,14 @@ RansacEssentialResult estimate_essential_ransac(const std::vector<glm::dvec2>& p
     std::size_t best_cheirality = 0;
     Extrinsics chosen;
     std::vector<double> best_angles;
+    std::vector<std::size_t> best_cheirality_inliers;
 
     for (const auto& cand : cands) {
         std::size_t valid = 0;
         std::vector<double> angles;
+        std::vector<std::size_t> valid_inliers;
         angles.reserve(best_inliers.size());
+        valid_inliers.reserve(best_inliers.size());
         const glm::dvec3 c1 = cam1_id.camera_center();
         const glm::dvec3 c2 = cand.camera_center();
         for (std::size_t idx : best_inliers) {
@@ -768,21 +788,26 @@ RansacEssentialResult estimate_essential_ransac(const std::vector<glm::dvec2>& p
             if (Xc1.z < -1e-4 && Xc2.z < -1e-4 && glm::length(Xw) < 500.0) {
                 ++valid;
                 angles.push_back(triangulation_angle_deg(c1, c2, Xw));
+                valid_inliers.push_back(idx);
             }
         }
         if (valid > best_cheirality) {
             best_cheirality = valid;
             chosen = cand;
             best_angles = std::move(angles);
+            best_cheirality_inliers = std::move(valid_inliers);
         }
     }
 
-    if (best_cheirality < 10) return best;
+    const std::size_t min_cheirality = std::max<std::size_t>(8, (req_inliers * 3) / 4);
+    if (best_cheirality < min_cheirality) return best;
 
     best.ok = true;
     best.E = best_E;
     best.cam2_rel = chosen;
-    best.inliers = std::move(best_inliers);
+    best.inliers = (best_cheirality_inliers.size() >= req_inliers)
+        ? std::move(best_cheirality_inliers)
+        : std::move(best_inliers);
     if (!best_angles.empty()) {
         std::sort(best_angles.begin(), best_angles.end());
         best.median_parallax_deg = best_angles[best_angles.size() / 2];
@@ -819,7 +844,9 @@ double refine_pose_lm(Extrinsics& pose,
     const std::size_t n = world_pts.size();
     if (n < 4 || obs_px.size() != n) return 1e9;
 
-    const double huber_delta = 3.0;
+    // Scale Huber delta smoothly for high-resolution phone photos (>1280px) while keeping 3.0px on <=1280px
+    const double approx_dim = std::max(K.cx * 2.0, K.cy * 2.0);
+    const double huber_delta = std::max(3.0, 3.0 * (approx_dim / 1280.0));
     double lambda = 1e-3;
 
     auto eval_cost = [&](const Extrinsics& p, double* out_mean_err) -> double {
@@ -952,10 +979,12 @@ RansacPnpResult estimate_pnp_ransac(const std::vector<glm::dvec3>& world_pts,
                                     const PosePriorTerm& prior,
                                     double inlier_thresh_px,
                                     int max_iterations,
-                                    std::uint32_t seed) {
+                                    std::uint32_t seed,
+                                    int min_inliers) {
     RansacPnpResult best;
     const std::size_t n = world_pts.size();
-    if (n < 4 || obs_px.size() != n) return best;
+    const std::size_t req_inliers = static_cast<std::size_t>(std::max(5, min_inliers));
+    if (n < req_inliers || obs_px.size() != n) return best;
 
     std::vector<glm::dvec2> norms(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -972,7 +1001,7 @@ RansacPnpResult estimate_pnp_ransac(const std::vector<glm::dvec3>& world_pts,
     for (int iter = 0; iter < max_iterations; ++iter) {
         Extrinsics cand;
         bool solved = false;
-        const bool use_planar = (n < 6) || ((iter & 1) == 1);
+        const bool use_planar = (n < 6) || ((iter % 3) == 2);
         if (use_planar) {
             if (!pick_distinct_indices(rng, n, 4, sample)) break;
             for (std::size_t k = 0; k < 4; ++k) {
@@ -1033,7 +1062,7 @@ RansacPnpResult estimate_pnp_ransac(const std::vector<glm::dvec3>& world_pts,
             err_sum += e;
         }
     }
-    if (final_inliers.size() < 8) return {};
+    if (final_inliers.size() < req_inliers) return {};
     best.inliers = std::move(final_inliers);
     best.mean_error_px = err_sum / static_cast<double>(best.inliers.size());
     best.ok = true;

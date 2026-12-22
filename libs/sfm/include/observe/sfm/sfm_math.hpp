@@ -141,7 +141,8 @@ struct RansacEssentialResult {
     const IntrinsicsMatrix& K2,
     double inlier_thresh_px = 3.0,
     int max_iterations = 800,
-    std::uint32_t seed = 2026u);
+    std::uint32_t seed = 2026u,
+    int min_inliers = 12);
 
 // Linear DLT triangulation of a 3D point from 2 camera views (Observe -Z forward convention).
 [[nodiscard]] bool triangulate_point_two_view(const Extrinsics& cam1,
@@ -200,7 +201,8 @@ struct RansacPnpResult {
     const PosePriorTerm& prior = {},
     double inlier_thresh_px = 6.0,
     int max_iterations = 600,
-    std::uint32_t seed = 1337u);
+    std::uint32_t seed = 1337u,
+    int min_inliers = 8);
 
 // Umeyama Sim(3) similarity alignment: dst_i ~= scale * (R * src_i) + t (requires >= 3 non-collinear pairs, or >= 2 for scale+t).
 struct Sim3Alignment {

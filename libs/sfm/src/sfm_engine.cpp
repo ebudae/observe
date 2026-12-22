@@ -52,7 +52,7 @@ void report_progress(const SfmProgressCallback& cb, float frac, std::string stag
 int choose_thread_count(int requested, std::size_t work_items) {
     int hw = static_cast<int>(std::thread::hardware_concurrency());
     if (hw <= 0) hw = 4;
-    int t = requested > 0 ? requested : std::clamp(hw, 1, 8);
+    int t = requested > 0 ? requested : std::clamp(hw, 1, 16);
     t = std::clamp(t, 1, 16);
     if (work_items < static_cast<std::size_t>(t)) {
         t = std::max(1, static_cast<int>(work_items));
@@ -165,7 +165,14 @@ void refine_track_point_lm(Track3D& track,
                            int max_iters = 6) {
     if (!track.valid || track.obs.size() < 2) return;
 
-    constexpr double kHuberDelta = 2.0;
+    double max_dim = 1280.0;
+    for (const auto& [pi, _kpi] : track.obs) {
+        const std::size_t p = static_cast<std::size_t>(pi);
+        if (registered[p]) {
+            max_dim = std::max(max_dim, std::max(Ks[p].cx * 2.0, Ks[p].cy * 2.0));
+        }
+    }
+    const double kHuberDelta = std::max(2.0, 2.0 * (max_dim / 1280.0));
     auto eval_cost = [&](const glm::dvec3& X) -> double {
         double cost = 0.0;
         for (const auto& [pi, kpi] : track.obs) {
@@ -417,7 +424,7 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
         }
 
         if ((refine_focal || refine_distortion) && iter >= 2 && reg_cam_indices.size() >= 4) {
-            constexpr double kHuberDelta = 2.0;
+            const double kHuberDelta = std::max(2.0, reproj_thresh_px * 0.40);
             const bool do_dist = refine_distortion && (iter >= 3);
 
             // Fast joint 3x3 (df_rel, dk1, dk2) Gauss-Newton polish per shared camera bucket
@@ -442,7 +449,10 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
                         Kt.k2 = k2_cand;
                         for (const auto& [tid, kpi] : cam_obs[ci]) {
                             const glm::dvec3 Xc = w_cams[ci].world_to_cam(w_tracks[tid].xyz);
-                            if (Xc.z >= -1e-5) return 1e18;
+                            if (Xc.z >= -1e-5) {
+                                cost += 1e4;
+                                continue;
+                            }
                             const glm::dvec2 r = Kt.project_cam(Xc) - features[ci].keypoints[kpi].px;
                             const double e = glm::length(r);
                             cost += (e <= kHuberDelta) ? (0.5 * e * e) : (kHuberDelta * (e - 0.5 * kHuberDelta));
@@ -450,7 +460,7 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
                     }
                     const double ratio = (f_cur * scale_mul) / f0_init;
                     cost += 0.5 * (ratio - 1.0) * (ratio - 1.0);
-                    cost += 1.5 * k1_cand * k1_cand + 8.0 * k2_cand * k2_cand;
+                    cost += 0.5 * k1_cand * k1_cand + 6.0 * k2_cand * k2_cand;
                     return cost;
                 };
 
@@ -501,12 +511,12 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
                 if (obs_used < 24) return;
 
                 const double ratio0 = f_cur / f0_init;
-                H[0][0] += 1.0 * ratio0 * ratio0 + (allow_f ? 15.0 : 1e9);
+                H[0][0] += 1.0 * ratio0 * ratio0 + (allow_f ? 10.0 : 1e9);
                 g[0] += 1.0 * (ratio0 - 1.0) * ratio0;
-                H[1][1] += 3.0 + (allow_k ? 8.0 : 1e9);
-                g[1] += 3.0 * k1_cur;
-                H[2][2] += 16.0 + (do_k2 ? 80.0 : 1e9);
-                g[2] += 16.0 * k2_cur;
+                H[1][1] += 1.0 + (allow_k ? 3.0 : 1e9);
+                g[1] += 1.0 * k1_cur;
+                H[2][2] += 12.0 + (do_k2 ? 60.0 : 1e9);
+                g[2] += 12.0 * k2_cur;
 
                 double rhs[3] = {-g[0], -g[1], -g[2]};
                 double dx[3] = {0.0, 0.0, 0.0};
@@ -560,20 +570,30 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
 
                     auto eval_total_huber = [&](const std::vector<Extrinsics>& ec,
                                                 const std::vector<IntrinsicsMatrix>& ek,
-                                                const std::vector<Track3D>& et) -> double {
+                                                const std::vector<Track3D>& et,
+                                                const std::vector<std::size_t>& pri_cams,
+                                                double pri_f0) -> double {
                         double total = 0.0;
                         for (std::size_t ci : reg_cam_indices) {
                             for (const auto& [tid, kpi] : cam_obs[ci]) {
                                 const glm::dvec3 Xc = ec[ci].world_to_cam(et[tid].xyz);
-                                if (Xc.z >= -1e-5) return 1e18;
+                                if (Xc.z >= -1e-5) {
+                                    total += 1e4;
+                                    continue;
+                                }
                                 const double e = glm::length(ek[ci].project_cam(Xc) - features[ci].keypoints[kpi].px);
                                 total += (e <= kHuberDelta) ? (0.5 * e * e) : (kHuberDelta * (e - 0.5 * kHuberDelta));
                             }
                         }
+                        if (!pri_cams.empty()) {
+                            const double ratio = ek[pri_cams[0]].fx / std::max(1.0, pri_f0);
+                            const double k1v = ek[pri_cams[0]].k1;
+                            const double k2v = ek[pri_cams[0]].k2;
+                            total += 0.5 * (ratio - 1.0) * (ratio - 1.0) + 0.5 * k1v * k1v + 6.0 * k2v * k2v;
+                        }
                         return total;
                     };
 
-                    const double base_total = eval_total_huber(cams, Ks, tracks);
                     const std::vector<double> f_probes = (iter <= 5)
                         ? std::vector<double>{0.88, 0.94, 1.08, 1.18}
                         : ((iter <= 10) ? std::vector<double>{0.93, 0.965, 1.04, 1.09}
@@ -588,22 +608,30 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
                         if (cam_list.size() < 4) continue;
                         const double f0_init = std::max(1.0, init_focals[cam_list[0]]);
 
-                        auto run_vp_probe_batch = [&](const std::vector<std::pair<double, double>>& mul_dk1_list) {
-                            const double cur_base = eval_total_huber(cams, Ks, tracks);
+                        auto run_vp_probe_batch = [&](const std::vector<std::pair<double, double>>& mul_dk1_list,
+                                                      bool hold_k_relax_f) {
                             const double cur_ratio = Ks[cam_list[0]].fx / f0_init;
                             const double cur_k1 = Ks[cam_list[0]].k1;
 
-                            double best_cost = cur_base;
+                            // Always include the unperturbed (1.0, 0.0) candidate FIRST with identical relaxation sweeps
+                            // so perturbed probes never win unfairly merely by getting 4 extra BA iterations!
+                            std::vector<std::pair<double, double>> all_probes;
+                            all_probes.reserve(mul_dk1_list.size() + 1);
+                            all_probes.emplace_back(1.0, 0.0);
+                            all_probes.insert(all_probes.end(), mul_dk1_list.begin(), mul_dk1_list.end());
+
+                            double best_cost = std::numeric_limits<double>::max();
                             std::vector<Extrinsics> best_cams;
                             std::vector<IntrinsicsMatrix> best_Ks;
                             std::vector<Track3D> best_tracks;
                             bool improved = false;
 
-                            for (const auto& [mul, dk1] : mul_dk1_list) {
+                            for (std::size_t pidx = 0; pidx < all_probes.size(); ++pidx) {
+                                const auto [mul, dk1] = all_probes[pidx];
                                 if (is_cancelled(cancel_flag)) break;
                                 const double new_k1 = std::clamp(cur_k1 + dk1, -0.45, 0.45);
                                 if (cur_ratio * mul < 0.48 || cur_ratio * mul > 2.15) continue;
-                                if (std::abs(mul - 1.0) < 1e-6 && std::abs(new_k1 - cur_k1) < 1e-6) continue;
+                                if (pidx > 0 && std::abs(mul - 1.0) < 1e-6 && std::abs(new_k1 - cur_k1) < 1e-6) continue;
 
                                 auto c_cams = cams;
                                 auto c_Ks = Ks;
@@ -655,8 +683,9 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
                                     }
                                 });
 
-                                // 4 fast parallel pose+point+distortion relaxation sweeps on this probe
-                                for (int rel = 0; rel < 4; ++rel) {
+                                // Fast parallel pose+point+intrinsic relaxation sweeps so bowl deformation fully un-bends!
+                                const int vp_sweeps = (reg_cam_indices.size() <= 24) ? 8 : 5;
+                                for (int rel = 0; rel < vp_sweeps; ++rel) {
                                     parallel_for_index(reg_cam_indices.size(), max_threads, cancel_flag, [&](std::size_t idx) {
                                         const std::size_t ci = reg_cam_indices[idx];
                                         if (static_cast<int>(ci) == gauge_cam || locked_cams[ci]) return;
@@ -680,12 +709,16 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
                                             refine_track_point_lm(c_tracks[tid], c_cams, c_Ks, features, registered, 4);
                                         }
                                     });
-                                    if (refine_distortion) {
+                                    if (hold_k_relax_f) {
+                                        if (refine_focal) {
+                                            solve_bucket_intrinsics_step(cam_list, c_cams, c_Ks, c_tracks, true, false);
+                                        }
+                                    } else if (refine_distortion) {
                                         solve_bucket_intrinsics_step(cam_list, c_cams, c_Ks, c_tracks, false, true);
                                     }
                                 }
 
-                                const double cand_cost = eval_total_huber(c_cams, c_Ks, c_tracks);
+                                const double cand_cost = eval_total_huber(c_cams, c_Ks, c_tracks, cam_list, f0_init);
                                 if (cand_cost + 1e-3 < best_cost) {
                                     best_cost = cand_cost;
                                     best_cams = std::move(c_cams);
@@ -708,17 +741,16 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
                             for (double mul : f_probes) {
                                 f_batch.emplace_back(mul, 0.0);
                             }
-                            run_vp_probe_batch(f_batch);
+                            run_vp_probe_batch(f_batch, false);
                         }
-                        // Phase B: Scale-compensated radial k1 variable-projection probe at the updated focal!
+                        // Phase B: Scale-compensated radial k1 variable-projection probe (holds k1, relaxes f + poses + points!)
                         if (refine_distortion) {
                             std::vector<std::pair<double, double>> k_batch;
                             for (double dk1 : k1_probes) {
-                                k_batch.emplace_back(std::clamp(1.0 - 0.25 * dk1, 0.85, 1.15), dk1);
+                                k_batch.emplace_back(std::clamp(1.0 - 0.30 * dk1, 0.85, 1.15), dk1);
                             }
-                            run_vp_probe_batch(k_batch);
+                            run_vp_probe_batch(k_batch, true);
                         }
-                        (void)base_total;
                     }
                 }
             }
@@ -767,19 +799,25 @@ glm::dmat3 rotation_align_up_to_y(const glm::dvec3& from_up) {
     return so3_exp(axis * angle);
 }
 
-// Evenly strided 256-bit SimHash signatures across all octaves for millisecond coarse loop-closure!
+// Top-response 256-bit SimHash signatures for high-recall cross-pass loop closure!
+// Selecting the highest-contrast corners deterministically guarantees overlapping views sample the SAME salient features.
 std::vector<std::vector<std::array<std::uint64_t, 4>>> build_coarse_signatures(
     const std::vector<ImageFeatures>& features,
-    std::size_t max_desc = 256) {
+    std::size_t max_desc = 384) {
     std::vector<std::vector<std::array<std::uint64_t, 4>>> sigs(features.size());
     for (std::size_t i = 0; i < features.size(); ++i) {
         const auto& kps = features[i].keypoints;
         if (kps.empty()) continue;
         const std::size_t take = std::min(max_desc, kps.size());
+        std::vector<std::size_t> order(kps.size());
+        std::iota(order.begin(), order.end(), 0);
+        if (order.size() > take) {
+            std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(take), order.end(),
+                             [&](std::size_t a, std::size_t b) { return kps[a].response > kps[b].response; });
+            order.resize(take);
+        }
         sigs[i].reserve(take);
-        const double step = static_cast<double>(kps.size()) / static_cast<double>(take);
-        for (std::size_t k = 0; k < take; ++k) {
-            const std::size_t idx = std::min(kps.size() - 1, static_cast<std::size_t>(std::floor(static_cast<double>(k) * step)));
+        for (std::size_t idx : order) {
             sigs[i].push_back(kps[idx].binary_sig);
         }
     }
@@ -1240,6 +1278,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
     std::vector<std::string> calib_groups(N);
     std::size_t total_kps = 0;
 
+    int max_orig_dim = 0;
     for (std::size_t i = 0; i < N; ++i) {
         photos[i] = project.find_photo(active_photo_ids[i]);
         if (!photos[i]) {
@@ -1248,6 +1287,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
         }
         Ks_init[i] = resolve_photo_intrinsics(project, *photos[i], features[i].orig_width, features[i].orig_height);
         init_focals[i] = Ks_init[i].fx;
+        max_orig_dim = std::max(max_orig_dim, std::max(features[i].orig_width, features[i].orig_height));
         if (!photos[i]->camera_profile_id.empty()) {
             const CameraProfile* cp = project.find_camera_profile(photos[i]->camera_profile_id);
             calib_groups[i] = (cp && cp->shared_calibration) ? ("prof:" + cp->id) : ("photo:" + photos[i]->id);
@@ -1256,6 +1296,9 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
         }
         total_kps += features[i].keypoints.size();
     }
+    // Scale geometric pixel thresholds proportionally when original phone photos exceed working resolution (1280px)!
+    const double res_scale = std::max(1.0, static_cast<double>(max_orig_dim) / static_cast<double>(std::max(128, opts.max_image_dim)));
+    const double eff_reproj_thresh = opts.reproj_thresh_px * res_scale;
 
     result.logs.push_back("RootSIFT extraido: " + std::to_string(total_kps) + " puntos clave en " +
                           std::to_string(N) + " fotos activas (media " +
@@ -1341,14 +1384,14 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
         }
 
         if (opts.max_loop_neighbors > 0) {
-            const auto sigs = build_coarse_signatures(features, 256);
+            const auto sigs = build_coarse_signatures(features, 384);
             std::vector<std::vector<std::pair<int, int>>> best_loops(N);
             parallel_for_index(N, opts.max_threads, cancel_flag, [&](std::size_t i) {
                 if (sigs[i].size() < 12) return;
                 std::vector<std::pair<int, int>> scored;
                 for (std::size_t j = 0; j < N; ++j) {
                     if (i == j || sigs[j].size() < 12) continue;
-                    const int hits = coarse_visual_overlap_score(sigs[i], sigs[j], 68);
+                    const int hits = coarse_visual_overlap_score(sigs[i], sigs[j], 72);
                     if (hits >= 3) scored.emplace_back(hits, static_cast<int>(j));
                 }
                 std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -1420,7 +1463,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                     pts_a, pts_b,
                     Ks_init[static_cast<std::size_t>(ia)],
                     Ks_init[static_cast<std::size_t>(ib)],
-                    opts.reproj_thresh_px, 650, seed);
+                    eff_reproj_thresh, 850, seed, min_inliers_soft);
 
                 if (eres.ok && static_cast<int>(eres.inliers.size()) >= min_inliers_soft) {
                     PairGeometry pg;
@@ -1530,7 +1573,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
 
     struct PrimaryTrackRef {
         glm::dvec3 xyz{0.0};
-        std::array<std::uint8_t, 128> desc{};
+        std::vector<std::array<std::uint8_t, 128>> descs;
     };
     std::vector<PrimaryTrackRef> primary_track_refs;
 
@@ -1581,12 +1624,46 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             for (const auto& m : matches_in) {
                 const int ta = kp_to_track[ia][m.idx_a];
                 const int tb = kp_to_track[ib][m.idx_b];
-                if (ta >= 0 && tb >= 0) continue;
+                if (ta >= 0 && tb >= 0) {
+                    // Merge duplicate tracks representing the same physical 3D landmark (eliminates duplicate-track ratio killers!)
+                    if (ta != tb) {
+                        Track3D& tra = tracks[static_cast<std::size_t>(ta)];
+                        Track3D& trb = tracks[static_cast<std::size_t>(tb)];
+                        if (tra.valid && trb.valid) {
+                            const int keep_id = (tra.obs.size() >= trb.obs.size()) ? ta : tb;
+                            const int drop_id = (keep_id == ta) ? tb : ta;
+                            Track3D& keep_tr = tracks[static_cast<std::size_t>(keep_id)];
+                            Track3D& drop_tr = tracks[static_cast<std::size_t>(drop_id)];
+                            bool can_merge = true;
+                            for (const auto& [pi, kpi] : drop_tr.obs) {
+                                if (keep_tr.has_photo(pi)) {
+                                    can_merge = false;
+                                    break;
+                                }
+                                const std::size_t p = static_cast<std::size_t>(pi);
+                                if (registered[p] &&
+                                    reprojection_error_px(cams[p], Ks[p], keep_tr.xyz, features[p].keypoints[kpi].px) > eff_reproj_thresh * 1.15) {
+                                    can_merge = false;
+                                    break;
+                                }
+                            }
+                            if (can_merge) {
+                                for (const auto& [pi, kpi] : drop_tr.obs) {
+                                    keep_tr.obs.emplace_back(pi, kpi);
+                                    kp_to_track[static_cast<std::size_t>(pi)][kpi] = keep_id;
+                                }
+                                drop_tr.obs.clear();
+                                drop_tr.valid = false;
+                            }
+                        }
+                    }
+                    continue;
+                }
 
                 if (ta >= 0 && tb < 0) {
                     Track3D& tr = tracks[static_cast<std::size_t>(ta)];
                     if (tr.valid && !tr.has_photo(static_cast<int>(ib))) {
-                        if (reprojection_error_px(cb, Ks[ib], tr.xyz, features[ib].keypoints[m.idx_b].px) <= opts.reproj_thresh_px) {
+                        if (reprojection_error_px(cb, Ks[ib], tr.xyz, features[ib].keypoints[m.idx_b].px) <= eff_reproj_thresh) {
                             tr.obs.emplace_back(static_cast<int>(ib), m.idx_b);
                             kp_to_track[ib][m.idx_b] = ta;
                         }
@@ -1596,7 +1673,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 if (tb >= 0 && ta < 0) {
                     Track3D& tr = tracks[static_cast<std::size_t>(tb)];
                     if (tr.valid && !tr.has_photo(static_cast<int>(ia))) {
-                        if (reprojection_error_px(ca, Ks[ia], tr.xyz, features[ia].keypoints[m.idx_a].px) <= opts.reproj_thresh_px) {
+                        if (reprojection_error_px(ca, Ks[ia], tr.xyz, features[ia].keypoints[m.idx_a].px) <= eff_reproj_thresh) {
                             tr.obs.emplace_back(static_cast<int>(ia), m.idx_a);
                             kp_to_track[ia][m.idx_a] = tb;
                         }
@@ -1620,8 +1697,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 const double ang = triangulation_angle_deg(center_a, center_b, Xw);
                 if (ang < min_ang_deg) continue;
 
-                if (reprojection_error_px(ca, Ks[ia], Xw, px_a) > opts.reproj_thresh_px ||
-                    reprojection_error_px(cb, Ks[ib], Xw, px_b) > opts.reproj_thresh_px) {
+                if (reprojection_error_px(ca, Ks[ia], Xw, px_a) > eff_reproj_thresh ||
+                    reprojection_error_px(cb, Ks[ib], Xw, px_b) > eff_reproj_thresh) {
                     continue;
                 }
 
@@ -1727,17 +1804,19 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
 
             run_bundle_adjustment(cams, Ks, init_focals, calib_groups, tracks, kp_to_track,
                                   features, registered, locked_cams, gauge_cam, true, false, false,
-                                  opts.reproj_thresh_px, opts.min_triangulation_angle_deg * 0.5, 6,
+                                  eff_reproj_thresh, opts.min_triangulation_angle_deg * 0.5, 6,
                                   opts.max_threads, cancel_flag);
         }
 
-        // Spatial 2.5px cross-scale track lookup
+        // Resolution-scaled spatial cross-scale track lookup
+        const double snap_r_px = 2.5 * res_scale;
+        const double snap_r2 = snap_r_px * snap_r_px;
         auto lookup_track_with_spatial_snap = [&](std::size_t cam_idx, std::uint32_t kp_idx) -> int {
             const int direct = kp_to_track[cam_idx][kp_idx];
             if (direct >= 0 && tracks[static_cast<std::size_t>(direct)].valid) return direct;
             const glm::dvec2 qpx = features[cam_idx].keypoints[kp_idx].px;
             int best_tid = -1;
-            double best_d2 = 2.5 * 2.5;
+            double best_d2 = snap_r2;
             const auto& kps = features[cam_idx].keypoints;
             const auto& map_v = kp_to_track[cam_idx];
             for (std::size_t k = 0; k < map_v.size(); ++k) {
@@ -1836,7 +1915,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                     continue;
                 }
 
-                const double pnp_thresh = opts.reproj_thresh_px * 1.6;
+                const double pnp_thresh = eff_reproj_thresh * 1.6;
                 RansacPnpResult best_reg;
                 bool used_rel = false;
 
@@ -1863,7 +1942,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
 
                 if (corrs.size() >= 4) {
                     const std::uint32_t seed = 1337u + static_cast<std::uint32_t>(u * 7919 + (second_pass ? 555 : 0));
-                    const auto pnp = estimate_pnp_ransac(world_pts, obs_px, obs_w, Ks[u], PosePriorTerm{}, pnp_thresh, 600, seed);
+                    const int pnp_min_in = std::max(5, std::min(opts.min_pnp_inliers, static_cast<int>(corrs.size() / 2)));
+                    const auto pnp = estimate_pnp_ransac(world_pts, obs_px, obs_w, Ks[u], PosePriorTerm{}, pnp_thresh, 650, seed, pnp_min_in);
                     if (pnp.ok && (pnp.inliers.size() > best_reg.inliers.size() ||
                                    (pnp.inliers.size() == best_reg.inliers.size() && pnp.mean_error_px < best_reg.mean_error_px))) {
                         best_reg = pnp;
@@ -1919,7 +1999,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                                           !used_additive_seed,
                                           opts.enable_focal_refinement && registered_count >= 5,
                                           opts.enable_distortion_refinement && registered_count >= 8,
-                                          opts.reproj_thresh_px, opts.min_triangulation_angle_deg, 5,
+                                          eff_reproj_thresh, opts.min_triangulation_angle_deg, 5,
                                           opts.max_threads, cancel_flag);
                 }
             }
@@ -1939,7 +2019,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                               !used_additive_seed,
                               opts.enable_focal_refinement,
                               opts.enable_distortion_refinement && registered_count >= 5,
-                              opts.reproj_thresh_px, opts.min_triangulation_angle_deg,
+                              eff_reproj_thresh, opts.min_triangulation_angle_deg,
                               island_num == 1 ? std::max(8, opts.ba_iterations) : std::max(6, opts.ba_iterations / 2),
                               opts.max_threads, cancel_flag);
 
@@ -1950,24 +2030,31 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             for (int round = 0; round < max_rounds && !is_cancelled(cancel_flag); ++round) {
                 struct TrackDesc {
                     int tid = -1;
+                    glm::dvec3 xyz{0.0};
                     std::vector<std::array<std::uint8_t, 128>> descs;
                 };
                 std::vector<TrackDesc> tdescs;
                 tdescs.reserve(tracks.size());
+                glm::dvec3 tbmin(1e30), tbmax(-1e30);
                 for (std::size_t tid = 0; tid < tracks.size(); ++tid) {
                     const auto& tr = tracks[tid];
                     if (!tr.valid || tr.obs.size() < 2) continue;
                     TrackDesc td;
                     td.tid = static_cast<int>(tid);
+                    td.xyz = tr.xyz;
+                    tbmin = glm::min(tbmin, tr.xyz);
+                    tbmax = glm::max(tbmax, tr.xyz);
                     const std::size_t nobs = tr.obs.size();
-                    const std::size_t step = std::max<std::size_t>(1, nobs / 2);
-                    for (std::size_t k = 0; k < nobs && td.descs.size() < 2; k += step) {
+                    const std::size_t step = std::max<std::size_t>(1, nobs / 3);
+                    for (std::size_t k = 0; k < nobs && td.descs.size() < 3; k += step) {
                         const auto [pi, kpi] = tr.obs[k];
                         td.descs.push_back(features[static_cast<std::size_t>(pi)].keypoints[kpi].sift_desc);
                     }
                     if (!td.descs.empty()) tdescs.push_back(std::move(td));
                 }
                 if (tdescs.size() < 20) break;
+                const double t_ext = std::max(0.1, glm::length(tbmax - tbmin));
+                const double dup_xyz_r2 = (t_ext * 0.012) * (t_ext * 0.012);
 
                 std::vector<std::size_t> unreg;
                 for (std::size_t u = 0; u < N; ++u) {
@@ -1985,7 +2072,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 std::vector<RescueCand> rescues(unreg.size());
                 std::vector<bool> rescue_ok(unreg.size(), false);
                 constexpr int kMaxSiftSq = 365 * 365;
-                constexpr double kRatioSq = 0.84 * 0.84;
+                constexpr double kRatioSq = 0.85 * 0.85;
 
                 parallel_for_index(unreg.size(), opts.max_threads, cancel_flag, [&](std::size_t idx) {
                     const std::size_t u = unreg[idx];
@@ -1996,6 +2083,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                         const auto& d_u = kps[ki].sift_desc;
                         int d1 = 0x3FFFFFFF, d2 = 0x3FFFFFFF;
                         int best_ti = -1;
+                        glm::dvec3 best_xyz(0.0);
                         for (std::size_t ti = 0; ti < tdescs.size(); ++ti) {
                             int dmin = 0x3FFFFFFF;
                             for (const auto& dt : tdescs[ti].descs) {
@@ -2003,11 +2091,24 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                                 if (d < dmin) dmin = d;
                             }
                             if (dmin < d1) {
-                                d2 = d1;
+                                if (best_ti >= 0) {
+                                    const glm::dvec3 dd = best_xyz - tdescs[ti].xyz;
+                                    if (glm::dot(dd, dd) > dup_xyz_r2) {
+                                        d2 = d1;
+                                    }
+                                }
                                 d1 = dmin;
                                 best_ti = static_cast<int>(ti);
+                                best_xyz = tdescs[ti].xyz;
                             } else if (dmin < d2) {
-                                d2 = dmin;
+                                if (best_ti >= 0) {
+                                    const glm::dvec3 dd = tdescs[ti].xyz - best_xyz;
+                                    if (glm::dot(dd, dd) > dup_xyz_r2) {
+                                        d2 = dmin;
+                                    }
+                                } else {
+                                    d2 = dmin;
+                                }
                             }
                         }
                         if (best_ti >= 0 && d1 <= kMaxSiftSq && static_cast<double>(d1) <= kRatioSq * static_cast<double>(d2)) {
@@ -2038,9 +2139,9 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
 
                     const auto pnp = estimate_pnp_ransac(
                         wpts, pxs, wts, Ks[u], PosePriorTerm{},
-                        opts.reproj_thresh_px * 1.5, 650, 9001u + static_cast<std::uint32_t>(u * 31 + round * 997));
+                        eff_reproj_thresh * 1.5, 800, 9001u + static_cast<std::uint32_t>(u * 31 + round * 997), 7);
                     if (pnp.ok && pnp.inliers.size() >= 7 &&
-                        pnp.mean_error_px <= opts.reproj_thresh_px * 1.25 &&
+                        pnp.mean_error_px <= eff_reproj_thresh * 1.25 &&
                         is_finite_mat3(pnp.pose.R) && is_finite_vec3(pnp.pose.t)) {
                         rescues[idx].u = u;
                         rescues[idx].pnp = pnp;
@@ -2097,7 +2198,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                                       features, registered, locked_cams, gauge_cam,
                                       !used_additive_seed, opts.enable_focal_refinement,
                                       opts.enable_distortion_refinement && registered_count >= 5,
-                                      opts.reproj_thresh_px, opts.min_triangulation_angle_deg, 6,
+                                      eff_reproj_thresh, opts.min_triangulation_angle_deg, 6,
                                       opts.max_threads, cancel_flag);
             }
             if (rescued_total > 0 && !is_cancelled(cancel_flag)) {
@@ -2105,41 +2206,74 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                                       features, registered, locked_cams, gauge_cam,
                                       !used_additive_seed, opts.enable_focal_refinement,
                                       opts.enable_distortion_refinement && registered_count >= 5,
-                                      opts.reproj_thresh_px * 0.85, opts.min_triangulation_angle_deg, 8,
+                                      eff_reproj_thresh * 0.85, opts.min_triangulation_angle_deg, 8,
                                       opts.max_threads, cancel_flag);
             }
         }
 
         prune_outliers(tracks, kp_to_track, cams, Ks, features, registered,
-                       opts.reproj_thresh_px, opts.min_triangulation_angle_deg * 0.75);
+                       eff_reproj_thresh, opts.min_triangulation_angle_deg * 0.75);
 
         if (registered_count < 2) continue;
 
         // ==================== Alignment, Auto-Merge & Side-by-Side Layout for This Island ====================
         bool merged_into_primary = false;
         if (!used_additive_seed) {
-            // Try automatic 3D-to-3D RootSIFT Sim(3) RANSAC merge against Island 1 before placing side-by-side!
+            // Try automatic 3D-to-3D multi-view RootSIFT Sim(3) RANSAC merge against Island 1 before placing side-by-side!
             if (island_num > 1 && !primary_track_refs.empty() && !result.islands.empty()) {
                 std::vector<std::pair<glm::dvec3, glm::dvec3>> corrs_b_to_a;
                 std::vector<std::pair<int, std::uint32_t>> corr_obs_b;
-                constexpr int kMaxD2 = 360 * 360;
+                constexpr int kMaxD2 = 365 * 365;
                 constexpr double kRat2 = 0.85 * 0.85;
+                glm::dvec3 pmin(1e30), pmax(-1e30);
+                for (const auto& pr : primary_track_refs) {
+                    pmin = glm::min(pmin, pr.xyz);
+                    pmax = glm::max(pmax, pr.xyz);
+                }
+                const double p_ext = std::max(0.1, glm::length(pmax - pmin));
+                const double p_dup_r2 = (p_ext * 0.012) * (p_ext * 0.012);
 
                 for (const auto& tr : tracks) {
                     if (!tr.valid || tr.obs.size() < 2 || !is_finite_vec3(tr.xyz)) continue;
-                    const auto [pi, kpi] = tr.obs[0];
-                    if (!registered[static_cast<std::size_t>(pi)]) continue;
-                    const auto& db = features[static_cast<std::size_t>(pi)].keypoints[kpi].sift_desc;
+                    std::vector<std::pair<int, std::uint32_t>> b_obs;
+                    const std::size_t step_b = std::max<std::size_t>(1, tr.obs.size() / 2);
+                    for (std::size_t k = 0; k < tr.obs.size() && b_obs.size() < 2; k += step_b) {
+                        if (registered[static_cast<std::size_t>(tr.obs[k].first)]) b_obs.push_back(tr.obs[k]);
+                    }
+                    if (b_obs.empty()) continue;
+
                     int d1 = 0x3FFFFFFF, d2 = 0x3FFFFFFF;
                     int best_a = -1;
+                    glm::dvec3 best_xyz(0.0);
                     for (std::size_t ai = 0; ai < primary_track_refs.size(); ++ai) {
-                        const int d = sift_l2_sq_dist(db, primary_track_refs[ai].desc);
-                        if (d < d1) { d2 = d1; d1 = d; best_a = static_cast<int>(ai); }
-                        else if (d < d2) { d2 = d; }
+                        int dmin = 0x3FFFFFFF;
+                        for (const auto& [pi, kpi] : b_obs) {
+                            const auto& db = features[static_cast<std::size_t>(pi)].keypoints[kpi].sift_desc;
+                            for (const auto& da : primary_track_refs[ai].descs) {
+                                const int d = sift_l2_sq_dist(db, da);
+                                if (d < dmin) dmin = d;
+                            }
+                        }
+                        if (dmin < d1) {
+                            if (best_a >= 0) {
+                                const glm::dvec3 dd = best_xyz - primary_track_refs[ai].xyz;
+                                if (glm::dot(dd, dd) > p_dup_r2) d2 = d1;
+                            }
+                            d1 = dmin;
+                            best_a = static_cast<int>(ai);
+                            best_xyz = primary_track_refs[ai].xyz;
+                        } else if (dmin < d2) {
+                            if (best_a >= 0) {
+                                const glm::dvec3 dd = primary_track_refs[ai].xyz - best_xyz;
+                                if (glm::dot(dd, dd) > p_dup_r2) d2 = dmin;
+                            } else {
+                                d2 = dmin;
+                            }
+                        }
                     }
                     if (best_a >= 0 && d1 <= kMaxD2 && static_cast<double>(d1) <= kRat2 * static_cast<double>(d2)) {
                         corrs_b_to_a.emplace_back(tr.xyz, primary_track_refs[static_cast<std::size_t>(best_a)].xyz);
-                        corr_obs_b.emplace_back(pi, kpi);
+                        corr_obs_b.emplace_back(b_obs[0].first, b_obs[0].second);
                     }
                 }
 
@@ -2173,7 +2307,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                             const glm::dvec3 Xa = corrs_b_to_a[k].second;
                             const glm::dvec3 Xc = cam_a.world_to_cam(Xa);
                             if (Xc.z >= -1e-4) continue;
-                            if (reprojection_error_px(cam_a, Ks[p], Xa, features[p].keypoints[kpi].px) <= 6.5) {
+                            if (reprojection_error_px(cam_a, Ks[p], Xa, features[p].keypoints[kpi].px) <= 6.5 * res_scale) {
                                 inl.push_back(k);
                             }
                         }
@@ -2450,14 +2584,39 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             result.islands.push_back(std::move(isl));
         }
 
-        // Save Island 1 track descriptors so subsequent islands can auto-merge visually!
+        // Save Island 1 multi-view track descriptors & carry calibrated (f, k1, k2) forward to subsequent islands!
         if (island_num == 1 && primary_track_refs.empty()) {
             primary_track_refs.reserve(tracks.size());
             for (const auto& tr : tracks) {
                 if (!tr.valid || tr.obs.size() < 2 || !is_finite_vec3(tr.xyz)) continue;
-                const auto [pi, kpi] = tr.obs[0];
-                if (!registered[static_cast<std::size_t>(pi)]) continue;
-                primary_track_refs.push_back({tr.xyz, features[static_cast<std::size_t>(pi)].keypoints[kpi].sift_desc});
+                PrimaryTrackRef pref;
+                pref.xyz = tr.xyz;
+                const std::size_t step_a = std::max<std::size_t>(1, tr.obs.size() / 3);
+                for (std::size_t k = 0; k < tr.obs.size() && pref.descs.size() < 3; k += step_a) {
+                    const auto [pi, kpi] = tr.obs[k];
+                    if (registered[static_cast<std::size_t>(pi)]) {
+                        pref.descs.push_back(features[static_cast<std::size_t>(pi)].keypoints[kpi].sift_desc);
+                    }
+                }
+                if (!pref.descs.empty()) primary_track_refs.push_back(std::move(pref));
+            }
+            // Carry Island 1's calibrated shared lens parameters into Ks_init for any secondary islands
+            std::unordered_map<std::string, std::array<double, 3>> cal_by_grp;
+            for (std::size_t i = 0; i < N; ++i) {
+                if (!registered[i]) continue;
+                if (cal_by_grp.find(calib_groups[i]) == cal_by_grp.end() && init_focals[i] > 1.0) {
+                    cal_by_grp[calib_groups[i]] = {Ks[i].fx / init_focals[i], Ks[i].k1, Ks[i].k2};
+                }
+            }
+            for (std::size_t i = 0; i < N; ++i) {
+                if (registered[i]) continue;
+                auto it = cal_by_grp.find(calib_groups[i]);
+                if (it != cal_by_grp.end()) {
+                    Ks_init[i].fx = init_focals[i] * it->second[0];
+                    Ks_init[i].fy = init_focals[i] * it->second[0];
+                    Ks_init[i].k1 = it->second[1];
+                    Ks_init[i].k2 = it->second[2];
+                }
             }
             for (const auto& [cpid, fpx] : result.refined_profile_focals_px) {
                 const double rk1 = result.refined_profile_k1.count(cpid) ? result.refined_profile_k1[cpid] : 0.0;
@@ -2541,11 +2700,8 @@ void apply_sfm_result_to_project(Project& project,
             if (fpx > 10.0) {
                 cp->intrinsics.focal_length_px = fpx;
                 const double ref_h = cp->ref_height > 0 ? static_cast<double>(cp->ref_height) : 1080.0;
-                const double ref_w = cp->ref_width > 0 ? static_cast<double>(cp->ref_width) : 1920.0;
                 cp->intrinsics.fov_y_deg = glm::degrees(2.0 * std::atan(0.5 * ref_h / fpx));
-                if (cp->sensor_width_mm > 1.0 && ref_w > 1.0) {
-                    cp->focal_mm = fpx * (cp->sensor_width_mm / std::max(ref_w, ref_h));
-                }
+                // Keep cp->focal_mm intact as the EXIF lookup key so future imports reuse this calibrated profile!
             }
             if (auto k1it = result.refined_profile_k1.find(cpid); k1it != result.refined_profile_k1.end()) {
                 cp->intrinsics.k1 = k1it->second;
@@ -2947,6 +3103,7 @@ IslandStitchResult auto_stitch_sfm_islands_visual(Project& project,
                                   std::size_t count,
                                   const std::vector<glm::dvec3>& cloud) {
         struct Pt3DDesc {
+            std::size_t pt_id = 0;
             glm::dvec3 xyz{0.0};
             std::array<std::uint8_t, 128> desc{};
             std::size_t cam_local = 0;
@@ -2977,7 +3134,8 @@ IslandStitchResult auto_stitch_sfm_islands_visual(Project& project,
             }
 
             std::vector<bool> kp_used(ft.keypoints.size(), false);
-            for (const auto& Xw : sub) {
+            for (std::size_t sub_i = 0; sub_i < sub.size(); ++sub_i) {
+                const auto& Xw = sub[sub_i];
                 const glm::dvec3 Xc = ext.world_to_cam(Xw);
                 if (Xc.z >= -1e-3) continue;
                 const glm::dvec2 px = K.project_cam(Xc);
@@ -3004,7 +3162,7 @@ IslandStitchResult auto_stitch_sfm_islands_visual(Project& project,
                 }
                 if (best_k >= 0) {
                     kp_used[static_cast<std::size_t>(best_k)] = true;
-                    out.push_back({Xw, ft.keypoints[static_cast<std::size_t>(best_k)].sift_desc, ci, static_cast<std::uint32_t>(best_k)});
+                    out.push_back({sub_i, Xw, ft.keypoints[static_cast<std::size_t>(best_k)].sift_desc, ci, static_cast<std::uint32_t>(best_k)});
                 }
             }
         }
@@ -3047,10 +3205,17 @@ IslandStitchResult auto_stitch_sfm_islands_visual(Project& project,
             const auto& db = fb.keypoints[ki].sift_desc;
             int d1 = 0x3FFFFFFF, d2 = 0x3FFFFFFF;
             int best_a = -1;
+            std::size_t best_pt_id = static_cast<std::size_t>(-1);
             for (std::size_t ai = 0; ai < descs_a.size(); ++ai) {
                 const int d = sift_l2_sq_dist(db, descs_a[ai].desc);
-                if (d < d1) { d2 = d1; d1 = d; best_a = static_cast<int>(ai); }
-                else if (d < d2) { d2 = d; }
+                if (d < d1) {
+                    if (best_a >= 0 && descs_a[ai].pt_id != best_pt_id) d2 = d1;
+                    d1 = d;
+                    best_a = static_cast<int>(ai);
+                    best_pt_id = descs_a[ai].pt_id;
+                } else if (d < d2 && descs_a[ai].pt_id != best_pt_id) {
+                    d2 = d;
+                }
             }
             if (best_a >= 0 && d1 <= kMaxD2 && static_cast<double>(d1) <= kRat2 * static_cast<double>(d2)) {
                 wpts.push_back(descs_a[static_cast<std::size_t>(best_a)].xyz);
@@ -3061,8 +3226,9 @@ IslandStitchResult auto_stitch_sfm_islands_visual(Project& project,
         if (wpts.size() < 7) continue;
 
         const IntrinsicsMatrix Kb = resolve_photo_intrinsics(project, *pb, fb.orig_width, fb.orig_height);
-        const auto pnp = estimate_pnp_ransac(wpts, pxs, wts, Kb, PosePriorTerm{}, 8.0, 750, 7771u + static_cast<std::uint32_t>(bi * 97));
-        if (pnp.ok && pnp.inliers.size() >= 7 && pnp.mean_error_px <= 7.0 &&
+        const double b_res_scale = std::max(1.0, static_cast<double>(std::max(fb.orig_width, fb.orig_height)) / 1280.0);
+        const auto pnp = estimate_pnp_ransac(wpts, pxs, wts, Kb, PosePriorTerm{}, 8.0 * b_res_scale, 850, 7771u + static_cast<std::uint32_t>(bi * 97), 7);
+        if (pnp.ok && pnp.inliers.size() >= 7 && pnp.mean_error_px <= 7.0 * b_res_scale &&
             is_finite_mat3(pnp.pose.R) && is_finite_vec3(pnp.pose.t)) {
             double depth_sum = 0.0;
             for (std::size_t ii : pnp.inliers) {

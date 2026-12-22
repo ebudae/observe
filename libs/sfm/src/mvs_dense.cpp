@@ -35,7 +35,7 @@ void report_prog(const SfmProgressCallback& cb, float frac, std::string stage, s
 int choose_threads(int req, std::size_t items) {
     int hw = static_cast<int>(std::thread::hardware_concurrency());
     if (hw <= 0) hw = 4;
-    int t = req > 0 ? req : std::clamp(hw, 1, 8);
+    int t = req > 0 ? req : std::clamp(hw, 1, 16);
     t = std::clamp(t, 1, 16);
     if (items < static_cast<std::size_t>(t)) t = std::max(1, static_cast<int>(items));
     return t;
@@ -155,6 +155,7 @@ struct MvsView {
     std::vector<std::uint16_t> inst_map;
 
     std::vector<std::size_t> src_views;
+    std::vector<std::size_t> fusion_views;
 
     // Estimated per-pixel depth, front-facing camera-space normal (nz > 0), and ZNCC score [-1..1]
     std::vector<float> depth;
@@ -163,15 +164,36 @@ struct MvsView {
 };
 
 inline float sample_gray_bilinear(const MvsView& v, float x, float y) noexcept {
-    const int x0 = static_cast<int>(x);
-    const int y0 = static_cast<int>(y);
-    const float tx = x - static_cast<float>(x0);
-    const float ty = y - static_cast<float>(y0);
+    const float cx = std::clamp(x, 0.0f, static_cast<float>(v.w - 2) + 0.999f);
+    const float cy = std::clamp(y, 0.0f, static_cast<float>(v.h - 2) + 0.999f);
+    const int x0 = static_cast<int>(cx);
+    const int y0 = static_cast<int>(cy);
+    const float tx = cx - static_cast<float>(x0);
+    const float ty = cy - static_cast<float>(y0);
     const std::size_t r0 = static_cast<std::size_t>(y0) * v.w;
     const std::size_t r1 = r0 + static_cast<std::size_t>(v.w);
     const float top = v.gray[r0 + x0] + (v.gray[r0 + x0 + 1] - v.gray[r0 + x0]) * tx;
     const float bot = v.gray[r1 + x0] + (v.gray[r1 + x0 + 1] - v.gray[r1 + x0]) * tx;
     return top + (bot - top) * ty;
+}
+
+inline glm::vec3 sample_rgba_bilinear(const unsigned char* rgba, int img_w, int img_h, float fx, float fy) noexcept {
+    const float cx = std::clamp(fx, 0.0f, static_cast<float>(img_w - 1));
+    const float cy = std::clamp(fy, 0.0f, static_cast<float>(img_h - 1));
+    const int x0 = std::clamp(static_cast<int>(cx), 0, img_w - 1);
+    const int x1 = std::min(x0 + 1, img_w - 1);
+    const float tx = cx - static_cast<float>(x0);
+    const int y0 = std::clamp(static_cast<int>(cy), 0, img_h - 1);
+    const int y1 = std::min(y0 + 1, img_h - 1);
+    const float ty = cy - static_cast<float>(y0);
+
+    auto fetch = [&](int px, int py) -> glm::vec3 {
+        const std::size_t idx = (static_cast<std::size_t>(py) * img_w + px) * 4;
+        return {rgba[idx + 0] / 255.0f, rgba[idx + 1] / 255.0f, rgba[idx + 2] / 255.0f};
+    };
+    const glm::vec3 c00 = fetch(x0, y0), c10 = fetch(x1, y0);
+    const glm::vec3 c01 = fetch(x0, y1), c11 = fetch(x1, y1);
+    return glm::mix(glm::mix(c00, c10, tx), glm::mix(c01, c11, tx), ty);
 }
 
 MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
@@ -269,20 +291,29 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
                 u_uv = (static_cast<float>(x) + 0.5f) / static_cast<float>(view.w);
             }
 
-            const int x0 = std::clamp(static_cast<int>(fx), 0, img_w - 1);
-            const int x1 = std::min(x0 + 1, img_w - 1);
-            const float tx = fx - static_cast<float>(x0);
-            const int y0 = std::clamp(static_cast<int>(fy), 0, img_h - 1);
-            const int y1 = std::min(y0 + 1, img_h - 1);
-            const float ty = fy - static_cast<float>(y0);
-
-            auto fetch = [&](int px, int py) -> glm::vec3 {
-                const std::size_t idx = (static_cast<std::size_t>(py) * img_w + px) * 4;
-                return {rgba[idx + 0] / 255.0f, rgba[idx + 1] / 255.0f, rgba[idx + 2] / 255.0f};
-            };
-            const glm::vec3 c00 = fetch(x0, y0), c10 = fetch(x1, y0);
-            const glm::vec3 c01 = fetch(x0, y1), c11 = fetch(x1, y1);
-            const glm::vec3 col = glm::mix(glm::mix(c00, c10, tx), glm::mix(c01, c11, tx), ty);
+            glm::vec3 col(0.0f);
+            if (inv_sx > 1.25f || inv_sy > 1.25f) {
+                // Anti-aliased box/area pre-filtered sampling eliminates Moire noise when shrinking 12MP+ phone photos!
+                const int taps = (std::max(inv_sx, inv_sy) > 3.2f) ? 3 : 2;
+                const float hx = 0.36f * inv_sx;
+                const float hy = 0.36f * inv_sy;
+                if (taps == 2) {
+                    col = 0.25f * (sample_rgba_bilinear(rgba, img_w, img_h, fx - hx * 0.65f, fy - hy * 0.65f) +
+                                   sample_rgba_bilinear(rgba, img_w, img_h, fx + hx * 0.65f, fy - hy * 0.65f) +
+                                   sample_rgba_bilinear(rgba, img_w, img_h, fx - hx * 0.65f, fy + hy * 0.65f) +
+                                   sample_rgba_bilinear(rgba, img_w, img_h, fx + hx * 0.65f, fy + hy * 0.65f));
+                } else {
+                    static constexpr float kOff[3] = {-0.85f, 0.0f, 0.85f};
+                    for (int ty_i = 0; ty_i < 3; ++ty_i) {
+                        for (int tx_i = 0; tx_i < 3; ++tx_i) {
+                            col += sample_rgba_bilinear(rgba, img_w, img_h, fx + kOff[tx_i] * hx, fy + kOff[ty_i] * hy);
+                        }
+                    }
+                    col *= (1.0f / 9.0f);
+                }
+            } else {
+                col = sample_rgba_bilinear(rgba, img_w, img_h, fx, fy);
+            }
 
             view.rgb[oi] = col;
             view.gray[oi] = (0.299f * col.r + 0.587f * col.g + 0.114f * col.b) * 255.0f;
@@ -316,89 +347,170 @@ struct RelCamTransform {
     int w = 0, h = 0;
 };
 
-// Evaluates multi-view ZNCC score (average of best 2 source views for occlusion robustness) for plane (d, n_cam) at (x, y).
+// Precomputed bilateral-weighted, mean-centered reference patch (zero float cancellation, ignores masked pixels).
+struct RefPatch {
+    static constexpr int kMaxPix = 49;
+    float rw[kMaxPix]{};
+    float rw_dr[kMaxPix]{};
+    float dx[kMaxPix]{};
+    float dy[kMaxPix]{};
+    int n_pix = 0;
+    float half_span = 2.0f;
+    bool valid = false;
+};
+
+void build_ref_patch(const MvsView& ref, int x, int y, int patch_rad, int stride, RefPatch& rp) noexcept {
+    rp.valid = false;
+    rp.n_pix = 0;
+    rp.half_span = static_cast<float>(patch_rad * stride);
+
+    const float center_val = ref.gray[static_cast<std::size_t>(y) * ref.w + x];
+    float vals[RefPatch::kMaxPix];
+    float wsum = 0.0f;
+    const int total_taps = (2 * patch_rad + 1) * (2 * patch_rad + 1);
+
+    for (int iy = -patch_rad; iy <= patch_rad; ++iy) {
+        const int dy = iy * stride;
+        const int py = y + dy;
+        const std::size_t row = static_cast<std::size_t>(py) * ref.w;
+        for (int ix = -patch_rad; ix <= patch_rad; ++ix) {
+            const int dx = ix * stride;
+            const int px = x + dx;
+            const std::size_t pidx = row + static_cast<std::size_t>(px);
+            if (!ref.valid_mask[pidx]) continue;
+
+            const float val = ref.gray[pidx];
+            const float diff = std::abs(val - center_val);
+            // Bilateral intensity + spatial weight preserves sharp silhouettes & ignores masked regions
+            const float w = std::exp(-diff * 0.045f - 0.07f * static_cast<float>(ix * ix + iy * iy));
+            const int k = rp.n_pix++;
+            vals[k] = val;
+            rp.rw[k] = w;
+            rp.dx[k] = static_cast<float>(dx);
+            rp.dy[k] = static_cast<float>(dy);
+            wsum += w;
+        }
+    }
+
+    if (rp.n_pix < std::max(7, (total_taps * 6) / 10) || wsum <= 1e-6f) return;
+
+    const float inv_wsum = 1.0f / wsum;
+    float mean_r = 0.0f;
+    for (int k = 0; k < rp.n_pix; ++k) {
+        rp.rw[k] *= inv_wsum;
+        mean_r += rp.rw[k] * vals[k];
+    }
+
+    // Mean-centered variance completely eliminates catastrophic float cancellation on bright walls!
+    float var_r = 0.0f;
+    for (int k = 0; k < rp.n_pix; ++k) {
+        const float dr = vals[k] - mean_r;
+        var_r += rp.rw[k] * dr * dr;
+    }
+    // Accept matte/low-texture surfaces down to sigma >= 0.65 gray levels while skipping truly flat blank patches
+    if (var_r < 0.42f) return;
+
+    const float inv_std_r = 1.0f / std::sqrt(var_r);
+    for (int k = 0; k < rp.n_pix; ++k) {
+        rp.rw_dr[k] = rp.rw[k] * (vals[k] - mean_r) * inv_std_r;
+    }
+    rp.valid = true;
+}
+
+// Fast exact 3x3 planar homography multi-view bilateral ZNCC with 4-corner frustum early-out,
+// exact +0.5 pixel-center convention, and single-view OOB penalty.
 float eval_plane_zncc(const MvsView& ref,
+                      const RefPatch& rp,
                       const std::vector<const MvsView*>& srcs,
                       const std::vector<RelCamTransform>& rels,
                       int x,
                       int y,
                       float depth,
-                      const glm::vec3& n_cam,
-                      int patch_rad) noexcept {
-    if (depth < ref.d_min || depth > ref.d_max || n_cam.z <= 0.15f) return -1.0f;
+                      const glm::vec3& n_cam) noexcept {
+    if (!rp.valid || depth < ref.d_min || depth > ref.d_max) return -1.0f;
 
     const float inv_fx = 1.0f / static_cast<float>(ref.K.fx);
     const float inv_fy = 1.0f / static_cast<float>(ref.K.fy);
     const float cx = static_cast<float>(ref.K.cx);
     const float cy = static_cast<float>(ref.K.cy);
 
-    const float xn0 = (static_cast<float>(x) - cx) * inv_fx;
-    const float yn0 = (cy - static_cast<float>(y)) * inv_fy;
+    const float xn0 = (static_cast<float>(x) + 0.5f - cx) * inv_fx;
+    const float yn0 = (cy - (static_cast<float>(y) + 0.5f)) * inv_fy;
     const float denom0 = n_cam.x * xn0 + n_cam.y * yn0 - n_cam.z;
-    if (denom0 >= -1e-4f) return -1.0f;
-    const float plane_d = depth * denom0; // negative
+    // Ray-relative facing angle check (handles oblique surfaces even at wide-angle FOV edges!)
+    const float ray_len = std::sqrt(xn0 * xn0 + yn0 * yn0 + 1.0f);
+    if (-denom0 <= 0.17f * ray_len) return -1.0f;
 
-    // Extract reference patch intensities & check texture variance (skip blank flat untextured patches)
-    float ref_vals[49];
-    glm::vec3 Xc_patch[49];
-    int n_pix = 0;
-    float sum_r = 0.0f, sum_r2 = 0.0f;
+    // Verify all 4 corners of the patch have strictly positive depth along ref rays
+    const float d_dx = rp.half_span * std::abs(n_cam.x * inv_fx);
+    const float d_dy = rp.half_span * std::abs(n_cam.y * inv_fy);
+    if (denom0 + d_dx + d_dy >= -1e-4f) return -1.0f;
 
-    for (int dy = -patch_rad; dy <= patch_rad; ++dy) {
-        const int py = y + dy;
-        const float yn = (cy - static_cast<float>(py)) * inv_fy;
-        const std::size_t row = static_cast<std::size_t>(py) * ref.w;
-        for (int dx = -patch_rad; dx <= patch_rad; ++dx) {
-            const int px = x + dx;
-            const float xn = (static_cast<float>(px) - cx) * inv_fx;
-            const float dn = n_cam.x * xn + n_cam.y * yn - n_cam.z;
-            if (dn >= -1e-4f) return -1.0f;
-            const float dp = plane_d / dn;
-            if (dp <= 1e-3f) return -1.0f;
+    const float inv_plane_d = 1.0f / (depth * denom0); // negative
+    const glm::vec3 r0(xn0, yn0, -1.0f);
 
-            const float val = ref.gray[row + static_cast<std::size_t>(px)];
-            ref_vals[n_pix] = val;
-            Xc_patch[n_pix] = {dp * xn, dp * yn, -dp};
-            sum_r += val;
-            sum_r2 += val * val;
-            ++n_pix;
-        }
-    }
-
-    const float fn = static_cast<float>(n_pix);
-    const float mean_r = sum_r / fn;
-    const float var_r = sum_r2 - fn * mean_r * mean_r;
-    if (var_r < 25.0f) return -1.0f; // Reject featureless blank wall patches
-
+    float s_buf[RefPatch::kMaxPix];
     float best1 = -1.0f, best2 = -1.0f;
+    const float span = rp.half_span;
+
     for (std::size_t si = 0; si < srcs.size(); ++si) {
         const MvsView& sv = *srcs[si];
         const RelCamTransform& rt = rels[si];
 
-        float sum_s = 0.0f, sum_s2 = 0.0f, sum_rs = 0.0f;
-        bool ok = true;
-        for (int k = 0; k < n_pix; ++k) {
-            const glm::vec3 Xs = rt.R_rel * Xc_patch[k] + rt.t_rel;
-            if (Xs.z >= -1e-3f) { ok = false; break; }
-            const float inv_d = 1.0f / (-Xs.z);
-            const float u = rt.cx + rt.fx * Xs.x * inv_d;
-            const float v = rt.cy - rt.fy * Xs.y * inv_d;
-            if (u < 1.0f || u >= static_cast<float>(rt.w - 2) || v < 1.0f || v >= static_cast<float>(rt.h - 2)) {
-                ok = false;
-                break;
-            }
-            const float sval = sample_gray_bilinear(sv, u, v);
-            sum_s += sval;
-            sum_s2 += sval * sval;
-            sum_rs += ref_vals[k] * sval;
-        }
-        if (!ok) continue;
+        // Exact 3x3 homography M = R_rel + (1 / plane_d) * (t_rel * n_cam^T) in Observe -Z convention
+        const glm::vec3 td = rt.t_rel * inv_plane_d;
+        const glm::vec3 m_col0 = rt.R_rel[0] + td * n_cam.x;
+        const glm::vec3 m_col1 = rt.R_rel[1] + td * n_cam.y;
+        const glm::vec3 m_col2 = rt.R_rel[2] + td * n_cam.z;
 
-        const float mean_s = sum_s / fn;
-        const float var_s = sum_s2 - fn * mean_s * mean_s;
-        if (var_s < 16.0f) continue;
-        const float cov = sum_rs - fn * mean_r * mean_s;
-        const float zncc = cov / std::sqrt(var_r * var_s);
+        const glm::vec3 x0 = m_col0 * r0.x + m_col1 * r0.y + m_col2 * r0.z;
+        const glm::vec3 mx = m_col0 * inv_fx;
+        const glm::vec3 my = -m_col1 * inv_fy;
+
+        auto to_ph = [&](const glm::vec3& v) noexcept -> glm::vec3 {
+            return {rt.fx * v.x - rt.cx * v.z, -rt.fy * v.y - rt.cy * v.z, -v.z};
+        };
+        const glm::vec3 h0 = to_ph(x0);
+        const glm::vec3 hx = to_ph(mx);
+        const glm::vec3 hy = to_ph(my);
+
+        // 4-corner frustum early-out rejects out-of-bounds views before touching any pixels
+        const float u_max = static_cast<float>(rt.w) - 1.5f;
+        const float v_max = static_cast<float>(rt.h) - 1.5f;
+        bool corners_ok = true;
+        for (int c = 0; c < 4; ++c) {
+            const float sx_c = (c & 1) ? span : -span;
+            const float sy_c = (c & 2) ? span : -span;
+            const glm::vec3 ph = h0 + sx_c * hx + sy_c * hy;
+            if (ph.z <= 1e-4f) { corners_ok = false; break; }
+            const float inv_w = 1.0f / ph.z;
+            const float u = ph.x * inv_w;
+            const float v = ph.y * inv_w;
+            if (u < 1.5f || u >= u_max || v < 1.5f || v >= v_max) { corners_ok = false; break; }
+        }
+        if (!corners_ok) continue;
+
+        float mean_s = 0.0f;
+        for (int k = 0; k < rp.n_pix; ++k) {
+            const glm::vec3 ph = h0 + rp.dx[k] * hx + rp.dy[k] * hy;
+            const float inv_w = 1.0f / ph.z;
+            const float u = ph.x * inv_w;
+            const float v = ph.y * inv_w;
+            const float sval = sample_gray_bilinear(sv, u - 0.5f, v - 0.5f);
+            s_buf[k] = sval;
+            mean_s += rp.rw[k] * sval;
+        }
+
+        float var_s = 0.0f;
+        float cov = 0.0f;
+        for (int k = 0; k < rp.n_pix; ++k) {
+            const float ds = s_buf[k] - mean_s;
+            var_s += rp.rw[k] * ds * ds;
+            cov += rp.rw_dr[k] * ds;
+        }
+        if (var_s < 0.25f) continue;
+
+        const float zncc = cov / std::sqrt(var_s);
         if (zncc > best1) {
             best2 = best1;
             best1 = zncc;
@@ -407,8 +519,11 @@ float eval_plane_zncc(const MvsView& ref,
         }
     }
 
-    if (srcs.size() >= 2 && best2 > -0.9f) {
-        return 0.5f * (best1 + best2);
+    if (srcs.size() >= 2) {
+        if (best2 > -0.9f) return 0.5f * (best1 + best2);
+        // Penalize single-view OOB fallback so PatchMatch never prefers bogus depths outside other frustums!
+        if (best1 > -0.9f) return best1 * 0.65f - 0.15f;
+        return -1.0f;
     }
     return best1;
 }
@@ -417,7 +532,8 @@ glm::vec3 perturb_normal(const glm::vec3& n, float max_delta, MvsRng& rng) noexc
     glm::vec3 cand(
         n.x + rng.range(-max_delta, max_delta),
         n.y + rng.range(-max_delta, max_delta),
-        std::max(0.20f, n.z + rng.range(-max_delta, max_delta)));
+        n.z + rng.range(-max_delta, max_delta));
+    if (cand.z < 0.05f) cand.z = 0.05f;
     const float l = glm::length(cand);
     return (l > 1e-6f) ? (cand / l) : glm::vec3(0.0f, 0.0f, 1.0f);
 }
@@ -429,15 +545,30 @@ float propagate_depth_along_plane(const MvsView& ref, int x_nbr, int y_nbr, floa
     const float cx = static_cast<float>(ref.K.cx);
     const float cy = static_cast<float>(ref.K.cy);
 
-    const float xn_n = (static_cast<float>(x_nbr) - cx) * inv_fx;
-    const float yn_n = (cy - static_cast<float>(y_nbr)) * inv_fy;
-    const float xn_d = (static_cast<float>(x_dst) - cx) * inv_fx;
-    const float yn_d = (cy - static_cast<float>(y_dst)) * inv_fy;
+    const float xn_n = (static_cast<float>(x_nbr) + 0.5f - cx) * inv_fx;
+    const float yn_n = (cy - (static_cast<float>(y_nbr) + 0.5f)) * inv_fy;
+    const float xn_d = (static_cast<float>(x_dst) + 0.5f - cx) * inv_fx;
+    const float yn_d = (cy - (static_cast<float>(y_dst) + 0.5f)) * inv_fy;
 
     const float plane_d = d_nbr * (n_nbr.x * xn_n + n_nbr.y * yn_n - n_nbr.z);
     const float denom = n_nbr.x * xn_d + n_nbr.y * yn_d - n_nbr.z;
     if (denom >= -1e-4f) return d_nbr;
     return std::clamp(plane_d / denom, ref.d_min, ref.d_max);
+}
+
+// 3D Morton code (21 bits per axis) for spatially coherent uniform tie-breaking when capping dense clouds.
+inline std::uint64_t split_by_3_21(std::uint32_t v) noexcept {
+    std::uint64_t x = v & 0x1FFFFFu;
+    x = (x | (x << 32)) & 0x001F00000000FFFFULL;
+    x = (x | (x << 16)) & 0x001F0000FF0000FFULL;
+    x = (x | (x << 8))  & 0x100F00F00F00F00FULL;
+    x = (x | (x << 4))  & 0x10C30C30C30C30C3ULL;
+    x = (x | (x << 2))  & 0x1249249249249249ULL;
+    return x;
+}
+
+inline std::uint64_t morton3d(std::uint32_t x, std::uint32_t y, std::uint32_t z) noexcept {
+    return split_by_3_21(x) | (split_by_3_21(y) << 1) | (split_by_3_21(z) << 2);
 }
 
 MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
@@ -455,28 +586,65 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         return res;
     }
 
-    // 1. Estimate per-view depth ranges [d_min, d_max] & sparse SfM depth seeds from sparse Environment points
-    std::vector<std::vector<std::pair<int, float>>> sparse_seeds(views.size());
-    for (std::size_t vi = 0; vi < views.size(); ++vi) {
-        auto& v = views[vi];
-        std::vector<float> depths;
-        depths.reserve(group.environment.points.size() / 2);
+    // 1. Estimate per-view depth ranges [d_min, d_max], z-buffered sparse depth seeds, & pair co-visibility!
+    // Stride huge existing dense clouds down to <= 20k points so re-running MVS stays millisecond-fast.
+    const std::size_t n_env = group.environment.points.size();
+    const std::size_t env_stride = std::max<std::size_t>(1, n_env / 20000);
+    std::vector<std::unordered_map<int, float>> sparse_seed_zbuf(views.size());
+    std::vector<std::vector<float>> view_depths(views.size());
+    std::vector<std::vector<std::uint32_t>> covis_counts(views.size(), std::vector<std::uint32_t>(views.size(), 0));
+    std::vector<std::vector<float>> covis_ang_sum(views.size(), std::vector<float>(views.size(), 0.0f));
+    std::vector<std::uint32_t> obs_views;
+    obs_views.reserve(32);
 
-        for (const auto& pt : group.environment.points) {
+    for (std::size_t pi = 0; pi < n_env; pi += env_stride) {
+        const auto& pt = group.environment.points[pi];
+        obs_views.clear();
+        for (std::size_t vi = 0; vi < views.size(); ++vi) {
+            const auto& v = views[vi];
             if (!v.island_id.empty() && !pt.island_id.empty() && pt.island_id != v.island_id) continue;
+            if (pt.has_normal) {
+                const glm::dvec3 to_c = v.center - pt.position;
+                if (glm::dot(glm::dvec3(pt.normal), to_c) <= 0.0) continue;
+            }
             const glm::dvec3 Xc = v.ext.world_to_cam(pt.position);
             if (Xc.z >= -1e-3) continue;
             const glm::dvec2 px = v.K.project_cam(Xc);
             if (px.x < 2.0 || px.x >= v.w - 2.0 || px.y < 2.0 || px.y >= v.h - 2.0) continue;
             const float d = static_cast<float>(-Xc.z);
-            if (std::isfinite(d) && d > 0.02f && d < 200.0f) {
-                depths.push_back(d);
-                const int ix = std::clamp(static_cast<int>(std::round(px.x)), 0, v.w - 1);
-                const int iy = std::clamp(static_cast<int>(std::round(px.y)), 0, v.h - 1);
-                sparse_seeds[vi].emplace_back(iy * v.w + ix, d);
+            if (!std::isfinite(d) || d <= 0.02f || d >= 200.0f) continue;
+
+            view_depths[vi].push_back(d);
+            const int ix = std::clamp(static_cast<int>(std::floor(px.x)), 0, v.w - 1);
+            const int iy = std::clamp(static_cast<int>(std::floor(px.y)), 0, v.h - 1);
+            const int pkey = iy * v.w + ix;
+            auto it = sparse_seed_zbuf[vi].find(pkey);
+            if (it == sparse_seed_zbuf[vi].end() || d < it->second) {
+                sparse_seed_zbuf[vi][pkey] = d;
             }
+            obs_views.push_back(static_cast<std::uint32_t>(vi));
         }
 
+        // Accumulate pairwise co-visibility & true triangulation angles on shared sparse landmarks
+        const std::size_t m = std::min<std::size_t>(obs_views.size(), 24);
+        for (std::size_t a = 0; a < m; ++a) {
+            const std::size_t va = obs_views[a];
+            const glm::dvec3 ra = glm::normalize(views[va].center - pt.position);
+            for (std::size_t b = a + 1; b < m; ++b) {
+                const std::size_t vb = obs_views[b];
+                const glm::dvec3 rb = glm::normalize(views[vb].center - pt.position);
+                const float ang = static_cast<float>(glm::degrees(std::acos(std::clamp(glm::dot(ra, rb), -1.0, 1.0))));
+                covis_counts[va][vb] += 1;
+                covis_counts[vb][va] += 1;
+                covis_ang_sum[va][vb] += ang;
+                covis_ang_sum[vb][va] += ang;
+            }
+        }
+    }
+
+    for (std::size_t vi = 0; vi < views.size(); ++vi) {
+        auto& v = views[vi];
+        auto& depths = view_depths[vi];
         if (depths.size() >= 8) {
             std::sort(depths.begin(), depths.end());
             const float d02 = depths[depths.size() / 50];
@@ -492,7 +660,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         }
     }
 
-    // 2. Select best neighboring source views inside the same island
+    // 2. Select co-visible, directionally diverse PatchMatch source views + wider fusion verification views
     for (std::size_t r = 0; r < views.size(); ++r) {
         std::vector<std::pair<double, std::size_t>> scored;
         for (std::size_t s = 0; s < views.size(); ++s) {
@@ -502,18 +670,71 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                 continue;
             }
             const double cos_a = glm::dot(views[r].forward, views[s].forward);
-            if (cos_a < 0.35) continue;
-            const double base = glm::length(views[r].center - views[s].center);
-            const double tri_deg = glm::degrees(std::atan2(base, static_cast<double>(views[r].d_med)));
-            if (tri_deg < 1.2 || tri_deg > 52.0) continue;
-            const double w_ang = std::exp(-std::pow((tri_deg - 14.0) / 13.0, 2.0));
-            const double score = w_ang * (0.4 + 0.6 * cos_a);
-            scored.emplace_back(score, s);
+            if (cos_a < 0.25) continue;
+
+            const std::uint32_t shared = covis_counts[r][s];
+            double score = 0.0;
+            if (shared >= 6) {
+                const double mean_tri_deg = static_cast<double>(covis_ang_sum[r][s]) / static_cast<double>(shared);
+                if (mean_tri_deg < 1.2 || mean_tri_deg > 58.0) continue;
+                const double w_ang = std::exp(-std::pow((mean_tri_deg - 15.0) / 14.0, 2.0));
+                const double w_cov = std::log1p(static_cast<double>(shared));
+                score = w_cov * w_ang * (0.45 + 0.55 * cos_a);
+            } else if (view_depths[r].size() < 8) {
+                // Fallback heuristic when sparse cloud is empty/minimal (e.g. unit test without sparse points)
+                const double base = glm::length(views[r].center - views[s].center);
+                const double tri_deg = glm::degrees(std::atan2(base, static_cast<double>(views[r].d_med)));
+                if (tri_deg < 1.2 || tri_deg > 52.0) continue;
+                const double w_ang = std::exp(-std::pow((tri_deg - 14.0) / 13.0, 2.0));
+                score = 0.25 * w_ang * (0.4 + 0.6 * cos_a);
+            }
+            if (score > 0.0) scored.emplace_back(score, s);
+        }
+        // Fallback if strict co-visibility yielded 0 candidates
+        if (scored.empty()) {
+            for (std::size_t s = 0; s < views.size(); ++s) {
+                if (r == s) continue;
+                if (!views[r].island_id.empty() && !views[s].island_id.empty() &&
+                    views[r].island_id != views[s].island_id) continue;
+                const double cos_a = glm::dot(views[r].forward, views[s].forward);
+                if (cos_a < 0.30) continue;
+                const double base = glm::length(views[r].center - views[s].center);
+                const double tri_deg = glm::degrees(std::atan2(base, static_cast<double>(views[r].d_med)));
+                if (tri_deg < 1.0 || tri_deg > 55.0) continue;
+                const double w_ang = std::exp(-std::pow((tri_deg - 14.0) / 14.0, 2.0));
+                scored.emplace_back(w_ang * (0.4 + 0.6 * cos_a), s);
+            }
         }
         std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        const std::size_t keep = std::min(scored.size(), static_cast<std::size_t>(std::max(1, opts.max_source_views)));
-        views[r].src_views.reserve(keep);
-        for (std::size_t k = 0; k < keep; ++k) views[r].src_views.push_back(scored[k].second);
+
+        // Keep wider co-visible set (up to 12 views) for multi-view geometric fusion verification!
+        const std::size_t keep_fusion = std::min(scored.size(), std::max<std::size_t>(12, static_cast<std::size_t>(opts.max_source_views) * 2));
+        views[r].fusion_views.reserve(keep_fusion);
+        for (std::size_t k = 0; k < keep_fusion; ++k) views[r].fusion_views.push_back(scored[k].second);
+
+        // Select PatchMatch source views with directional baseline diversity (avoids 5 burst frames on 1 side)
+        const std::size_t keep_pm = std::min(scored.size(), static_cast<std::size_t>(std::max(1, opts.max_source_views)));
+        views[r].src_views.reserve(keep_pm);
+        std::vector<glm::dvec3> chosen_dirs;
+        std::vector<bool> used(scored.size(), false);
+        for (std::size_t k = 0; k < scored.size() && views[r].src_views.size() < keep_pm; ++k) {
+            const std::size_t s = scored[k].second;
+            const glm::dvec3 bvec = views[s].center - views[r].center;
+            const double bl = glm::length(bvec);
+            const glm::dvec3 bdir = (bl > 1e-6) ? (bvec / bl) : glm::dvec3(1.0, 0.0, 0.0);
+            bool redundant = false;
+            for (const auto& cd : chosen_dirs) {
+                if (glm::dot(bdir, cd) > 0.90) { redundant = true; break; }
+            }
+            if (!redundant) {
+                views[r].src_views.push_back(s);
+                chosen_dirs.push_back(bdir);
+                used[k] = true;
+            }
+        }
+        for (std::size_t k = 0; k < scored.size() && views[r].src_views.size() < keep_pm; ++k) {
+            if (!used[k]) views[r].src_views.push_back(scored[k].second);
+        }
     }
 
     // 3. Parallel PatchMatch Stereo depth + normal estimation per view
@@ -531,6 +752,10 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         ref.score.assign(npix, -1.0f);
 
         if (ref.src_views.empty()) return;
+
+        // On High/Ultra views (>=480px), stride=2 gives a 9x9 effective patch (4x wider support on matte walls & JPEG blocks) at 5x5 cost!
+        const int p_stride = (std::max(ref.w, ref.h) >= 480 && patch_rad >= 2) ? 2 : 1;
+        const int border = patch_rad * p_stride + 1;
 
         std::vector<const MvsView*> srcs;
         std::vector<RelCamTransform> rels;
@@ -554,38 +779,52 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             rels.push_back(rt);
         }
 
-        // Seed depth map with sparse SfM projections first (fast local convergence!)
-        for (const auto& [pidx, sd] : sparse_seeds[vi]) {
+        // Seed depth map with z-buffered sparse SfM projections first (nearest foreground wins!)
+        for (const auto& [pidx, sd] : sparse_seed_zbuf[vi]) {
             const int sx = pidx % ref.w;
             const int sy = pidx / ref.w;
             for (int dy = -2; dy <= 2; ++dy) {
                 for (int dx = -2; dx <= 2; ++dx) {
                     const int nx = sx + dx, ny = sy + dy;
-                    if (nx < patch_rad || nx >= ref.w - patch_rad || ny < patch_rad || ny >= ref.h - patch_rad) continue;
+                    if (nx < border || nx >= ref.w - border || ny < border || ny >= ref.h - border) continue;
                     const std::size_t idx = static_cast<std::size_t>(ny) * ref.w + nx;
                     if (!ref.valid_mask[idx]) continue;
-                    ref.depth[idx] = sd;
+                    if (ref.depth[idx] <= 0.0f || sd < ref.depth[idx]) {
+                        ref.depth[idx] = sd;
+                    }
                 }
             }
         }
 
+        // Pre-flag pixels with sufficient local texture so featureless areas skip PatchMatch in O(1)
+        std::vector<std::uint8_t> has_tex(npix, 0);
         MvsRng rng{0x9E3779B9u ^ static_cast<std::uint32_t>(vi * 2654435761u)};
-        const int border = patch_rad + 1;
+        const float inv_d_max = 1.0f / ref.d_max;
+        const float inv_d_min = 1.0f / ref.d_min;
+        auto sample_inv_depth = [&]() noexcept -> float {
+            const float inv_d = rng.range(inv_d_max, inv_d_min);
+            return std::clamp(1.0f / std::max(inv_d, 1e-5f), ref.d_min, ref.d_max);
+        };
 
-        // Random initialization (testing 3 random depths + seeded depth)
+        // Random initialization in uniform inverse depth 1/d (gives crisp foreground disparity sampling!)
+        RefPatch rp;
         for (int y = border; y < ref.h - border; ++y) {
             for (int x = border; x < ref.w - border; ++x) {
                 const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
                 if (!ref.valid_mask[idx]) continue;
 
-                float best_d = ref.depth[idx] > 0.0f ? ref.depth[idx] : rng.range(ref.d_min, ref.d_max);
+                build_ref_patch(ref, x, y, patch_rad, p_stride, rp);
+                if (!rp.valid) continue;
+                has_tex[idx] = 1;
+
+                float best_d = ref.depth[idx] > 0.0f ? ref.depth[idx] : sample_inv_depth();
                 glm::vec3 best_n(0.0f, 0.0f, 1.0f);
-                float best_s = eval_plane_zncc(ref, srcs, rels, x, y, best_d, best_n, patch_rad);
+                float best_s = eval_plane_zncc(ref, rp, srcs, rels, x, y, best_d, best_n);
 
                 for (int t = 0; t < 3; ++t) {
-                    const float cd = rng.range(ref.d_min, ref.d_max);
+                    const float cd = sample_inv_depth();
                     const glm::vec3 cn = perturb_normal({0.0f, 0.0f, 1.0f}, 0.45f, rng);
-                    const float cs = eval_plane_zncc(ref, srcs, rels, x, y, cd, cn, patch_rad);
+                    const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, cd, cn);
                     if (cs > best_s) {
                         best_s = cs;
                         best_d = cd;
@@ -598,8 +837,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             }
         }
 
-        // Alternating PatchMatch spatial propagation + shrinking random refinement
-        const float d_span = ref.d_max - ref.d_min;
+        // Alternating PatchMatch multi-scale spatial propagation + relative shrinking refinement
         for (int iter = 0; iter < pm_iters; ++iter) {
             if (is_cancelled(cancel_flag)) return;
             const bool fwd = (iter % 2 == 0);
@@ -610,13 +848,17 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             const int x_end = fwd ? (ref.w - border) : (border - 1);
             const int x_step = fwd ? 1 : -1;
 
-            const float ref_d_win = d_span * std::pow(0.30f, static_cast<float>(iter + 1));
+            // Relative depth refinement shrinks 0.16 -> 0.056 -> 0.020 -> 0.008 (locks tightly inside 2.8% fusion gate!)
+            const float rel_d_win = std::max(0.008f, 0.16f * std::pow(0.36f, static_cast<float>(iter)));
             const float ref_n_win = 0.35f * std::pow(0.45f, static_cast<float>(iter));
 
             for (int y = y_beg; y != y_end; y += y_step) {
                 for (int x = x_beg; x != x_end; x += x_step) {
                     const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
-                    if (!ref.valid_mask[idx]) continue;
+                    if (!has_tex[idx]) continue;
+
+                    build_ref_patch(ref, x, y, patch_rad, p_stride, rp);
+                    if (!rp.valid) continue;
 
                     float best_d = ref.depth[idx];
                     glm::vec3 best_n = ref.normal[idx];
@@ -628,7 +870,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                         if (ref.score[nidx] <= -0.5f) return;
                         const float cd = propagate_depth_along_plane(ref, nx, ny, ref.depth[nidx], ref.normal[nidx], x, y);
                         const glm::vec3 cn = ref.normal[nidx];
-                        const float cs = eval_plane_zncc(ref, srcs, rels, x, y, cd, cn, patch_rad);
+                        const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, cd, cn);
                         if (cs > best_s) {
                             best_s = cs;
                             best_d = cd;
@@ -636,21 +878,30 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                         }
                     };
 
+                    // Multi-scale strides (1, 2, 5) jump cleanly across small low-texture bands on matte surfaces
                     try_neighbor(x - x_step, y);
                     try_neighbor(x, y - y_step);
                     try_neighbor(x - 2 * x_step, y);
                     try_neighbor(x, y - 2 * y_step);
+                    try_neighbor(x - 5 * x_step, y);
+                    try_neighbor(x, y - 5 * y_step);
 
-                    // Shrinking random refinement
-                    for (int r = 0; r < 2; ++r) {
-                        const float cd = std::clamp(best_d + rng.range(-ref_d_win, ref_d_win), ref.d_min, ref.d_max);
+                    // Decoupled (depth-only, normal-only, and joint) relative refinement trials
+                    {
+                        const float cd = std::clamp(best_d * (1.0f + rng.range(-rel_d_win, rel_d_win)), ref.d_min, ref.d_max);
+                        const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, cd, best_n);
+                        if (cs > best_s) { best_s = cs; best_d = cd; }
+                    }
+                    {
                         const glm::vec3 cn = perturb_normal(best_n, ref_n_win, rng);
-                        const float cs = eval_plane_zncc(ref, srcs, rels, x, y, cd, cn, patch_rad);
-                        if (cs > best_s) {
-                            best_s = cs;
-                            best_d = cd;
-                            best_n = cn;
-                        }
+                        const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, best_d, cn);
+                        if (cs > best_s) { best_s = cs; best_n = cn; }
+                    }
+                    {
+                        const float cd = std::clamp(best_d * (1.0f + rng.range(-rel_d_win * 0.5f, rel_d_win * 0.5f)), ref.d_min, ref.d_max);
+                        const glm::vec3 cn = perturb_normal(best_n, ref_n_win * 0.6f, rng);
+                        const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, cd, cn);
+                        if (cs > best_s) { best_s = cs; best_d = cd; best_n = cn; }
                     }
 
                     ref.depth[idx] = best_d;
@@ -660,7 +911,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             }
         }
 
-        // Edge-preserving 3x3 depth median & normal smoothing filter (cleans JPEG compression depth speckles!)
+        // Edge- & crease-preserving 3x3 depth median & normal smoothing filter (preserves sharp 90-deg edges!)
         {
             std::vector<float> filt_d = ref.depth;
             std::vector<glm::vec3> filt_n = ref.normal;
@@ -671,7 +922,8 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                     const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
                     if (!ref.valid_mask[idx] || ref.score[idx] < min_sc_f) continue;
                     const float d0 = ref.depth[idx];
-                    const float tol = d0 * 0.085f;
+                    const glm::vec3 n0 = ref.normal[idx];
+                    const float tol = d0 * 0.038f;
                     int cnt = 0;
                     glm::vec3 nsum(0.0f);
                     for (int dy = -1; dy <= 1; ++dy) {
@@ -680,7 +932,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                             const std::size_t ni = rr + static_cast<std::size_t>(x + dx);
                             if (!ref.valid_mask[ni] || ref.score[ni] < min_sc_f) continue;
                             const float nd = ref.depth[ni];
-                            if (std::abs(nd - d0) <= tol) {
+                            if (std::abs(nd - d0) <= tol && glm::dot(n0, ref.normal[ni]) >= 0.65f) {
                                 nd_buf[static_cast<std::size_t>(cnt++)] = nd;
                                 nsum += ref.normal[ni];
                             }
@@ -713,18 +965,17 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         return res;
     }
 
-    // 4. Multi-View Geometric Consistency Filtering & Oriented Voxel Fusion
+    // 4. Parallel Multi-View Geometric Consistency Filtering & Oriented Voxel Fusion
     report_prog(progress, 0.82f, "Fusionando nube densa", "Filtrado geometrico multivista y voxeles");
 
-    // Determine auto voxel size from median physical pixel footprint (invariant to outliers & multi-island gaps!)
+    // Determine auto voxel size from median physical pixel footprint using true per-view d_med!
     double voxel_size = opts.voxel_size;
     if (voxel_size <= 1e-6) {
         std::vector<double> footprints;
         footprints.reserve(views.size());
         for (const auto& v : views) {
-            if (v.d_min > 1e-4f && v.d_max > v.d_min && v.K.fx > 20.0) {
-                const double d_med = std::sqrt(static_cast<double>(v.d_min) * static_cast<double>(v.d_max));
-                footprints.push_back(d_med / v.K.fx);
+            if (v.d_med > 1e-4f && v.K.fx > 20.0) {
+                footprints.push_back(static_cast<double>(v.d_med) / v.K.fx);
             }
         }
         if (!footprints.empty()) {
@@ -737,11 +988,28 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
     }
     const double inv_voxel = 1.0 / voxel_size;
 
+    // Intern island_id strings to compact uint32_t indices (zero string allocation/hashing in inner loop!)
+    std::vector<std::string> island_names;
+    std::unordered_map<std::string, std::uint32_t> island_to_idx;
+    std::vector<std::uint32_t> view_island_idx(views.size(), 0);
+    for (std::size_t vi = 0; vi < views.size(); ++vi) {
+        auto it = island_to_idx.find(views[vi].island_id);
+        if (it == island_to_idx.end()) {
+            const auto id = static_cast<std::uint32_t>(island_names.size());
+            island_names.push_back(views[vi].island_id);
+            island_to_idx[views[vi].island_id] = id;
+            view_island_idx[vi] = id;
+        } else {
+            view_island_idx[vi] = it->second;
+        }
+    }
+
     struct VoxelKey {
         std::int64_t x, y, z;
-        std::string island_id;
+        std::uint32_t island_idx;
+        std::uint8_t side; // 0 = primary face, 1 = opposing face of thin geometry (prevents normal cancellation!)
         bool operator==(const VoxelKey& o) const noexcept {
-            return x == o.x && y == o.y && z == o.z && island_id == o.island_id;
+            return x == o.x && y == o.y && z == o.z && island_idx == o.island_idx && side == o.side;
         }
     };
     struct VoxelKeyHash {
@@ -749,7 +1017,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             std::size_t h = static_cast<std::size_t>(k.x * 73856093LL) ^
                             static_cast<std::size_t>(k.y * 19349663LL) ^
                             static_cast<std::size_t>(k.z * 83492791LL);
-            h ^= std::hash<std::string>{}(k.island_id) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= (static_cast<std::size_t>(k.island_idx) * 2654435761ULL) ^ (static_cast<std::size_t>(k.side) * 1099511628211ULL);
             return h;
         }
     };
@@ -758,148 +1026,336 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         glm::dvec3 norm_sum{0.0};
         glm::vec3 col_sum{0.0f};
         float weight_sum = 0.0f;
+        float zncc_w_sum = 0.0f;
         int count = 0;
+        int max_consistent = 0;
         SemanticClass sem_cls = SemanticClass::Static;
         std::string instance_id;
     };
 
-    std::unordered_map<VoxelKey, VoxelAccum, VoxelKeyHash> voxels;
-    voxels.reserve(std::min<std::size_t>(opts.max_output_points * 2, 300000));
+    using VoxelMap = std::unordered_map<VoxelKey, VoxelAccum, VoxelKeyHash>;
+    const int fuse_threads = choose_threads(opts.max_threads, views.size());
+    std::vector<VoxelMap> thread_voxels(static_cast<std::size_t>(fuse_threads));
+    std::atomic<std::size_t> next_view{0};
 
-    const int border = patch_rad + 1;
-    for (std::size_t vi = 0; vi < views.size(); ++vi) {
-        if (is_cancelled(cancel_flag)) {
-            res.cancelled = true;
-            res.summary = "MVS denso cancelado durante la fusion.";
-            return res;
-        }
-        const MvsView& ref = views[vi];
-        if (ref.src_views.empty()) continue;
-        const int req_views = std::min(std::max(1, opts.min_consistent_views), static_cast<int>(ref.src_views.size()));
-        const glm::dmat3 R_ref_T = glm::transpose(ref.ext.R);
+    auto fuse_worker = [&](int tid) {
+        VoxelMap& local_map = thread_voxels[static_cast<std::size_t>(tid)];
+        local_map.reserve(std::min<std::size_t>(opts.max_output_points, 120000));
 
-        for (int y = border; y < ref.h - border; ++y) {
-            for (int x = border; x < ref.w - border; ++x) {
-                const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
-                if (!ref.valid_mask[idx]) continue;
+        while (!is_cancelled(cancel_flag)) {
+            const std::size_t vi = next_view.fetch_add(1, std::memory_order_relaxed);
+            if (vi >= views.size()) break;
 
-                const SemanticClass cls = ref.sem_map[idx];
-                const double min_sc = (cls == SemanticClass::Reflective) ? std::max(0.62, opts.min_zncc) : opts.min_zncc;
-                const float sc = ref.score[idx];
-                if (sc < static_cast<float>(min_sc)) continue;
+            const MvsView& ref = views[vi];
+            const auto& check_views = ref.fusion_views.empty() ? ref.src_views : ref.fusion_views;
+            if (check_views.empty()) continue;
 
-                const float d = ref.depth[idx];
-                if (d < ref.d_min || d > ref.d_max) continue;
+            const int p_stride = (std::max(ref.w, ref.h) >= 480 && patch_rad >= 2) ? 2 : 1;
+            const int border = patch_rad * p_stride + 1;
+            const int req_views = std::min(std::max(1, opts.min_consistent_views), static_cast<int>(check_views.size()));
+            const glm::dmat3 R_ref_T = glm::transpose(ref.ext.R);
+            const std::uint32_t isl_idx = view_island_idx[vi];
 
-                const glm::dvec2 nrm = ref.K.pixel_to_norm({static_cast<double>(x), static_cast<double>(y)});
-                const glm::dvec3 Xc(static_cast<double>(d) * nrm.x, static_cast<double>(d) * nrm.y, -static_cast<double>(d));
-                const glm::dvec3 Xw = ref.ext.cam_to_world(Xc);
-                const glm::dvec3 Nw = glm::normalize(R_ref_T * glm::dvec3(ref.normal[idx]));
+            for (int y = border; y < ref.h - border; ++y) {
+                for (int x = border; x < ref.w - border; ++x) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
+                    if (!ref.valid_mask[idx]) continue;
 
-                int consistent = 0;
-                for (std::size_t si : ref.src_views) {
-                    const MvsView& sv = views[si];
-                    const glm::dvec3 Xs = sv.ext.world_to_cam(Xw);
-                    if (Xs.z >= -1e-4) continue;
-                    const glm::dvec2 ps = sv.K.project_cam(Xs);
-                    const int sx = static_cast<int>(std::round(ps.x));
-                    const int sy = static_cast<int>(std::round(ps.y));
-                    if (sx < border || sx >= sv.w - border || sy < border || sy >= sv.h - border) continue;
-                    const std::size_t sidx = static_cast<std::size_t>(sy) * sv.w + sx;
-                    if (!sv.valid_mask[sidx] || sv.score[sidx] < static_cast<float>(opts.min_zncc * 0.85)) continue;
+                    const SemanticClass cls = ref.sem_map[idx];
+                    const double min_sc = (cls == SemanticClass::Reflective) ? std::max(0.62, opts.min_zncc) : opts.min_zncc;
+                    const float sc = ref.score[idx];
+                    if (sc < static_cast<float>(min_sc)) continue;
 
-                    const double d_exp = -Xs.z;
-                    const double d_src = static_cast<double>(sv.depth[sidx]);
-                    if (std::abs(d_src - d_exp) > opts.depth_consistency_rel * d_exp) continue;
+                    const float d = ref.depth[idx];
+                    if (d < ref.d_min || d > ref.d_max) continue;
 
-                    // Forward-backward reprojection check from source depth back into ref
-                    const glm::dvec2 snrm = sv.K.pixel_to_norm({static_cast<double>(sx), static_cast<double>(sy)});
-                    const glm::dvec3 Xw_s = sv.ext.cam_to_world({d_src * snrm.x, d_src * snrm.y, -d_src});
-                    const double back_err = reprojection_error_px(ref.ext, ref.K, Xw_s, {static_cast<double>(x), static_cast<double>(y)});
-                    if (back_err <= opts.reproj_consistency_px) {
-                        ++consistent;
+                    const glm::dvec2 px_ref(static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5);
+                    const glm::dvec2 nrm = ref.K.pixel_to_norm(px_ref);
+                    const glm::dvec3 Xc(static_cast<double>(d) * nrm.x, static_cast<double>(d) * nrm.y, -static_cast<double>(d));
+                    const glm::dvec3 Xw = ref.ext.cam_to_world(Xc);
+                    const glm::dvec3 Nw = glm::normalize(R_ref_T * glm::dvec3(ref.normal[idx]));
+                    const glm::dvec3 to_cam = glm::normalize(ref.center - Xw);
+                    const double view_dot = glm::dot(Nw, to_cam);
+                    if (view_dot <= 0.12) continue;
+
+                    int consistent = 0;
+                    glm::dvec3 Xw_acc = Xw;
+                    glm::dvec3 Nw_acc = Nw;
+
+                    for (std::size_t si : check_views) {
+                        const MvsView& sv = views[si];
+                        const glm::dvec3 Xs = sv.ext.world_to_cam(Xw);
+                        if (Xs.z >= -1e-4) continue;
+                        const glm::dvec2 ps = sv.K.project_cam(Xs);
+                        const int sx = static_cast<int>(std::floor(ps.x));
+                        const int sy = static_cast<int>(std::floor(ps.y));
+                        if (sx < 2 || sx >= sv.w - 2 || sy < 2 || sy >= sv.h - 2) continue;
+                        const std::size_t sidx = static_cast<std::size_t>(sy) * sv.w + sx;
+                        if (!sv.valid_mask[sidx] || sv.score[sidx] < static_cast<float>(opts.min_zncc * 0.82)) continue;
+
+                        const glm::dvec3 Nw_s = glm::normalize(glm::transpose(sv.ext.R) * glm::dvec3(sv.normal[sidx]));
+                        if (glm::dot(Nw, Nw_s) < 0.45) continue;
+
+                        // Plane-interpolate d_src onto exact continuous subpixel ps to remove integer-rounding error!
+                        const double d_src0 = static_cast<double>(sv.depth[sidx]);
+                        const glm::dvec2 snrm0 = sv.K.pixel_to_norm({static_cast<double>(sx) + 0.5, static_cast<double>(sy) + 0.5});
+                        const glm::dvec2 snrm = sv.K.pixel_to_norm(ps);
+                        const glm::dvec3 ns_cam(sv.normal[sidx]);
+                        const double p_num = d_src0 * (ns_cam.x * snrm0.x + ns_cam.y * snrm0.y - ns_cam.z);
+                        const double p_den = ns_cam.x * snrm.x + ns_cam.y * snrm.y - ns_cam.z;
+                        const double d_src = (p_den < -1e-4)
+                            ? std::clamp(p_num / p_den, static_cast<double>(sv.d_min), static_cast<double>(sv.d_max))
+                            : d_src0;
+
+                        const double d_exp = -Xs.z;
+                        if (std::abs(d_src - d_exp) > opts.depth_consistency_rel * d_exp) continue;
+
+                        const glm::dvec3 Xw_s = sv.ext.cam_to_world({d_src * snrm.x, d_src * snrm.y, -d_src});
+                        const double back_err = reprojection_error_px(ref.ext, ref.K, Xw_s, px_ref);
+                        if (back_err <= opts.reproj_consistency_px) {
+                            ++consistent;
+                            Xw_acc += Xw_s;
+                            Nw_acc += Nw_s;
+                        }
                     }
-                }
 
-                if (consistent < req_views) continue;
+                    if (consistent < req_views) continue;
 
-                const VoxelKey key{
-                    static_cast<std::int64_t>(std::floor(Xw.x * inv_voxel)),
-                    static_cast<std::int64_t>(std::floor(Xw.y * inv_voxel)),
-                    static_cast<std::int64_t>(std::floor(Xw.z * inv_voxel)),
-                    ref.island_id
-                };
-                auto& acc = voxels[key];
-                const glm::dvec3 to_cam = glm::normalize(ref.center - Xw);
-                const float view_cos = static_cast<float>(std::clamp(glm::dot(Nw, to_cam), 0.25, 1.0));
-                float w = sc * (1.0f + 0.25f * static_cast<float>(consistent)) * ref.sharpness_weight * view_cos;
-                // Reflection compensation: suppress bright specular glare outliers on Reflective pixels
-                if (cls == SemanticClass::Reflective && acc.weight_sum > 1e-4f) {
-                    const glm::vec3 cur_rgb = acc.col_sum / acc.weight_sum;
-                    const float cur_lum = 0.299f * cur_rgb.r + 0.587f * cur_rgb.g + 0.114f * cur_rgb.b;
-                    const float new_lum = 0.299f * ref.rgb[idx].r + 0.587f * ref.rgb[idx].g + 0.114f * ref.rgb[idx].b;
-                    if (new_lum > cur_lum + 0.15f) w *= 0.30f;
-                }
-                acc.pos_sum += Xw * static_cast<double>(w);
-                acc.norm_sum += Nw * static_cast<double>(w);
-                acc.col_sum += ref.rgb[idx] * w;
-                acc.weight_sum += w;
-                acc.count += 1;
-                if (acc.count == 1 || !ref.inst_palette[ref.inst_map[idx]].empty()) {
-                    acc.sem_cls = cls;
-                    if (ref.inst_map[idx] != 0) {
-                        acc.instance_id = ref.inst_palette[ref.inst_map[idx]];
-                        acc.sem_cls = SemanticClass::Identified;
+                    const double inv_obs = 1.0 / static_cast<double>(consistent + 1);
+                    const glm::dvec3 X_fused = Xw_acc * inv_obs;
+                    const glm::dvec3 N_fused = glm::normalize(Nw_acc);
+
+                    VoxelKey key{
+                        static_cast<std::int64_t>(std::floor(X_fused.x * inv_voxel)),
+                        static_cast<std::int64_t>(std::floor(X_fused.y * inv_voxel)),
+                        static_cast<std::int64_t>(std::floor(X_fused.z * inv_voxel)),
+                        isl_idx,
+                        0
+                    };
+                    // Protect opposing sides of thin structures from cancelling normals in the same voxel!
+                    auto it_exist = local_map.find(key);
+                    if (it_exist != local_map.end() && it_exist->second.count > 0 &&
+                        glm::dot(N_fused, it_exist->second.norm_sum) < 0.0) {
+                        key.side = 1;
+                    }
+                    auto& acc = local_map[key];
+
+                    const float view_cos = static_cast<float>(std::clamp(view_dot, 0.20, 1.0));
+                    float w = sc * (1.0f + 0.25f * static_cast<float>(consistent)) * ref.sharpness_weight * view_cos;
+                    if (cls == SemanticClass::Reflective && acc.weight_sum > 1e-4f) {
+                        const glm::vec3 cur_rgb = acc.col_sum / acc.weight_sum;
+                        const float cur_lum = 0.299f * cur_rgb.r + 0.587f * cur_rgb.g + 0.114f * cur_rgb.b;
+                        const float new_lum = 0.299f * ref.rgb[idx].r + 0.587f * ref.rgb[idx].g + 0.114f * ref.rgb[idx].b;
+                        if (new_lum > cur_lum + 0.15f) w *= 0.30f;
+                    }
+                    acc.pos_sum += X_fused * static_cast<double>(w);
+                    acc.norm_sum += N_fused * static_cast<double>(w);
+                    acc.col_sum += ref.rgb[idx] * w;
+                    acc.weight_sum += w;
+                    acc.zncc_w_sum += sc * w;
+                    acc.count += 1;
+                    acc.max_consistent = std::max(acc.max_consistent, consistent);
+                    if (acc.count == 1 || !ref.inst_palette[ref.inst_map[idx]].empty()) {
+                        acc.sem_cls = cls;
+                        if (ref.inst_map[idx] != 0) {
+                            acc.instance_id = ref.inst_palette[ref.inst_map[idx]];
+                            acc.sem_cls = SemanticClass::Identified;
+                        }
                     }
                 }
             }
         }
+    };
+
+    if (fuse_threads <= 1) {
+        fuse_worker(0);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<std::size_t>(fuse_threads));
+        for (int t = 0; t < fuse_threads; ++t) workers.emplace_back(fuse_worker, t);
+        for (auto& w : workers) if (w.joinable()) w.join();
     }
 
-    // Collect fused dense points (require count >= 2 when many views exist to kill isolated stray specks)
-    const int min_voxel_hits = (views.size() >= 6) ? 2 : 1;
-    std::vector<EnvironmentPoint> out_pts;
-    out_pts.reserve(std::min(voxels.size(), opts.max_output_points));
-    for (const auto& [k, acc] : voxels) {
-        if (acc.count < min_voxel_hits || acc.weight_sum <= 1e-6f) continue;
-        EnvironmentPoint ep;
-        ep.position = acc.pos_sum / static_cast<double>(acc.weight_sum);
-        const double nlen = glm::length(acc.norm_sum);
-        ep.normal = (nlen > 1e-6) ? glm::vec3(acc.norm_sum / nlen) : glm::vec3(0.0f, 1.0f, 0.0f);
-        ep.has_normal = true;
-        ep.color = glm::clamp(acc.col_sum / acc.weight_sum, glm::vec3(0.0f), glm::vec3(1.0f));
-        ep.semantic_class = acc.sem_cls;
-        ep.instance_id = acc.instance_id;
-        ep.confidence = std::clamp(static_cast<float>(acc.count) / 6.0f, 0.35f, 1.0f);
-        ep.source_group_id = group.id;
-        ep.island_id = k.island_id;
-        out_pts.push_back(std::move(ep));
+    if (is_cancelled(cancel_flag)) {
+        res.cancelled = true;
+        res.summary = "MVS denso cancelado durante la fusion.";
+        return res;
     }
 
-    // If too few points passed count >= 2, retry with count >= 1
-    if (out_pts.size() < 200 && min_voxel_hits > 1) {
-        out_pts.clear();
-        for (const auto& [k, acc] : voxels) {
+    // Merge thread-local voxel maps into master map
+    VoxelMap voxels = std::move(thread_voxels[0]);
+    for (std::size_t t = 1; t < thread_voxels.size(); ++t) {
+        for (auto& [k_raw, src_acc] : thread_voxels[t]) {
+            VoxelKey k = k_raw;
+            auto it = voxels.find(k);
+            if (it != voxels.end() && glm::dot(src_acc.norm_sum, it->second.norm_sum) < 0.0) {
+                k.side = (k.side == 0) ? 1 : 0;
+                it = voxels.find(k);
+            }
+            if (it == voxels.end()) {
+                voxels.emplace(k, std::move(src_acc));
+            } else {
+                auto& dst = it->second;
+                dst.pos_sum += src_acc.pos_sum;
+                dst.norm_sum += src_acc.norm_sum;
+                dst.col_sum += src_acc.col_sum;
+                dst.weight_sum += src_acc.weight_sum;
+                dst.zncc_w_sum += src_acc.zncc_w_sum;
+                dst.count += src_acc.count;
+                dst.max_consistent = std::max(dst.max_consistent, src_acc.max_consistent);
+                if (!src_acc.instance_id.empty()) {
+                    dst.instance_id = src_acc.instance_id;
+                    dst.sem_cls = SemanticClass::Identified;
+                }
+            }
+        }
+        thread_voxels[t].clear();
+    }
+
+    // Collect fused voxel entries.
+    // Note: points that already passed multi-view geometric verification (max_consistent >= 2, i.e. 3+ agreeing cameras)
+    // are valid even with count == 1 at fine 4mm voxels (fixes missing outer borders & distant walls!).
+    struct FusedEntry {
+        glm::dvec3 pos_sum{0.0};
+        glm::dvec3 norm_sum{0.0};
+        glm::vec3 col_sum{0.0f};
+        float weight_sum = 0.0f;
+        float zncc_w_sum = 0.0f;
+        int count = 0;
+        std::uint32_t island_idx = 0;
+        SemanticClass sem_cls = SemanticClass::Static;
+        std::string instance_id;
+    };
+
+    const bool require_multi_hit_when_1view = (views.size() >= 6);
+    std::vector<FusedEntry> fused;
+    fused.reserve(voxels.size());
+    for (auto& [k, acc] : voxels) {
+        if (acc.weight_sum <= 1e-6f) continue;
+        if (require_multi_hit_when_1view && acc.max_consistent < 2 && acc.count < 2) continue;
+        fused.push_back({acc.pos_sum, acc.norm_sum, acc.col_sum, acc.weight_sum, acc.zncc_w_sum,
+                         acc.count, k.island_idx, acc.sem_cls, std::move(acc.instance_id)});
+    }
+    if (fused.size() < 200) {
+        fused.clear();
+        for (auto& [k, acc] : voxels) {
             if (acc.weight_sum <= 1e-6f) continue;
-            EnvironmentPoint ep;
-            ep.position = acc.pos_sum / static_cast<double>(acc.weight_sum);
-            const double nlen = glm::length(acc.norm_sum);
-            ep.normal = (nlen > 1e-6) ? glm::vec3(acc.norm_sum / nlen) : glm::vec3(0.0f, 1.0f, 0.0f);
-            ep.has_normal = true;
-            ep.color = glm::clamp(acc.col_sum / acc.weight_sum, glm::vec3(0.0f), glm::vec3(1.0f));
-            ep.semantic_class = acc.sem_cls;
-            ep.instance_id = acc.instance_id;
-            ep.confidence = std::clamp(static_cast<float>(acc.count) / 4.0f, 0.30f, 1.0f);
-            ep.source_group_id = group.id;
-            ep.island_id = k.island_id;
-            out_pts.push_back(std::move(ep));
+            fused.push_back({acc.pos_sum, acc.norm_sum, acc.col_sum, acc.weight_sum, acc.zncc_w_sum,
+                             acc.count, k.island_idx, acc.sem_cls, acc.instance_id});
+        }
+    }
+    voxels.clear();
+
+    // Iterative Spatial Uniform Voxel Coarsening (surface-area law):
+    // Guarantees 100% uniform scene coverage across center, floor, walls & borders instead of dropping outer views!
+    double effective_voxel_size = voxel_size;
+    for (int pass = 0; pass < 3 && fused.size() > opts.max_output_points; ++pass) {
+        const double ratio = static_cast<double>(fused.size()) / static_cast<double>(std::max<std::size_t>(1, opts.max_output_points));
+        effective_voxel_size *= std::max(1.12, std::sqrt(ratio) * 1.05);
+        const double inv_cv = 1.0 / effective_voxel_size;
+
+        VoxelMap coarse;
+        coarse.reserve(opts.max_output_points + opts.max_output_points / 4);
+        for (auto& fe : fused) {
+            const glm::dvec3 c = fe.pos_sum / static_cast<double>(fe.weight_sum);
+            VoxelKey key{
+                static_cast<std::int64_t>(std::floor(c.x * inv_cv)),
+                static_cast<std::int64_t>(std::floor(c.y * inv_cv)),
+                static_cast<std::int64_t>(std::floor(c.z * inv_cv)),
+                fe.island_idx,
+                0
+            };
+            auto it = coarse.find(key);
+            if (it != coarse.end() && glm::dot(fe.norm_sum, it->second.norm_sum) < 0.0) {
+                key.side = 1;
+                it = coarse.find(key);
+            }
+            if (it == coarse.end()) {
+                VoxelAccum acc;
+                acc.pos_sum = fe.pos_sum;
+                acc.norm_sum = fe.norm_sum;
+                acc.col_sum = fe.col_sum;
+                acc.weight_sum = fe.weight_sum;
+                acc.zncc_w_sum = fe.zncc_w_sum;
+                acc.count = fe.count;
+                acc.sem_cls = fe.sem_cls;
+                acc.instance_id = std::move(fe.instance_id);
+                coarse.emplace(key, std::move(acc));
+            } else {
+                auto& dst = it->second;
+                dst.pos_sum += fe.pos_sum;
+                dst.norm_sum += fe.norm_sum;
+                dst.col_sum += fe.col_sum;
+                dst.weight_sum += fe.weight_sum;
+                dst.zncc_w_sum += fe.zncc_w_sum;
+                dst.count += fe.count;
+                if (!fe.instance_id.empty()) {
+                    dst.instance_id = std::move(fe.instance_id);
+                    dst.sem_cls = SemanticClass::Identified;
+                }
+            }
+        }
+        fused.clear();
+        fused.reserve(coarse.size());
+        for (auto& [k, acc] : coarse) {
+            fused.push_back({acc.pos_sum, acc.norm_sum, acc.col_sum, acc.weight_sum, acc.zncc_w_sum,
+                             acc.count, k.island_idx, acc.sem_cls, std::move(acc.instance_id)});
         }
     }
 
-    if (out_pts.size() > opts.max_output_points) {
-        std::nth_element(out_pts.begin(), out_pts.begin() + static_cast<std::ptrdiff_t>(opts.max_output_points), out_pts.end(),
-                         [](const EnvironmentPoint& a, const EnvironmentPoint& b) { return a.confidence > b.confidence; });
-        out_pts.resize(opts.max_output_points);
+    // Exact budget tie-breaker: spatially uniform 3D Morton-ordered stride keeps even coverage across the entire scene!
+    if (fused.size() > opts.max_output_points && opts.max_output_points > 0) {
+        glm::dvec3 bmin(1e30), bmax(-1e30);
+        for (const auto& fe : fused) {
+            const glm::dvec3 p = fe.pos_sum / static_cast<double>(fe.weight_sum);
+            bmin = glm::min(bmin, p);
+            bmax = glm::max(bmax, p);
+        }
+        const glm::dvec3 ext = glm::max(bmax - bmin, glm::dvec3(1e-6));
+        struct MortonItem {
+            std::uint32_t island_idx;
+            std::uint64_t code;
+            std::size_t idx;
+        };
+        std::vector<MortonItem> order;
+        order.reserve(fused.size());
+        for (std::size_t i = 0; i < fused.size(); ++i) {
+            const glm::dvec3 p = fused[i].pos_sum / static_cast<double>(fused[i].weight_sum);
+            const auto qx = static_cast<std::uint32_t>(std::clamp((p.x - bmin.x) / ext.x, 0.0, 1.0) * 2097151.0);
+            const auto qy = static_cast<std::uint32_t>(std::clamp((p.y - bmin.y) / ext.y, 0.0, 1.0) * 2097151.0);
+            const auto qz = static_cast<std::uint32_t>(std::clamp((p.z - bmin.z) / ext.z, 0.0, 1.0) * 2097151.0);
+            order.push_back({fused[i].island_idx, morton3d(qx, qy, qz), i});
+        }
+        std::sort(order.begin(), order.end(), [](const MortonItem& a, const MortonItem& b) {
+            return (a.island_idx != b.island_idx) ? (a.island_idx < b.island_idx) : (a.code < b.code);
+        });
+        std::vector<FusedEntry> strided;
+        strided.reserve(opts.max_output_points);
+        const std::size_t N_tot = order.size();
+        const std::size_t M_cap = opts.max_output_points;
+        for (std::size_t k = 0; k < M_cap; ++k) {
+            const std::size_t pick = (k * N_tot) / M_cap;
+            strided.push_back(std::move(fused[order[pick].idx]));
+        }
+        fused.swap(strided);
+    }
+
+    std::vector<EnvironmentPoint> out_pts;
+    out_pts.reserve(fused.size());
+    for (auto& fe : fused) {
+        EnvironmentPoint ep;
+        ep.position = fe.pos_sum / static_cast<double>(fe.weight_sum);
+        const double nlen = glm::length(fe.norm_sum);
+        ep.normal = (nlen > 1e-6) ? glm::vec3(fe.norm_sum / nlen) : glm::vec3(0.0f, 1.0f, 0.0f);
+        ep.has_normal = true;
+        ep.color = glm::clamp(fe.col_sum / fe.weight_sum, glm::vec3(0.0f), glm::vec3(1.0f));
+        ep.semantic_class = fe.sem_cls;
+        ep.instance_id = std::move(fe.instance_id);
+        const float mean_zncc = std::clamp(fe.zncc_w_sum / fe.weight_sum, 0.0f, 1.0f);
+        ep.confidence = std::clamp(mean_zncc * (0.65f + 0.35f * std::min(1.0f, static_cast<float>(fe.count) / 4.0f)), 0.30f, 1.0f);
+        ep.source_group_id = group.id;
+        ep.island_id = island_names[fe.island_idx];
+        out_pts.push_back(std::move(ep));
     }
 
     res.dense_points = std::move(out_pts);
@@ -912,7 +1368,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         char buf[256];
         std::snprintf(buf, sizeof(buf),
                       "MVS denso completado: %zu puntos 3D orientados con color desde %zu vistas (voxel %.3fm, %.1fs)",
-                      res.dense_points.size(), res.views_processed, voxel_size, res.elapsed_seconds);
+                      res.dense_points.size(), res.views_processed, effective_voxel_size, res.elapsed_seconds);
         res.summary = buf;
         res.logs.push_back(res.summary);
     }

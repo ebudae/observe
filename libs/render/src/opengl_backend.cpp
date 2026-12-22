@@ -367,7 +367,9 @@ void OpenGLRenderBackend::draw_mesh_colored(const std::vector<glm::vec3>& vertic
     }
 
     const std::size_t nv = vertices.size();
-    const glm::mat3 normal_mat = glm::mat3(world_transform);
+    const glm::mat3 m3(world_transform);
+    const float det = glm::determinant(m3);
+    const glm::mat3 normal_mat = (std::abs(det) > 1e-8f) ? glm::transpose(glm::inverse(m3)) : m3;
     const glm::vec3 key_dir = glm::normalize(glm::vec3(0.42f, 0.82f, 0.38f));
     const glm::vec3 fill_dir = glm::normalize(glm::vec3(-0.65f, 0.40f, -0.64f));
 
@@ -395,16 +397,18 @@ void OpenGLRenderBackend::draw_mesh_colored(const std::vector<glm::vec3>& vertic
         n_ptr = &smooth_n;
     }
 
-    // Soft Gouraud studio shading: preserves photorealistic photo albedo without harsh dark origami facets
+    // Studio Gouraud shading: clear 3D curvature & depth cues while preserving authentic photo colors
     std::vector<glm::vec4> shaded_rgba(nv);
     for (std::size_t i = 0; i < nv; ++i) {
         glm::vec3 wn = normal_mat * (*n_ptr)[i];
         const float wl = glm::length(wn);
         wn = (wl > 1e-6f) ? (wn / wl) : glm::vec3(0.0f, 1.0f, 0.0f);
-        const float key = std::abs(glm::dot(wn, key_dir));
-        const float fill = std::abs(glm::dot(wn, fill_dir));
+        const float kd = glm::dot(wn, key_dir);
+        const float fd = glm::dot(wn, fill_dir);
+        const float key = std::max(0.0f, kd) + 0.18f * std::max(0.0f, -kd);
+        const float fill = std::max(0.0f, fd) + 0.12f * std::max(0.0f, -fd);
         const float hemi = 0.5f + 0.5f * wn.y;
-        const float shade = 0.72f + 0.16f * key + 0.06f * fill + 0.08f * hemi;
+        const float shade = std::clamp(0.46f + 0.42f * key + 0.14f * fill + 0.12f * hemi, 0.42f, 1.08f);
         const glm::vec3 c = glm::clamp(colors[i] * shade, glm::vec3(0.0f), glm::vec3(1.0f));
         shaded_rgba[i] = glm::vec4(c, alpha);
     }
@@ -414,6 +418,8 @@ void OpenGLRenderBackend::draw_mesh_colored(const std::vector<glm::vec3>& vertic
         glDepthMask(GL_FALSE);
     }
 
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.0f, 1.0f);
     glPushMatrix();
     glMultMatrixf(glm::value_ptr(world_transform));
     glEnableClientState(GL_VERTEX_ARRAY);
@@ -426,6 +432,7 @@ void OpenGLRenderBackend::draw_mesh_colored(const std::vector<glm::vec3>& vertic
     glDisableClientState(GL_COLOR_ARRAY);
     glDisableClientState(GL_VERTEX_ARRAY);
     glPopMatrix();
+    glDisable(GL_POLYGON_OFFSET_FILL);
 
     if (translucent) {
         glDepthMask(GL_TRUE);

@@ -119,30 +119,64 @@ std::vector<float> downsample_half(const std::vector<float>& src, int sw, int sh
     return dst;
 }
 
-std::vector<float> downsample_bilinear_gray(const std::vector<float>& src, int sw, int sh, int dw, int dh) {
+// Anti-aliased area/box downsampling for shrinking high-res phone images without Moire aliasing
+std::vector<float> downsample_area_gray(const std::vector<float>& src, int sw, int sh, int dw, int dh) {
     std::vector<float> dst(static_cast<std::size_t>(dw) * dh, 0.0f);
     const float sx_ratio = static_cast<float>(sw) / static_cast<float>(dw);
     const float sy_ratio = static_cast<float>(sh) / static_cast<float>(dh);
 
+    if (sx_ratio <= 1.25f && sy_ratio <= 1.25f) {
+        for (int y = 0; y < dh; ++y) {
+            const float fy = (static_cast<float>(y) + 0.5f) * sy_ratio - 0.5f;
+            const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
+            const int y1 = std::min(y0 + 1, sh - 1);
+            const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+
+            for (int x = 0; x < dw; ++x) {
+                const float fx = (static_cast<float>(x) + 0.5f) * sx_ratio - 0.5f;
+                const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
+                const int x1 = std::min(x0 + 1, sw - 1);
+                const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+
+                const float v00 = src[static_cast<std::size_t>(y0) * sw + x0];
+                const float v10 = src[static_cast<std::size_t>(y0) * sw + x1];
+                const float v01 = src[static_cast<std::size_t>(y1) * sw + x0];
+                const float v11 = src[static_cast<std::size_t>(y1) * sw + x1];
+                const float top = v00 + (v10 - v00) * tx;
+                const float bot = v01 + (v11 - v01) * tx;
+                dst[static_cast<std::size_t>(y) * dw + x] = top + (bot - top) * ty;
+            }
+        }
+        return dst;
+    }
+
     for (int y = 0; y < dh; ++y) {
-        const float fy = (static_cast<float>(y) + 0.5f) * sy_ratio - 0.5f;
-        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
-        const int y1 = std::min(y0 + 1, sh - 1);
-        const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+        const float y0_f = static_cast<float>(y) * sy_ratio;
+        const float y1_f = static_cast<float>(y + 1) * sy_ratio;
+        const int iy0 = std::clamp(static_cast<int>(std::floor(y0_f)), 0, sh - 1);
+        const int iy1 = std::clamp(static_cast<int>(std::ceil(y1_f)) - 1, iy0, sh - 1);
 
         for (int x = 0; x < dw; ++x) {
-            const float fx = (static_cast<float>(x) + 0.5f) * sx_ratio - 0.5f;
-            const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
-            const int x1 = std::min(x0 + 1, sw - 1);
-            const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+            const float x0_f = static_cast<float>(x) * sx_ratio;
+            const float x1_f = static_cast<float>(x + 1) * sx_ratio;
+            const int ix0 = std::clamp(static_cast<int>(std::floor(x0_f)), 0, sw - 1);
+            const int ix1 = std::clamp(static_cast<int>(std::ceil(x1_f)) - 1, ix0, sw - 1);
 
-            const float v00 = src[static_cast<std::size_t>(y0) * sw + x0];
-            const float v10 = src[static_cast<std::size_t>(y0) * sw + x1];
-            const float v01 = src[static_cast<std::size_t>(y1) * sw + x0];
-            const float v11 = src[static_cast<std::size_t>(y1) * sw + x1];
-            const float top = v00 + (v10 - v00) * tx;
-            const float bot = v01 + (v11 - v01) * tx;
-            dst[static_cast<std::size_t>(y) * dw + x] = top + (bot - top) * ty;
+            float sum = 0.0f;
+            float wsum = 0.0f;
+            for (int sy = iy0; sy <= iy1; ++sy) {
+                const float wy = std::min(y1_f, static_cast<float>(sy + 1)) - std::max(y0_f, static_cast<float>(sy));
+                if (wy <= 0.0f) continue;
+                const std::size_t row = static_cast<std::size_t>(sy) * sw;
+                for (int sx = ix0; sx <= ix1; ++sx) {
+                    const float wx = std::min(x1_f, static_cast<float>(sx + 1)) - std::max(x0_f, static_cast<float>(sx));
+                    if (wx <= 0.0f) continue;
+                    const float w = wx * wy;
+                    sum += src[row + static_cast<std::size_t>(sx)] * w;
+                    wsum += w;
+                }
+            }
+            dst[static_cast<std::size_t>(y) * dw + x] = (wsum > 1e-6f) ? (sum / wsum) : 0.0f;
         }
     }
     return dst;
@@ -250,7 +284,7 @@ std::array<std::uint8_t, 128> build_rootsift_descriptor(
     const float ca = std::cos(-angle);
     const float sa = std::sin(-angle);
     const float hist_width = 3.0f * sigma_oct;
-    const int rad = std::clamp(static_cast<int>(std::round(hist_width * 1.41421356f * 2.5f)), 4, 24);
+    const int rad = std::clamp(static_cast<int>(std::round(hist_width * 1.41421356f * 2.5f)), 4, 40);
     const int ix0 = static_cast<int>(std::round(x));
     const int iy0 = static_cast<int>(std::round(y));
 
@@ -385,7 +419,7 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
         const float sc = static_cast<float>(opts.max_image_dim) / static_cast<float>(std::max(img_w, img_h));
         base_w = std::max(32, static_cast<int>(std::round(img_w * sc)));
         base_h = std::max(32, static_cast<int>(std::round(img_h * sc)));
-        base_gray = downsample_bilinear_gray(full_gray, img_w, img_h, base_w, base_h);
+        base_gray = downsample_area_gray(full_gray, img_w, img_h, base_w, base_h);
     } else {
         base_gray = std::move(full_gray);
     }
@@ -544,8 +578,10 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
             }
 
             for (const auto& e : cell) {
-                const float u = (e.x + 0.5f) / static_cast<float>(ow);
-                const float v = (e.y + 0.5f) / static_cast<float>(oh);
+                // Exact subsampled octave-to-base coordinate mapping: downsample_half samples src[2*y, 2*x],
+                // so octave pixel e sits at base_gray coordinate (e.x * oct_scale, e.y * oct_scale) with pixel center +0.5!
+                const float u = (e.x * oct_scale + 0.5f) / static_cast<float>(base_w);
+                const float v = (e.y * oct_scale + 0.5f) / static_cast<float>(base_h);
                 if (u <= 0.0f || u >= 1.0f || v <= 0.0f || v >= 1.0f) continue;
 
                 // Rule R-05: Query semantic mask & discard excluded classes right at extraction!
@@ -772,15 +808,21 @@ std::vector<FeatureMatch> match_image_features(const ImageFeatures& fa,
     const double ratio_sq = ratio_thresh * ratio_thresh;
     constexpr int kInf = 0x3FFFFFFF;
 
-    // Forward pass A -> B with Lowe's ratio test on 128-D RootSIFT L2^2
+    // Single-pass forward A -> B + simultaneous reverse B -> A nearest-neighbor tracking (~2x faster!)
+    // Also excludes same-location dual-orientation keypoints from acting as d2 in Lowe's ratio test.
     std::vector<int> best_b_for_a(na, -1);
     std::vector<int> best_dist_for_a(na, kInf);
     std::vector<double> best_weight_for_a(na, 1.0);
+    std::vector<int> rev_best_i(nb, -1);
+    std::vector<int> rev_best_dist(nb, kInf);
+    const double dup_radius_px = std::max(4.0, 4.0 * (static_cast<double>(std::max(fb.orig_width, fb.orig_height)) / 1280.0));
+    const double dup_radius_sq = dup_radius_px * dup_radius_px;
 
     for (std::size_t i : idx_a_list) {
         const auto& ka = fa.keypoints[i];
         int d1 = kInf, d2 = kInf;
         int idx1 = -1;
+        glm::dvec2 px1(0.0);
 
         for (std::size_t j : idx_b_list) {
             const auto& kb = fb.keypoints[j];
@@ -788,12 +830,30 @@ std::vector<FeatureMatch> match_image_features(const ImageFeatures& fa,
                 continue;
             }
             const int d = sift_l2_sq_dist(ka.sift_desc, kb.sift_desc);
+            if (d < rev_best_dist[j]) {
+                rev_best_dist[j] = d;
+                rev_best_i[j] = static_cast<int>(i);
+            }
             if (d < d1) {
-                d2 = d1;
+                // Only demote previous best to d2 if it's spatially distinct from the new best
+                if (idx1 >= 0) {
+                    const glm::dvec2 dp = px1 - kb.px;
+                    if (dp.x * dp.x + dp.y * dp.y > dup_radius_sq) {
+                        d2 = d1;
+                    }
+                }
                 d1 = d;
                 idx1 = static_cast<int>(j);
+                px1 = kb.px;
             } else if (d < d2) {
-                d2 = d;
+                if (idx1 >= 0) {
+                    const glm::dvec2 dp = kb.px - px1;
+                    if (dp.x * dp.x + dp.y * dp.y > dup_radius_sq) {
+                        d2 = d;
+                    }
+                } else {
+                    d2 = d;
+                }
             }
         }
 
@@ -819,38 +879,17 @@ std::vector<FeatureMatch> match_image_features(const ImageFeatures& fa,
         }
     }
 
-    // Mutual cross-check B -> A
-    std::vector<int> best_a_for_b(nb, -1);
-    std::vector<int> best_dist_for_b(nb, kInf);
+    // O(N) exact mutual cross-check using rev_best_i computed during Pass 1
+    matches.reserve(std::min(idx_a_list.size(), idx_b_list.size()) / 2);
     for (std::size_t i : idx_a_list) {
         const int j = best_b_for_a[i];
         if (j < 0) continue;
-        if (best_dist_for_a[i] < best_dist_for_b[static_cast<std::size_t>(j)]) {
-            best_dist_for_b[static_cast<std::size_t>(j)] = best_dist_for_a[i];
-            best_a_for_b[static_cast<std::size_t>(j)] = static_cast<int>(i);
-        }
-    }
-
-    matches.reserve(std::min(idx_a_list.size(), idx_b_list.size()) / 2);
-    for (std::size_t j : idx_b_list) {
-        const int i = best_a_for_b[j];
-        if (i < 0) continue;
-        const auto& kb = fb.keypoints[j];
-        const int target_d = best_dist_for_b[j];
-        bool is_best_reverse = true;
-        for (std::size_t ii : idx_a_list) {
-            if (static_cast<int>(ii) == i) continue;
-            if (sift_l2_sq_dist(fa.keypoints[ii].sift_desc, kb.sift_desc) < target_d) {
-                is_best_reverse = false;
-                break;
-            }
-        }
-        if (is_best_reverse) {
+        if (rev_best_i[static_cast<std::size_t>(j)] == static_cast<int>(i)) {
             matches.push_back({
                 static_cast<std::uint32_t>(i),
                 static_cast<std::uint32_t>(j),
-                target_d,
-                best_weight_for_a[static_cast<std::size_t>(i)]
+                best_dist_for_a[i],
+                best_weight_for_a[i]
             });
         }
     }

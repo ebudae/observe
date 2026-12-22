@@ -19,18 +19,18 @@ namespace observe::sfm {
 struct SfmOptions {
     bool additive_only = false;       // Rule R-09: seed from existing computed poses and register new photos
     int max_image_dim = 1280;         // Max working resolution for RootSIFT extraction
-    int max_keypoints = 2000;         // Target multi-octave DoG + RootSIFT keypoints per image
+    int max_keypoints = 3200;         // Target multi-octave DoG + RootSIFT keypoints per image
     int seq_window = 12;              // Sequential neighbor window (both list order and filename order)
     int max_loop_neighbors = 24;      // SimHash coarse visual loop-closure neighbors per image
     int max_islands = 6;              // Max disconnected SfM islands to reconstruct side-by-side
     int min_inliers = 12;             // Minimum verified Essential Matrix inliers per pair
     int min_pnp_inliers = 8;          // Minimum PnP inliers to accept camera registration
-    double reproj_thresh_px = 5.0;    // Geometric inlier reprojection threshold in pixels
+    double reproj_thresh_px = 5.0;    // Geometric inlier reprojection threshold in working pixels
     double min_triangulation_angle_deg = 1.0;
     bool enable_focal_refinement = true;      // Shared CameraProfile focal self-calibration (Rule R-10)
     bool enable_distortion_refinement = true; // Joint radial distortion (k1, k2) self-calibration in BA
     int ba_iterations = 24;                   // Global Bundle Adjustment iterations per island
-    int max_threads = 0;              // 0 = auto-detect (clamped 1..8)
+    int max_threads = 0;              // 0 = auto-detect (clamped 1..16)
 };
 
 struct SfmProgress {

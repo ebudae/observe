@@ -959,7 +959,11 @@ void test_end_to_end_multiview_sfm_and_additive() {
               std::to_string(rec_f) + ", k1=" + std::to_string(rec_k1) + ")");
 
         // Apply calibrated intrinsics (f, k1, k2) and run undistorted Dense MVS on the barrel-distorted images!
+        const double orig_focal_mm = p_dist.camera_profiles[0].focal_mm;
         apply_sfm_result_to_project(p_dist, "grp-dist", dres, false);
+        check(std::abs(p_dist.camera_profiles[0].focal_mm - orig_focal_mm) < 1e-9,
+              "apply_sfm_result_to_project preserves EXIF focal_mm key while updating calibrated focal_length_px");
+
         MvsDenseOptions dmvs_opts;
         dmvs_opts.max_image_dim = 220;
         dmvs_opts.iterations = 3;
@@ -968,6 +972,68 @@ void test_end_to_end_multiview_sfm_and_additive() {
         check(dmvs.success && dmvs.dense_points.size() >= 2000,
               "Undistorted Dense MVS reconstructs clean cloud from barrel-distorted views (pts=" +
               std::to_string(dmvs.dense_points.size()) + ")");
+
+        // Test 4: Spatial Uniform Voxel Coarsening cap regression (must preserve outer scene coverage under tight cap!)
+        auto x_span_of = [](const std::vector<EnvironmentPoint>& pts) {
+            if (pts.empty()) return 0.0;
+            double lo = 1e30, hi = -1e30;
+            for (const auto& p : pts) {
+                lo = std::min(lo, p.position.x);
+                hi = std::max(hi, p.position.x);
+            }
+            return hi - lo;
+        };
+        const double uncapped_x_span = x_span_of(dmvs.dense_points);
+        MvsDenseOptions cap_opts = dmvs_opts;
+        cap_opts.max_output_points = 900;
+        const MvsDenseResult dmvs_cap = MvsDenseEngine::reconstruct_dense_from_rgba(p_dist, "grp-dist", dviews, cap_opts);
+        const double capped_x_span = x_span_of(dmvs_cap.dense_points);
+        check(dmvs_cap.success && dmvs_cap.dense_points.size() <= 900 && dmvs_cap.dense_points.size() >= 450 &&
+              capped_x_span >= uncapped_x_span * 0.85,
+              "Spatial MVS voxel coarsening preserves >= 85% outer spatial span under tight cap (pts=" +
+              std::to_string(dmvs_cap.dense_points.size()) + ", span=" + std::to_string(capped_x_span) +
+              "/" + std::to_string(uncapped_x_span) + ")");
+    }
+
+    // Test 5: Thin double-sided wall & boundary-pinned Taubin smoothing regression (no opposing-normal collapse, no rim shrinkage!)
+    {
+        std::vector<EnvironmentPoint> thin_pts;
+        // Thin 4cm vertical slab (1.2m x 0.8m) with front (+Z, red) and back (-Z, blue) faces
+        for (int iy = 0; iy <= 24; ++iy) {
+            for (int ix = 0; ix <= 36; ++ix) {
+                const double x = -0.6 + ix * (1.2 / 36.0);
+                const double y = 0.0 + iy * (0.8 / 24.0);
+                EnvironmentPoint pf;
+                pf.position = {x, y, +0.02};
+                pf.normal = {0.0f, 0.0f, 1.0f};
+                pf.has_normal = true;
+                pf.color = {0.90f, 0.15f, 0.15f};
+                thin_pts.push_back(pf);
+
+                EnvironmentPoint pb;
+                pb.position = {x, y, -0.02};
+                pb.normal = {0.0f, 0.0f, -1.0f};
+                pb.has_normal = true;
+                pb.color = {0.15f, 0.25f, 0.90f};
+                thin_pts.push_back(pb);
+            }
+        }
+        MeshReconstructOptions mopts;
+        mopts.grid_resolution = 80;
+        mopts.taubin_iterations = 10;
+        mopts.filter_outliers = true;
+        mopts.reestimate_coherent_normals = true;
+        const MeshReconstructResult mres = MeshReconstructor::reconstruct_from_points(
+            thin_pts, {{0.0, 0.4, 2.0}, {0.0, 0.4, -2.0}}, mopts);
+        float min_x = 1e30f, max_x = -1e30f;
+        for (const auto& v : mres.model.preview.vertices) {
+            min_x = std::min(min_x, v.x);
+            max_x = std::max(max_x, v.x);
+        }
+        const float span_x = max_x - min_x;
+        check(mres.success && mres.triangle_count >= 400 && span_x >= 1.10f,
+              "Thin double-sided wall survives PCA/TSDF without normal cancellation or Taubin rim shrinkage (tris=" +
+              std::to_string(mres.triangle_count) + ", span_x=" + std::to_string(span_x) + "/1.20m)");
     }
 }
 
