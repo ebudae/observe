@@ -592,11 +592,16 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
     }
     edge_tris.clear();
 
-    // 3. Majority-vote view-label smoothing merges micro-patches into coherent photographic charts!
-    const int smooth_iters = std::clamp(opts.label_smooth_iters, 0, 5);
-    for (int it = 0; it < smooth_iters; ++it) {
-        std::vector<int> next_v = tri_view;
-        for (std::size_t f = 0; f < nf; ++f) {
+    // 3. Potts-Model Gauss-Seidel MRF view-label smoothing (RealityCapture/OpenMVS style):
+    // Alternates forward/backward sweeps so sharp well-angled views grow into large seamless charts
+    // even when 100+ dense handheld cameras overlap the same surfaces!
+    const std::vector<float> tri_max_score = tri_score;
+    const int potts_iters = (opts.label_smooth_iters <= 0) ? 0 : std::clamp(opts.label_smooth_iters * 3, 4, 8);
+    for (int it = 0; it < potts_iters; ++it) {
+        const float smooth_w = 0.60f + 0.14f * static_cast<float>(it);
+        const bool rev = (it & 1) != 0;
+        for (std::size_t step = 0; step < nf; ++step) {
+            const std::size_t f = rev ? (nf - 1 - step) : step;
             int nbs[3] = {-1, -1, -1};
             int ncnt = 0;
             for (int e = 0; e < 3; ++e) {
@@ -605,24 +610,55 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                     nbs[ncnt++] = tri_view[static_cast<std::size_t>(nb)];
                 }
             }
-            if (ncnt < 2) continue;
-            int cand_v = -1;
-            if (nbs[0] == nbs[1] || (ncnt == 3 && nbs[0] == nbs[2])) cand_v = nbs[0];
-            else if (ncnt == 3 && nbs[1] == nbs[2]) cand_v = nbs[1];
-            if (cand_v >= 0 && cand_v != tri_view[f]) {
-                const float cand_sc = score_tri_view(f, static_cast<std::size_t>(cand_v), false);
-                if (cand_sc > 0.0f && (tri_view[f] < 0 || cand_sc >= tri_score[f] * 0.42f)) {
-                    next_v[f] = cand_v;
-                    tri_score[f] = cand_sc;
+            if (ncnt == 0) continue;
+
+            // Gather unique candidate views (current + edge neighbors, max 4)
+            int cands[4];
+            int n_cands = 0;
+            if (tri_view[f] >= 0) cands[n_cands++] = tri_view[f];
+            for (int j = 0; j < ncnt; ++j) {
+                bool dup = false;
+                for (int k = 0; k < n_cands; ++k) {
+                    if (cands[k] == nbs[j]) { dup = true; break; }
+                }
+                if (!dup) cands[n_cands++] = nbs[j];
+            }
+            if (n_cands <= 1 && tri_view[f] >= 0) continue;
+
+            const float ref_max = std::max(tri_max_score[f], 1e-6f);
+            int best_v = tri_view[f];
+            float best_E = -1.0f;
+            float best_data = tri_score[f];
+
+            for (int k = 0; k < n_cands; ++k) {
+                const int cv = cands[k];
+                int same_nb = 0;
+                for (int j = 0; j < ncnt; ++j) {
+                    if (nbs[j] == cv) ++same_nb;
+                }
+                const float data_sc = (cv == tri_view[f])
+                    ? tri_score[f]
+                    : score_tri_view(f, static_cast<std::size_t>(cv), false);
+                if (data_sc <= 0.0f) continue;
+                if (tri_view[f] >= 0 && cv != tri_view[f] && data_sc < ref_max * 0.30f) continue;
+
+                const float E = data_sc + smooth_w * (static_cast<float>(same_nb) / 3.0f) * ref_max;
+                if (E > best_E) {
+                    best_E = E;
+                    best_v = cv;
+                    best_data = data_sc;
                 }
             }
+            if (best_v >= 0 && best_v != tri_view[f]) {
+                tri_view[f] = best_v;
+                tri_score[f] = best_data;
+            }
         }
-        tri_view.swap(next_v);
     }
 
-    // 3.5. Small-chart absorption: merge isolated tiny same-view islands (< 24 tris) into their
-    // dominant visible neighbor view to cut UV seams and dramatically boost atlas texel density!
-    for (int ap = 0; ap < 2; ++ap) {
+    // 3.5. Small-chart absorption: merge isolated tiny same-view islands (< 64 tris) into their
+    // dominant visible neighbor view to eliminate narrow ribbons and boost atlas texel density!
+    for (int ap = 0; ap < 3; ++ap) {
         std::vector<std::uint8_t> vis_a(nf, 0);
         std::vector<std::size_t> comp;
         std::queue<std::size_t> q;
@@ -645,8 +681,7 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                     }
                 }
             }
-            if (comp.size() >= 24) continue;
-            // Find dominant neighboring view around this tiny chart
+            if (comp.size() >= 64) continue;
             std::unordered_map<int, int> nb_votes;
             for (std::size_t cf : comp) {
                 for (int e = 0; e < 3; ++e) {
@@ -657,17 +692,27 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                     }
                 }
             }
-            int best_nb = -1, best_cnt = 0;
+            if (nb_votes.empty()) continue;
+            // Pick the single dominant neighbor view; only absorb if it cleanly sees >= 60% of the island
+            // (never splits a small chart into multiple smaller fragments!)
+            int best1 = -1, cnt1 = 0;
             for (const auto& [vid, cnt] : nb_votes) {
-                if (cnt > best_cnt) { best_cnt = cnt; best_nb = vid; }
+                if (cnt > cnt1) { best1 = vid; cnt1 = cnt; }
             }
-            if (best_nb < 0) continue;
-            // Absorb every triangle in this tiny chart that is cleanly visible from best_nb
+            if (best1 < 0) continue;
+            std::vector<std::pair<std::size_t, float>> absorbable;
+            absorbable.reserve(comp.size());
             for (std::size_t cf : comp) {
-                const float sc = score_tri_view(cf, static_cast<std::size_t>(best_nb), false);
-                if (sc > 0.0f) {
-                    tri_view[cf] = best_nb;
-                    tri_score[cf] = sc;
+                const float min_req = tri_max_score[cf] * 0.14f;
+                const float sc1 = score_tri_view(cf, static_cast<std::size_t>(best1), false);
+                if (sc1 > 0.0f && sc1 >= min_req) {
+                    absorbable.emplace_back(cf, sc1);
+                }
+            }
+            if (absorbable.size() * 5 >= comp.size() * 3) {
+                for (const auto& [cf, sc1] : absorbable) {
+                    tri_view[cf] = best1;
+                    tri_score[cf] = sc1;
                 }
             }
         }
