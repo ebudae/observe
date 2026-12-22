@@ -378,6 +378,55 @@ void mark_project_saved_baseline(AppState& state) {
     state.saved_state_hash = compute_project_state_hash(state.project);
 }
 
+void apply_loaded_project_view_defaults(AppState& state) {
+    bool has_reconstructed_mesh = false;
+    glm::vec3 bmin(1e9f), bmax(-1e9f);
+    std::size_t sample_cnt = 0;
+
+    if (!state.project.groups.empty()) {
+        const auto& grp = state.project.groups[state.active_group_idx % state.project.groups.size()];
+        for (const auto& m : grp.models) {
+            if (!m.preview.vertices.empty() && m.preview.indices.size() >= 3) {
+                has_reconstructed_mesh = true;
+                const std::size_t stride = std::max<std::size_t>(1, m.preview.vertices.size() / 4000);
+                for (std::size_t i = 0; i < m.preview.vertices.size(); i += stride) {
+                    bmin = glm::min(bmin, m.preview.vertices[i]);
+                    bmax = glm::max(bmax, m.preview.vertices[i]);
+                    ++sample_cnt;
+                }
+            }
+        }
+        if (sample_cnt == 0 && !grp.environment.points.empty()) {
+            const std::size_t stride = std::max<std::size_t>(1, grp.environment.points.size() / 4000);
+            for (std::size_t i = 0; i < grp.environment.points.size(); i += stride) {
+                const glm::vec3 p(grp.environment.points[i].position);
+                bmin = glm::min(bmin, p);
+                bmax = glm::max(bmax, p);
+                ++sample_cnt;
+            }
+        }
+    }
+
+    if (has_reconstructed_mesh) {
+        // Show crisp solid/textured surface immediately without 100k dots or cyan wireframe clutter
+        state.show_models_solid = true;
+        state.show_mesh_texture = true;
+        state.show_models_wireframe = false;
+        state.show_point_cloud = false;
+    } else {
+        state.show_point_cloud = true;
+        state.show_models_solid = true;
+        state.show_models_wireframe = true;
+    }
+
+    if (sample_cnt > 0) {
+        const glm::vec3 center = 0.5f * (bmin + bmax);
+        const float radius = std::max(0.8f, glm::length(bmax - bmin) * 0.45f);
+        state.camera.target = center;
+        state.camera.distance = std::clamp(radius * 1.9f, 2.2f, 80.0f);
+    }
+}
+
 void action_open_project(AppState& state) {
     if (auto path = open_project_dialog()) {
         std::string err;
@@ -399,6 +448,7 @@ void action_open_project(AppState& state) {
             state.layer_editor.draft_polygon_uv.clear();
             state.tex_cache.clear();
             state.tex_cache.enqueue_background_analysis(state.project.photos, path_from_utf8(state.project.root_directory));
+            apply_loaded_project_view_defaults(state);
             mark_project_saved_baseline(state);
             state.log("Proyecto abierto: " + path_to_utf8(path->filename()));
         } else {
@@ -1277,7 +1327,20 @@ int main(int argc, char* argv[]) {
         const std::filesystem::path out_proj = run_folder_out.empty()
             ? (run_folder_path.parent_path() / (state.project.id + ".observe.json"))
             : run_folder_out;
-        state.project.root_directory = path_to_utf8(out_proj.parent_path());
+        const std::filesystem::path abs_out_dir = std::filesystem::weakly_canonical(out_proj.parent_path(), ec);
+        state.project.root_directory = path_to_utf8(abs_out_dir);
+        for (auto& ph : state.project.photos) {
+            std::error_code rec;
+            const auto abs_ph = std::filesystem::weakly_canonical(path_from_utf8(ph.file_path), rec);
+            if (!rec && std::filesystem::exists(abs_ph, rec)) {
+                const auto rel_ph = std::filesystem::relative(abs_ph, abs_out_dir, rec);
+                if (!rec && !rel_ph.empty() && rel_ph.native()[0] != '.') {
+                    ph.file_path = path_to_utf8(rel_ph);
+                } else {
+                    ph.file_path = path_to_utf8(abs_ph);
+                }
+            }
+        }
 
         bool textured_ok = false;
         if (mesh_res.success) {
@@ -1326,6 +1389,7 @@ int main(int argc, char* argv[]) {
             state.current_project_path = project_to_load;
             state.project.root_directory = path_to_utf8(project_to_load.parent_path());
             state.active_group_idx = first_visible_group_index(state.project);
+            apply_loaded_project_view_defaults(state);
             state.log("Proyecto cargado desde CLI: " + path_to_utf8(project_to_load));
         } else {
             std::cerr << "Failed to load project: " << err << "\n";

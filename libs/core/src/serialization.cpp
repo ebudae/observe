@@ -420,6 +420,8 @@ std::string serialize_project_to_json(const Project& project) {
         w.Key("sky_horizon_color"); write_vec3f(w, g.environment.sky_horizon_color);
         w.Key("sky_env_map_path"); write_str(w, g.environment.sky_env_map_path);
         w.Key("points");
+        w.SetFormatOptions(rapidjson::kFormatSingleLineArray);
+        w.SetMaxDecimalPlaces(6);
         w.StartArray();
         for (const auto& pt : g.environment.points) {
             w.StartObject();
@@ -439,6 +441,8 @@ std::string serialize_project_to_json(const Project& project) {
             w.EndObject();
         }
         w.EndArray();
+        w.SetMaxDecimalPlaces(Writer::kDefaultMaxDecimalPlaces);
+        w.SetFormatOptions(rapidjson::kFormatDefault);
         w.Key("islands");
         w.StartArray();
         for (const auto& isl : g.environment.islands) {
@@ -487,6 +491,8 @@ std::string serialize_project_to_json(const Project& project) {
             w.Key("layer"); write_str(w, to_string(m.layer));
             w.Key("instance_id"); write_str(w, m.instance_id);
             w.Key("mesh_file_path"); write_str(w, m.mesh_file_path);
+            w.SetFormatOptions(rapidjson::kFormatSingleLineArray);
+            w.SetMaxDecimalPlaces(6);
             w.Key("preview_vertices");
             w.StartArray();
             for (const auto& v : m.preview.vertices) {
@@ -522,6 +528,8 @@ std::string serialize_project_to_json(const Project& project) {
                 w.Uint(idx);
             }
             w.EndArray();
+            w.SetMaxDecimalPlaces(Writer::kDefaultMaxDecimalPlaces);
+            w.SetFormatOptions(rapidjson::kFormatDefault);
             w.EndObject();
         }
         w.EndArray();

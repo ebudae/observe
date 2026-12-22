@@ -337,6 +337,97 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
         }
     }
 
+    // Automatic top-border sky-region rejection (honors Rule R-03 & R-05):
+    // When Sky policy excludes sky from mesh and the user did not manually paint Sky on this photo,
+    // flood-fill smooth bright overcast / clear blue sky strictly connected to y == 0 in the upper 62%
+    // and dilate by 2 working pixels to eliminate bright sky-bleed halos along rooflines & spires.
+    const bool sky_excluded_policy = !cls_allowed[static_cast<std::size_t>(SemanticClass::Sky)];
+    const bool user_painted_sky = (photo.mask_class_bitmask & (1u << static_cast<std::uint32_t>(SemanticClass::Sky))) != 0u;
+    if (sky_excluded_policy && !user_painted_sky && view.w >= 64 && view.h >= 64) {
+        const int vw = view.w;
+        const int vh = view.h;
+        const int y_lim = static_cast<int>(static_cast<float>(vh) * 0.62f);
+
+        auto is_sky_pixel = [&](int x, int y, bool seed) noexcept -> bool {
+            const std::size_t idx = static_cast<std::size_t>(y) * vw + x;
+            const glm::vec3& c = view.rgb[idx];
+            const float mx = std::max({c.r, c.g, c.b});
+            const float mn = std::min({c.r, c.g, c.b});
+            const float lum = 0.299f * c.r + 0.587f * c.g + 0.114f * c.b;
+            const bool overcast = seed ? (mn >= 0.84f && (mx - mn) <= 0.14f)
+                                       : (mn >= 0.78f && (mx - mn) <= 0.18f);
+            const bool clear_blue = seed ? (c.b >= 0.62f && (c.b - c.r) >= 0.08f && lum >= 0.55f)
+                                         : (c.b >= 0.54f && (c.b - c.r) >= 0.06f && lum >= 0.48f);
+            if (!overcast && !clear_blue) return false;
+            // Local smoothness check (real sky has very low local intensity gradient vs bright textured walls)
+            if (x > 0 && x + 1 < vw && y > 0 && y + 1 < vh) {
+                const float gx = std::abs(view.gray[idx + 1] - view.gray[idx - 1]);
+                const float gy = std::abs(view.gray[idx + vw] - view.gray[idx - vw]);
+                if (gx + gy > (seed ? 16.0f : 26.0f)) return false;
+            }
+            return true;
+        };
+
+        std::vector<std::uint8_t> sky_vis(static_cast<std::size_t>(vw) * vh, 0);
+        std::vector<int> q;
+        q.reserve(static_cast<std::size_t>(vw) * y_lim / 2);
+        for (int x = 0; x < vw; ++x) {
+            if (is_sky_pixel(x, 0, true)) {
+                sky_vis[static_cast<std::size_t>(x)] = 1;
+                q.push_back(x);
+            }
+        }
+        std::size_t head = 0;
+        while (head < q.size()) {
+            const int cur = q[head++];
+            const int cx_p = cur % vw;
+            const int cy_p = cur / vw;
+            const glm::vec3& c0 = view.rgb[static_cast<std::size_t>(cur)];
+            static constexpr int kDx[4] = {-1, 1, 0, 0};
+            static constexpr int kDy[4] = {0, 0, -1, 1};
+            for (int d = 0; d < 4; ++d) {
+                const int nx = cx_p + kDx[d];
+                const int ny = cy_p + kDy[d];
+                if (nx < 0 || nx >= vw || ny < 0 || ny >= y_lim) continue;
+                const std::size_t ni = static_cast<std::size_t>(ny) * vw + nx;
+                if (sky_vis[ni]) continue;
+                if (!is_sky_pixel(nx, ny, false)) continue;
+                const glm::vec3& c1 = view.rgb[ni];
+                const float dc = std::abs(c1.r - c0.r) + std::abs(c1.g - c0.g) + std::abs(c1.b - c0.b);
+                if (dc > 0.22f) continue;
+                sky_vis[ni] = 1;
+                q.push_back(static_cast<int>(ni));
+            }
+        }
+
+        // Only apply when detected top-connected sky covers >= 3% of the frame (avoids small indoor ceiling lights)
+        const std::size_t min_sky_pixels = static_cast<std::size_t>(vw) * vh * 3u / 100u;
+        if (q.size() >= min_sky_pixels) {
+            // Dilate sky mask by 2 working pixels to trim bright silhouette fringes right at rooflines
+            std::vector<std::uint8_t> sky_dil = sky_vis;
+            for (int pass = 0; pass < 2; ++pass) {
+                std::vector<std::uint8_t> nxt = sky_dil;
+                for (int y = 0; y < std::min(vh, y_lim + 3); ++y) {
+                    const std::size_t row = static_cast<std::size_t>(y) * vw;
+                    for (int x = 0; x < vw; ++x) {
+                        if (sky_dil[row + x]) continue;
+                        if ((x > 0 && sky_dil[row + x - 1]) || (x + 1 < vw && sky_dil[row + x + 1]) ||
+                            (y > 0 && sky_dil[row - vw + x]) || (y + 1 < vh && sky_dil[row + vw + x])) {
+                            nxt[row + x] = 1;
+                        }
+                    }
+                }
+                sky_dil.swap(nxt);
+            }
+            for (std::size_t i = 0; i < sky_dil.size(); ++i) {
+                if (sky_dil[i]) {
+                    view.sem_map[i] = SemanticClass::Sky;
+                    view.valid_mask[i] = 0;
+                }
+            }
+        }
+    }
+
     return view;
 }
 

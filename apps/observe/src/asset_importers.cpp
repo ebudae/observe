@@ -451,6 +451,20 @@ std::filesystem::path resolve_photo_path(const std::string& file_path,
         if (std::filesystem::exists(candidate, ec) && !ec) {
             return candidate;
         }
+        // Fallback: if project stored a repo-relative path (e.g. datasets/x/images/a.jpg),
+        // walk up a few parent directories from project_root before giving up.
+        std::filesystem::path anc = project_root;
+        for (int up = 0; up < 3; ++up) {
+            if (!anc.has_parent_path()) break;
+            const auto next = anc.parent_path();
+            if (next == anc) break;
+            anc = next;
+            ec.clear();
+            const auto cand_up = anc / resolved;
+            if (std::filesystem::exists(cand_up, ec) && !ec) {
+                return cand_up;
+            }
+        }
     }
     return resolved;
 }

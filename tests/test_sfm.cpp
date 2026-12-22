@@ -1261,21 +1261,38 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        const std::filesystem::path abs_out_dir = std::filesystem::weakly_canonical(out_json.parent_path(), ec);
+        const std::filesystem::path abs_folder = std::filesystem::weakly_canonical(folder, ec);
+        const std::string ds_name = observe::core::path_to_utf8(abs_folder.parent_path().filename());
+
         Project proj;
-        proj.id = "proj-monstree";
-        proj.name = observe::core::path_to_utf8(folder.parent_path().filename());
-        proj.root_directory = observe::core::path_to_utf8(out_json.parent_path());
+        proj.id = "proj-" + (ds_name.empty() ? std::string("bench") : ds_name);
+        proj.name = ds_name.empty() ? std::string("Benchmark") : ds_name;
+        proj.root_directory = observe::core::path_to_utf8(abs_out_dir);
         Group grp;
         grp.id = "grp-01";
         grp.name = "Grupo 1";
         grp.kind = GroupKind::Atomic;
-        grp.folder_path = observe::core::path_to_utf8(folder);
+        {
+            std::error_code rec;
+            const auto rel_f = std::filesystem::relative(abs_folder, abs_out_dir, rec);
+            grp.folder_path = (!rec && !rel_f.empty() && rel_f.native()[0] != '.')
+                ? observe::core::path_to_utf8(rel_f)
+                : observe::core::path_to_utf8(abs_folder);
+        }
 
         for (const auto& fp : files) {
             Photo ph;
             ph.id = "photo-" + std::to_string(proj.photos.size() + 1);
             ph.name = observe::core::path_to_utf8(fp.filename());
-            ph.file_path = observe::core::path_to_utf8(fp);
+            {
+                std::error_code rec;
+                const auto abs_fp = std::filesystem::weakly_canonical(fp, rec);
+                const auto rel_fp = std::filesystem::relative(abs_fp, abs_out_dir, rec);
+                ph.file_path = (!rec && !rel_fp.empty() && rel_fp.native()[0] != '.')
+                    ? observe::core::path_to_utf8(rel_fp)
+                    : observe::core::path_to_utf8(abs_fp);
+            }
             ph.capture_session_id = "session-grp-01";
             int w = 1920, h = 1080;
             const bool probed = probe_jpeg_dims(fp, w, h);
