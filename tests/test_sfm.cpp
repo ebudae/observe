@@ -877,6 +877,98 @@ void test_end_to_end_multiview_sfm_and_additive() {
               "Global Multi-Yaw Colored Trimmed Sim(3) ICP aligns partial-overlap island (cam_err=" +
               std::to_string(cam_err) + "m, scale=" + std::to_string(ires.scale) + ")");
     }
+
+    // Test 3: Radial distortion roundtrip + analytical Jacobian + Blind Self-Calibration (wrong EXIF focal + phone barrel k1=-0.18) + Undistorted Dense MVS!
+    {
+        const IntrinsicsMatrix K_d{500.0, 500.0, 250.0, 200.0, -0.22, 0.06};
+        const glm::dvec3 Xc(0.45, -0.32, -1.25);
+        const glm::dvec2 px = K_d.project_cam(Xc);
+        const glm::dvec2 un = K_d.pixel_to_norm(px);
+        const glm::dvec2 true_n(Xc.x / (-Xc.z), Xc.y / (-Xc.z));
+        check(glm::length(un - true_n) < 1e-8,
+              "IntrinsicsMatrix radial distortion project_cam <-> pixel_to_norm exact roundtrip");
+
+        double Jp[2][3];
+        K_d.project_jacobian_cam(Xc, Jp);
+        double max_j_err = 0.0;
+        const double eps = 1e-6;
+        for (int a = 0; a < 3; ++a) {
+            glm::dvec3 xp = Xc, xm = Xc;
+            xp[a] += eps; xm[a] -= eps;
+            const glm::dvec2 fd = (K_d.project_cam(xp) - K_d.project_cam(xm)) / (2.0 * eps);
+            max_j_err = std::max(max_j_err, std::abs(Jp[0][a] - fd.x));
+            max_j_err = std::max(max_j_err, std::abs(Jp[1][a] - fd.y));
+        }
+        check(max_j_err < 1e-4, "IntrinsicsMatrix analytical distorted Jacobian matches finite differences");
+
+        // Render 6 views with true phone barrel lens distortion k1=-0.18, k2=0.04 and focal=560px (on 640x480),
+        // but initialize SfM with WRONG focal=470px (-16%) and k1=0, k2=0 (simulates EXIF-stripped Telegram photos!)
+        const IntrinsicsMatrix K_true{560.0, 560.0, 0.5 * W, 0.5 * H, -0.18, 0.04};
+        Project p_dist;
+        p_dist.id = "dist-calib";
+        CameraProfile cp_wrong;
+        cp_wrong.id = "cam-phone-wrong";
+        cp_wrong.make_model = "Phone NoEXIF";
+        cp_wrong.ref_width = W;
+        cp_wrong.ref_height = H;
+        cp_wrong.shared_calibration = true;
+        cp_wrong.intrinsics.focal_length_px = 470.0; // Intentionally wrong (-16%)!
+        cp_wrong.intrinsics.cx = 0.5 * W;
+        cp_wrong.intrinsics.cy = 0.5 * H;
+        cp_wrong.intrinsics.k1 = 0.0;
+        cp_wrong.intrinsics.k2 = 0.0;
+        p_dist.camera_profiles.push_back(cp_wrong);
+
+        Group g_dist;
+        g_dist.id = "grp-dist";
+        g_dist.name = "Distorted";
+        g_dist.kind = GroupKind::Atomic;
+        std::vector<std::vector<unsigned char>> dbufs;
+        std::vector<InMemoryImageView> dviews;
+        for (int i = 0; i < 6; ++i) {
+            dbufs.push_back(render_synthetic_view(scene, rolled_poses[static_cast<std::size_t>(i)], K_true, W, H));
+            Photo ph;
+            ph.id = "dist-" + std::to_string(i);
+            ph.name = "DIST_" + std::to_string(i) + ".jpg";
+            ph.width = W; ph.height = H;
+            ph.camera_profile_id = cp_wrong.id;
+            ph.intrinsics = cp_wrong.intrinsics;
+            g_dist.photo_ids.push_back(ph.id);
+            p_dist.photos.push_back(std::move(ph));
+        }
+        p_dist.groups.push_back(std::move(g_dist));
+        for (int i = 0; i < 6; ++i) {
+            dviews.push_back({"dist-" + std::to_string(i), dbufs[static_cast<std::size_t>(i)].data(), W, H});
+        }
+
+        SfmOptions dopts = opts;
+        dopts.enable_focal_refinement = true;
+        dopts.enable_distortion_refinement = true;
+        dopts.ba_iterations = 24;
+        const SfmResult dres = SfmEngine::reconstruct_from_rgba(p_dist, "grp-dist", dviews, dopts);
+        const double rec_f = dres.refined_profile_focals_px.count(cp_wrong.id) ? dres.refined_profile_focals_px.at(cp_wrong.id) : 0.0;
+        const double rec_k1 = dres.refined_profile_k1.count(cp_wrong.id) ? dres.refined_profile_k1.at(cp_wrong.id) : 0.0;
+        const double rec_k2 = dres.refined_profile_k2.count(cp_wrong.id) ? dres.refined_profile_k2.at(cp_wrong.id) : 0.0;
+        std::cout << "    [Info Self-Calib] " << dres.summary
+                  << " | f=" << rec_f << " (gt 560), k1=" << rec_k1 << " (gt -0.18), k2=" << rec_k2 << "\n";
+        check(dres.success && dres.registered_photos == 6 && dres.mean_reprojection_error_px < 0.70,
+              "Distorted 6-view SfM registers 6/6 with sub-pixel error (err=" +
+              std::to_string(dres.mean_reprojection_error_px) + " px)");
+        check(std::abs(rec_f - 560.0) / 560.0 < 0.06 && rec_k1 < -0.11 && std::abs(rec_k1 - (-0.18)) < 0.07,
+              "Joint BA self-calibrates BOTH wrong focal & barrel distortion k1 (f=" +
+              std::to_string(rec_f) + ", k1=" + std::to_string(rec_k1) + ")");
+
+        // Apply calibrated intrinsics (f, k1, k2) and run undistorted Dense MVS on the barrel-distorted images!
+        apply_sfm_result_to_project(p_dist, "grp-dist", dres, false);
+        MvsDenseOptions dmvs_opts;
+        dmvs_opts.max_image_dim = 220;
+        dmvs_opts.iterations = 3;
+        const MvsDenseResult dmvs = MvsDenseEngine::reconstruct_dense_from_rgba(p_dist, "grp-dist", dviews, dmvs_opts);
+        std::cout << "    [Info Undistorted MVS] " << dmvs.summary << "\n";
+        check(dmvs.success && dmvs.dense_points.size() >= 2000,
+              "Undistorted Dense MVS reconstructs clean cloud from barrel-distorted views (pts=" +
+              std::to_string(dmvs.dense_points.size()) + ")");
+    }
 }
 
 } // namespace

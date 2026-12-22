@@ -27,8 +27,9 @@ struct SfmOptions {
     int min_pnp_inliers = 8;          // Minimum PnP inliers to accept camera registration
     double reproj_thresh_px = 5.0;    // Geometric inlier reprojection threshold in pixels
     double min_triangulation_angle_deg = 1.0;
-    bool enable_focal_refinement = true; // Shared CameraProfile focal self-calibration (Rule R-10)
-    int ba_iterations = 18;           // Global Bundle Adjustment iterations per island
+    bool enable_focal_refinement = true;      // Shared CameraProfile focal self-calibration (Rule R-10)
+    bool enable_distortion_refinement = true; // Joint radial distortion (k1, k2) self-calibration in BA
+    int ba_iterations = 24;                   // Global Bundle Adjustment iterations per island
     int max_threads = 0;              // 0 = auto-detect (clamped 1..8)
 };
 
@@ -53,7 +54,11 @@ struct SfmResult {
     // Reconstructed camera poses (Provenance::Computed, never overwrites manual prior_pose — Rule R-03)
     std::map<std::string, observe::core::CameraPose> computed_poses;
     std::map<std::string, double> refined_profile_focals_px;
+    std::map<std::string, double> refined_profile_k1;
+    std::map<std::string, double> refined_profile_k2;
     std::map<std::string, double> refined_photo_focals_px;
+    std::map<std::string, double> refined_photo_k1;
+    std::map<std::string, double> refined_photo_k2;
 
     // Reconstructed RGB + semantic 3D point cloud (each tagged with island_id)
     std::vector<observe::core::EnvironmentPoint> points;

@@ -863,21 +863,14 @@ double refine_pose_lm(Extrinsics& pose,
             const glm::dvec3 Xc = pose.world_to_cam(world_pts[i]);
             if (Xc.z >= -1e-4) continue;
 
-            const double d = -Xc.z;
-            const double inv_d = 1.0 / d;
-            const double inv_d2 = inv_d * inv_d;
             const glm::dvec2 r = K.project_cam(Xc) - obs_px[i];
             const double e = glm::length(r);
             double w = (i < obs_weights.size()) ? obs_weights[i] : 1.0;
             if (e > huber_delta) w *= (huber_delta / e);
 
-            // d(u, v) / d(Xc) for u = cx + fx * X / (-Z), v = cy - fy * Y / (-Z)
-            // du/dX = fx/d, du/dY = 0, du/dZ = fx*X/d^2
-            // dv/dX = 0, dv/dY = -fy/d, dv/dZ = -fy*Y/d^2
-            const double Jp[2][3] = {
-                {K.fx * inv_d, 0.0, K.fx * Xc.x * inv_d2},
-                {0.0, -K.fy * inv_d, -K.fy * Xc.y * inv_d2}
-            };
+            // Exact 2x3 Jacobian d(u, v) / d(Xc) including radial distortion (k1, k2)
+            double Jp[2][3];
+            K.project_jacobian_cam(Xc, Jp);
             // d(Xc) / d(omega, dt) = [ -[Xc]_x | I ]
             // -[Xc]_x = [ 0, Z, -Y; -Z, 0, X; Y, -X, 0 ]
             const double skew[3][3] = {

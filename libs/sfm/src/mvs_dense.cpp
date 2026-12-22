@@ -142,6 +142,7 @@ struct MvsView {
     glm::dvec3 center{0.0};
     glm::dvec3 forward{0.0, 0.0, -1.0};
     IntrinsicsMatrix K;
+    float sharpness_weight = 1.0f; // Higher weight for sharper photos during multi-view fusion
     float d_min = 0.2f;
     float d_max = 10.0f;
     float d_med = 2.0f;
@@ -198,7 +199,12 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
     const IntrinsicsMatrix K_orig = resolve_photo_intrinsics(project, photo, img_w, img_h);
     const double sx = static_cast<double>(view.w) / static_cast<double>(img_w);
     const double sy = static_cast<double>(view.h) / static_cast<double>(img_h);
-    view.K = {K_orig.fx * sx, K_orig.fy * sy, K_orig.cx * sx, K_orig.cy * sy};
+    // Output view is 100% distortion-free rectilinear pinhole (k1=0, k2=0) for exact epipolar PatchMatch!
+    view.K = {K_orig.fx * sx, K_orig.fy * sy, K_orig.cx * sx, K_orig.cy * sy, 0.0, 0.0};
+    view.sharpness_weight = (photo.sharpness_score >= 0.0)
+        ? static_cast<float>(std::clamp(photo.sharpness_score / 120.0, 0.45, 1.85))
+        : 1.0f;
+    const bool has_dist = (std::abs(K_orig.k1) > 1e-7 || std::abs(K_orig.k2) > 1e-7);
 
     const std::size_t npix = static_cast<std::size_t>(view.w) * view.h;
     view.gray.resize(npix);
@@ -230,18 +236,45 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
     const float inv_sy = static_cast<float>(img_h) / static_cast<float>(view.h);
 
     for (int y = 0; y < view.h; ++y) {
-        const float fy = std::clamp((static_cast<float>(y) + 0.5f) * inv_sy - 0.5f, 0.0f, static_cast<float>(img_h - 1));
-        const int y0 = static_cast<int>(fy);
-        const int y1 = std::min(y0 + 1, img_h - 1);
-        const float ty = fy - static_cast<float>(y0);
-        const float v_uv = (static_cast<float>(y) + 0.5f) / static_cast<float>(view.h);
+        const float fy_lin = std::clamp((static_cast<float>(y) + 0.5f) * inv_sy - 0.5f, 0.0f, static_cast<float>(img_h - 1));
+        const float v_lin = (static_cast<float>(y) + 0.5f) / static_cast<float>(view.h);
 
         for (int x = 0; x < view.w; ++x) {
-            const float fx = std::clamp((static_cast<float>(x) + 0.5f) * inv_sx - 0.5f, 0.0f, static_cast<float>(img_w - 1));
-            const int x0 = static_cast<int>(fx);
+            const std::size_t oi = static_cast<std::size_t>(y) * view.w + x;
+            float fx = 0.0f;
+            float fy = fy_lin;
+            float u_uv = 0.0f;
+            float v_uv = v_lin;
+
+            if (has_dist) {
+                const double xn = (static_cast<double>(x) + 0.5 - view.K.cx) / view.K.fx;
+                const double yn = (view.K.cy - (static_cast<double>(y) + 0.5)) / view.K.fy;
+                const double r2 = std::min(xn * xn + yn * yn, 4.0);
+                const double rad = 1.0 + K_orig.k1 * r2 + K_orig.k2 * r2 * r2;
+                const double sx_src = K_orig.cx + K_orig.fx * (xn * rad) - 0.5;
+                const double sy_src = K_orig.cy - K_orig.fy * (yn * rad) - 0.5;
+                if (sx_src < 0.0 || sy_src < 0.0 ||
+                    sx_src >= static_cast<double>(img_w - 1) || sy_src >= static_cast<double>(img_h - 1)) {
+                    view.rgb[oi] = {0.0f, 0.0f, 0.0f};
+                    view.gray[oi] = 0.0f;
+                    view.valid_mask[oi] = 0;
+                    continue;
+                }
+                fx = static_cast<float>(sx_src);
+                fy = static_cast<float>(sy_src);
+                u_uv = static_cast<float>((sx_src + 0.5) / static_cast<double>(img_w));
+                v_uv = static_cast<float>((sy_src + 0.5) / static_cast<double>(img_h));
+            } else {
+                fx = std::clamp((static_cast<float>(x) + 0.5f) * inv_sx - 0.5f, 0.0f, static_cast<float>(img_w - 1));
+                u_uv = (static_cast<float>(x) + 0.5f) / static_cast<float>(view.w);
+            }
+
+            const int x0 = std::clamp(static_cast<int>(fx), 0, img_w - 1);
             const int x1 = std::min(x0 + 1, img_w - 1);
             const float tx = fx - static_cast<float>(x0);
-            const float u_uv = (static_cast<float>(x) + 0.5f) / static_cast<float>(view.w);
+            const int y0 = std::clamp(static_cast<int>(fy), 0, img_h - 1);
+            const int y1 = std::min(y0 + 1, img_h - 1);
+            const float ty = fy - static_cast<float>(y0);
 
             auto fetch = [&](int px, int py) -> glm::vec3 {
                 const std::size_t idx = (static_cast<std::size_t>(py) * img_w + px) * 4;
@@ -251,7 +284,6 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
             const glm::vec3 c01 = fetch(x0, y1), c11 = fetch(x1, y1);
             const glm::vec3 col = glm::mix(glm::mix(c00, c10, tx), glm::mix(c01, c11, tx), ty);
 
-            const std::size_t oi = static_cast<std::size_t>(y) * view.w + x;
             view.rgb[oi] = col;
             view.gray[oi] = (0.299f * col.r + 0.587f * col.g + 0.114f * col.b) * 255.0f;
 
@@ -628,6 +660,44 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             }
         }
 
+        // Edge-preserving 3x3 depth median & normal smoothing filter (cleans JPEG compression depth speckles!)
+        {
+            std::vector<float> filt_d = ref.depth;
+            std::vector<glm::vec3> filt_n = ref.normal;
+            const float min_sc_f = static_cast<float>(opts.min_zncc * 0.80);
+            std::array<float, 9> nd_buf{};
+            for (int y = border + 1; y < ref.h - border - 1; ++y) {
+                for (int x = border + 1; x < ref.w - border - 1; ++x) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
+                    if (!ref.valid_mask[idx] || ref.score[idx] < min_sc_f) continue;
+                    const float d0 = ref.depth[idx];
+                    const float tol = d0 * 0.085f;
+                    int cnt = 0;
+                    glm::vec3 nsum(0.0f);
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const std::size_t rr = static_cast<std::size_t>(y + dy) * ref.w;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const std::size_t ni = rr + static_cast<std::size_t>(x + dx);
+                            if (!ref.valid_mask[ni] || ref.score[ni] < min_sc_f) continue;
+                            const float nd = ref.depth[ni];
+                            if (std::abs(nd - d0) <= tol) {
+                                nd_buf[static_cast<std::size_t>(cnt++)] = nd;
+                                nsum += ref.normal[ni];
+                            }
+                        }
+                    }
+                    if (cnt >= 4) {
+                        std::nth_element(nd_buf.begin(), nd_buf.begin() + cnt / 2, nd_buf.begin() + cnt);
+                        filt_d[idx] = nd_buf[static_cast<std::size_t>(cnt / 2)];
+                        const float nl = glm::length(nsum);
+                        if (nl > 1e-5f) filt_n[idx] = nsum / nl;
+                    }
+                }
+            }
+            ref.depth.swap(filt_d);
+            ref.normal.swap(filt_n);
+        }
+
         const std::size_t c = views_done.fetch_add(1, std::memory_order_relaxed) + 1;
         if (progress && (c == views.size() || (c % 2 == 0))) {
             std::lock_guard<std::mutex> lk(prog_mtx);
@@ -760,7 +830,16 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                     ref.island_id
                 };
                 auto& acc = voxels[key];
-                const float w = sc * (1.0f + 0.25f * static_cast<float>(consistent));
+                const glm::dvec3 to_cam = glm::normalize(ref.center - Xw);
+                const float view_cos = static_cast<float>(std::clamp(glm::dot(Nw, to_cam), 0.25, 1.0));
+                float w = sc * (1.0f + 0.25f * static_cast<float>(consistent)) * ref.sharpness_weight * view_cos;
+                // Reflection compensation: suppress bright specular glare outliers on Reflective pixels
+                if (cls == SemanticClass::Reflective && acc.weight_sum > 1e-4f) {
+                    const glm::vec3 cur_rgb = acc.col_sum / acc.weight_sum;
+                    const float cur_lum = 0.299f * cur_rgb.r + 0.587f * cur_rgb.g + 0.114f * cur_rgb.b;
+                    const float new_lum = 0.299f * ref.rgb[idx].r + 0.587f * ref.rgb[idx].g + 0.114f * ref.rgb[idx].b;
+                    if (new_lum > cur_lum + 0.15f) w *= 0.30f;
+                }
                 acc.pos_sum += Xw * static_cast<double>(w);
                 acc.norm_sum += Nw * static_cast<double>(w);
                 acc.col_sum += ref.rgb[idx] * w;

@@ -196,10 +196,6 @@ void refine_track_point_lm(Track3D& track,
             const glm::dvec3 Xc = cam.world_to_cam(track.xyz);
             if (Xc.z >= -1e-5) continue;
 
-            const double d = -Xc.z;
-            const double inv_d = 1.0 / d;
-            const double inv_d2 = inv_d * inv_d;
-
             const glm::dvec2 pred = K.project_cam(Xc);
             const glm::dvec2 obs = features[p].keypoints[kpi].px;
             const double ru = pred.x - obs.x;
@@ -207,15 +203,13 @@ void refine_track_point_lm(Track3D& track,
             const double e = std::sqrt(ru * ru + rv * rv);
             const double w = (e > kHuberDelta && e > 1e-9) ? (kHuberDelta / e) : 1.0;
 
-            const double dux = K.fx * inv_d;
-            const double duz = K.fx * Xc.x * inv_d2;
-            const double dvy = -K.fy * inv_d;
-            const double dvz = -K.fy * Xc.y * inv_d2;
+            double Jp[2][3];
+            K.project_jacobian_cam(Xc, Jp);
 
             double Ju[3], Jv[3];
             for (int c = 0; c < 3; ++c) {
-                Ju[c] = dux * cam.R[c][0] + duz * cam.R[c][2];
-                Jv[c] = dvy * cam.R[c][1] + dvz * cam.R[c][2];
+                Ju[c] = Jp[0][0] * cam.R[c][0] + Jp[0][1] * cam.R[c][1] + Jp[0][2] * cam.R[c][2];
+                Jv[c] = Jp[1][0] * cam.R[c][0] + Jp[1][1] * cam.R[c][1] + Jp[1][2] * cam.R[c][2];
             }
 
             for (int a = 0; a < 3; ++a) {
@@ -337,6 +331,7 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
                            int gauge_cam,
                            bool normalize_scale,
                            bool refine_focal,
+                           bool refine_distortion,
                            double reproj_thresh_px,
                            double min_angle_deg,
                            int iterations,
@@ -351,7 +346,7 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
     if (reg_cam_indices.size() < 2) return;
 
     std::map<std::string, std::vector<std::size_t>> focal_buckets;
-    if (refine_focal && reg_cam_indices.size() >= 4) {
+    if ((refine_focal || refine_distortion) && reg_cam_indices.size() >= 4) {
         for (std::size_t ci : reg_cam_indices) {
             focal_buckets[calib_groups[ci]].push_back(ci);
         }
@@ -421,66 +416,309 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
             }
         }
 
-        if (refine_focal && iter >= 2 && (iter % 2 == 0) && reg_cam_indices.size() >= 4) {
+        if ((refine_focal || refine_distortion) && iter >= 2 && reg_cam_indices.size() >= 4) {
             constexpr double kHuberDelta = 2.0;
-            for (const auto& [bucket_key, cam_list] : focal_buckets) {
-                (void)bucket_key;
-                if (cam_list.size() < 3) continue;
+            const bool do_dist = refine_distortion && (iter >= 3);
 
-                auto bucket_cost = [&](double scale_mul) -> double {
+            // Fast joint 3x3 (df_rel, dk1, dk2) Gauss-Newton polish per shared camera bucket
+            auto solve_bucket_intrinsics_step = [&](const std::vector<std::size_t>& cam_list,
+                                                    std::vector<Extrinsics>& w_cams,
+                                                    std::vector<IntrinsicsMatrix>& w_Ks,
+                                                    const std::vector<Track3D>& w_tracks,
+                                                    bool allow_f,
+                                                    bool allow_k) {
+                const double f0_init = std::max(1.0, init_focals[cam_list[0]]);
+                const double f_cur = w_Ks[cam_list[0]].fx;
+                const double k1_cur = w_Ks[cam_list[0]].k1;
+                const double k2_cur = w_Ks[cam_list[0]].k2;
+
+                auto bucket_cost = [&](double scale_mul, double k1_cand, double k2_cand) -> double {
                     double cost = 0.0;
                     for (std::size_t ci : cam_list) {
-                        IntrinsicsMatrix Kt = Ks[ci];
+                        IntrinsicsMatrix Kt = w_Ks[ci];
                         Kt.fx *= scale_mul;
                         Kt.fy *= scale_mul;
+                        Kt.k1 = k1_cand;
+                        Kt.k2 = k2_cand;
                         for (const auto& [tid, kpi] : cam_obs[ci]) {
-                            const glm::dvec3 Xc = cams[ci].world_to_cam(tracks[tid].xyz);
+                            const glm::dvec3 Xc = w_cams[ci].world_to_cam(w_tracks[tid].xyz);
                             if (Xc.z >= -1e-5) return 1e18;
                             const glm::dvec2 r = Kt.project_cam(Xc) - features[ci].keypoints[kpi].px;
                             const double e = glm::length(r);
                             cost += (e <= kHuberDelta) ? (0.5 * e * e) : (kHuberDelta * (e - 0.5 * kHuberDelta));
                         }
                     }
-                    const double ratio = (Ks[cam_list[0]].fx * scale_mul) / std::max(1.0, init_focals[cam_list[0]]);
-                    cost += 25.0 * (ratio - 1.0) * (ratio - 1.0);
+                    const double ratio = (f_cur * scale_mul) / f0_init;
+                    cost += 0.5 * (ratio - 1.0) * (ratio - 1.0);
+                    cost += 1.5 * k1_cand * k1_cand + 8.0 * k2_cand * k2_cand;
                     return cost;
                 };
 
-                double H_a = 0.0;
-                double g_a = 0.0;
+                double H[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+                double g[3] = {0, 0, 0};
+                std::size_t obs_used = 0;
+
+                const bool do_k2 = allow_k && (cam_list.size() >= 15);
                 for (std::size_t ci : cam_list) {
-                    const IntrinsicsMatrix& K = Ks[ci];
+                    const IntrinsicsMatrix& K = w_Ks[ci];
                     for (const auto& [tid, kpi] : cam_obs[ci]) {
-                        const glm::dvec3 Xc = cams[ci].world_to_cam(tracks[tid].xyz);
+                        const glm::dvec3 Xc = w_cams[ci].world_to_cam(w_tracks[tid].xyz);
                         if (Xc.z >= -1e-5) continue;
                         const double inv_d = 1.0 / (-Xc.z);
-                        const double ju = K.fx * Xc.x * inv_d;
-                        const double jv = -K.fy * Xc.y * inv_d;
+                        const double xn = Xc.x * inv_d;
+                        const double yn = Xc.y * inv_d;
+                        const double r2 = std::min(xn * xn + yn * yn, 4.0);
+                        const double r4 = r2 * r2;
+                        const double rad = 1.0 + K.k1 * r2 + K.k2 * r4;
+
                         const glm::dvec2 pred = K.project_cam(Xc);
                         const glm::dvec2 obs = features[ci].keypoints[kpi].px;
                         const double ru = pred.x - obs.x;
                         const double rv = pred.y - obs.y;
                         const double e = std::sqrt(ru * ru + rv * rv);
                         const double w = (e > kHuberDelta && e > 1e-9) ? (kHuberDelta / e) : 1.0;
-                        H_a += w * (ju * ju + jv * jv);
-                        g_a += w * (ju * ru + jv * rv);
-                    }
-                }
-                const double ratio0 = Ks[cam_list[0]].fx / std::max(1.0, init_focals[cam_list[0]]);
-                H_a += 50.0 * ratio0 * ratio0;
-                g_a += 50.0 * (ratio0 - 1.0) * ratio0;
 
-                if (H_a > 1e-6) {
-                    const double step = std::clamp(-g_a / (H_a + 10.0), -0.04, 0.04);
-                    const double cand_mul = 1.0 + step;
-                    const double new_ratio = ratio0 * cand_mul;
-                    if (new_ratio >= 0.55 && new_ratio <= 1.85) {
-                        if (bucket_cost(cand_mul) < bucket_cost(1.0)) {
-                            for (std::size_t ci : cam_list) {
-                                Ks[ci].fx *= cand_mul;
-                                Ks[ci].fy *= cand_mul;
+                        const double ju[3] = {
+                            allow_f ? (K.fx * xn * rad) : 0.0,
+                            allow_k ? (K.fx * xn * r2) : 0.0,
+                            do_k2 ? (K.fx * xn * r4) : 0.0
+                        };
+                        const double jv[3] = {
+                            allow_f ? (-K.fy * yn * rad) : 0.0,
+                            allow_k ? (-K.fy * yn * r2) : 0.0,
+                            do_k2 ? (-K.fy * yn * r4) : 0.0
+                        };
+
+                        for (int a = 0; a < 3; ++a) {
+                            g[a] += w * (ju[a] * ru + jv[a] * rv);
+                            for (int b = 0; b < 3; ++b) {
+                                H[a][b] += w * (ju[a] * ju[b] + jv[a] * jv[b]);
                             }
                         }
+                        ++obs_used;
+                    }
+                }
+                if (obs_used < 24) return;
+
+                const double ratio0 = f_cur / f0_init;
+                H[0][0] += 1.0 * ratio0 * ratio0 + (allow_f ? 15.0 : 1e9);
+                g[0] += 1.0 * (ratio0 - 1.0) * ratio0;
+                H[1][1] += 3.0 + (allow_k ? 8.0 : 1e9);
+                g[1] += 3.0 * k1_cur;
+                H[2][2] += 16.0 + (do_k2 ? 80.0 : 1e9);
+                g[2] += 16.0 * k2_cur;
+
+                double rhs[3] = {-g[0], -g[1], -g[2]};
+                double dx[3] = {0.0, 0.0, 0.0};
+                if (solve_3x3(H, rhs, dx)) {
+                    const double df_step = allow_f ? std::clamp(dx[0], -0.10, 0.10) : 0.0;
+                    const double dk1_step = allow_k ? std::clamp(dx[1], -0.12, 0.12) : 0.0;
+                    const double dk2_step = do_k2 ? std::clamp(dx[2], -0.06, 0.06) : 0.0;
+
+                    const double base_cost = bucket_cost(1.0, k1_cur, k2_cur);
+                    for (double alpha : {1.0, 0.5, 0.25}) {
+                        const double cand_mul = 1.0 + alpha * df_step;
+                        const double new_ratio = ratio0 * cand_mul;
+                        const double new_k1 = std::clamp(k1_cur + alpha * dk1_step, -0.45, 0.45);
+                        const double new_k2 = std::clamp(k2_cur + alpha * dk2_step, -0.35, 0.35);
+                        if (new_ratio < 0.45 || new_ratio > 2.20) continue;
+                        if (bucket_cost(cand_mul, new_k1, new_k2) < base_cost) {
+                            for (std::size_t ci : cam_list) {
+                                w_Ks[ci].fx *= cand_mul;
+                                w_Ks[ci].fy *= cand_mul;
+                                w_Ks[ci].k1 = new_k1;
+                                w_Ks[ci].k2 = new_k2;
+                            }
+                            break;
+                        }
+                    }
+                }
+            };
+
+            for (const auto& [bucket_key, cam_list] : focal_buckets) {
+                (void)bucket_key;
+                if (cam_list.size() < 3) continue;
+                solve_bucket_intrinsics_step(cam_list, cams, Ks, tracks, refine_focal, do_dist);
+            }
+
+            // Dolly-Zoom Variable Projection: breaks focal <-> camera-depth coupling valley during Global BA!
+            const bool do_dolly_vp = refine_focal && iterations >= 12 &&
+                                     (iter == 4 || iter == 9 || iter == 15) &&
+                                     !focal_buckets.empty();
+            if (do_dolly_vp) {
+                // Compute scene centroid for depth-preserving Dolly-Zoom camera pullback
+                glm::dvec3 scene_c(0.0);
+                std::size_t valid_t = 0;
+                for (const auto& tr : tracks) {
+                    if (tr.valid && is_finite_vec3(tr.xyz)) {
+                        scene_c += tr.xyz;
+                        ++valid_t;
+                    }
+                }
+                if (valid_t >= 20) {
+                    scene_c /= static_cast<double>(valid_t);
+
+                    auto eval_total_huber = [&](const std::vector<Extrinsics>& ec,
+                                                const std::vector<IntrinsicsMatrix>& ek,
+                                                const std::vector<Track3D>& et) -> double {
+                        double total = 0.0;
+                        for (std::size_t ci : reg_cam_indices) {
+                            for (const auto& [tid, kpi] : cam_obs[ci]) {
+                                const glm::dvec3 Xc = ec[ci].world_to_cam(et[tid].xyz);
+                                if (Xc.z >= -1e-5) return 1e18;
+                                const double e = glm::length(ek[ci].project_cam(Xc) - features[ci].keypoints[kpi].px);
+                                total += (e <= kHuberDelta) ? (0.5 * e * e) : (kHuberDelta * (e - 0.5 * kHuberDelta));
+                            }
+                        }
+                        return total;
+                    };
+
+                    const double base_total = eval_total_huber(cams, Ks, tracks);
+                    const std::vector<double> f_probes = (iter <= 5)
+                        ? std::vector<double>{0.88, 0.94, 1.08, 1.18}
+                        : ((iter <= 10) ? std::vector<double>{0.93, 0.965, 1.04, 1.09}
+                                        : std::vector<double>{0.97, 1.03});
+                    const std::vector<double> k1_probes = (iter <= 5)
+                        ? std::vector<double>{-0.14, -0.07, 0.07, 0.14}
+                        : ((iter <= 10) ? std::vector<double>{-0.08, -0.04, 0.04, 0.08}
+                                        : std::vector<double>{-0.03, 0.03});
+
+                    for (const auto& [bucket_key, cam_list] : focal_buckets) {
+                        (void)bucket_key;
+                        if (cam_list.size() < 4) continue;
+                        const double f0_init = std::max(1.0, init_focals[cam_list[0]]);
+
+                        auto run_vp_probe_batch = [&](const std::vector<std::pair<double, double>>& mul_dk1_list) {
+                            const double cur_base = eval_total_huber(cams, Ks, tracks);
+                            const double cur_ratio = Ks[cam_list[0]].fx / f0_init;
+                            const double cur_k1 = Ks[cam_list[0]].k1;
+
+                            double best_cost = cur_base;
+                            std::vector<Extrinsics> best_cams;
+                            std::vector<IntrinsicsMatrix> best_Ks;
+                            std::vector<Track3D> best_tracks;
+                            bool improved = false;
+
+                            for (const auto& [mul, dk1] : mul_dk1_list) {
+                                if (is_cancelled(cancel_flag)) break;
+                                const double new_k1 = std::clamp(cur_k1 + dk1, -0.45, 0.45);
+                                if (cur_ratio * mul < 0.48 || cur_ratio * mul > 2.15) continue;
+                                if (std::abs(mul - 1.0) < 1e-6 && std::abs(new_k1 - cur_k1) < 1e-6) continue;
+
+                                auto c_cams = cams;
+                                auto c_Ks = Ks;
+                                auto c_tracks = tracks;
+
+                                // Apply (f_mul, k1) + Dolly-Zoom pullback; preserve lens curve invariance (k1' = k1*mul^2, k2' = k2*mul^4)!
+                                const double cur_k2 = Ks[cam_list[0]].k2;
+                                const double scaled_k1 = (std::abs(dk1) < 1e-6)
+                                    ? std::clamp(cur_k1 * mul * mul, -0.45, 0.45)
+                                    : new_k1;
+                                const double scaled_k2 = (std::abs(dk1) < 1e-6)
+                                    ? std::clamp(cur_k2 * mul * mul * mul * mul, -0.35, 0.35)
+                                    : cur_k2;
+                                for (std::size_t ci : cam_list) {
+                                    c_Ks[ci].fx *= mul;
+                                    c_Ks[ci].fy *= mul;
+                                    c_Ks[ci].k1 = scaled_k1;
+                                    c_Ks[ci].k2 = scaled_k2;
+                                    if (!locked_cams[ci] && std::abs(mul - 1.0) > 1e-5) {
+                                        const glm::dvec3 C_old = c_cams[ci].camera_center();
+                                        const glm::dvec3 C_new = scene_c + (C_old - scene_c) * mul;
+                                        c_cams[ci].t = -(c_cams[ci].R * C_new);
+                                    }
+                                }
+
+                                // Instant linear re-triangulation snaps 3D tracks onto the new undistorted rays before LM!
+                                parallel_for_index(c_tracks.size(), max_threads, cancel_flag, [&](std::size_t tid) {
+                                    auto& tr = c_tracks[tid];
+                                    if (!tr.valid || tr.obs.size() < 2) return;
+                                    std::vector<Extrinsics> oc;
+                                    std::vector<glm::dvec2> on;
+                                    oc.reserve(tr.obs.size());
+                                    on.reserve(tr.obs.size());
+                                    for (const auto& [pi, kpi] : tr.obs) {
+                                        const std::size_t p = static_cast<std::size_t>(pi);
+                                        if (!registered[p]) continue;
+                                        oc.push_back(c_cams[p]);
+                                        on.push_back(c_Ks[p].pixel_to_norm(features[p].keypoints[kpi].px));
+                                    }
+                                    if (oc.size() >= 2) {
+                                        glm::dvec3 xnew{0.0};
+                                        if (triangulate_point_multi_view(oc, on, xnew) && is_finite_vec3(xnew)) {
+                                            bool front = true;
+                                            for (const auto& cc : oc) {
+                                                if (cc.world_to_cam(xnew).z >= -1e-4) { front = false; break; }
+                                            }
+                                            if (front) tr.xyz = xnew;
+                                        }
+                                    }
+                                });
+
+                                // 4 fast parallel pose+point+distortion relaxation sweeps on this probe
+                                for (int rel = 0; rel < 4; ++rel) {
+                                    parallel_for_index(reg_cam_indices.size(), max_threads, cancel_flag, [&](std::size_t idx) {
+                                        const std::size_t ci = reg_cam_indices[idx];
+                                        if (static_cast<int>(ci) == gauge_cam || locked_cams[ci]) return;
+                                        const auto& obs_list = cam_obs[ci];
+                                        if (obs_list.size() < 4) return;
+                                        std::vector<glm::dvec3> pts;
+                                        std::vector<glm::dvec2> pxs;
+                                        std::vector<double> wts;
+                                        pts.reserve(obs_list.size());
+                                        pxs.reserve(obs_list.size());
+                                        wts.reserve(obs_list.size());
+                                        for (const auto& [tid, kpi] : obs_list) {
+                                            pts.push_back(c_tracks[tid].xyz);
+                                            pxs.push_back(features[ci].keypoints[kpi].px);
+                                            wts.push_back(1.0);
+                                        }
+                                        (void)refine_pose_lm(c_cams[ci], c_Ks[ci], pts, pxs, wts, PosePriorTerm{}, 4);
+                                    });
+                                    parallel_for_index(c_tracks.size(), max_threads, cancel_flag, [&](std::size_t tid) {
+                                        if (c_tracks[tid].valid) {
+                                            refine_track_point_lm(c_tracks[tid], c_cams, c_Ks, features, registered, 4);
+                                        }
+                                    });
+                                    if (refine_distortion) {
+                                        solve_bucket_intrinsics_step(cam_list, c_cams, c_Ks, c_tracks, false, true);
+                                    }
+                                }
+
+                                const double cand_cost = eval_total_huber(c_cams, c_Ks, c_tracks);
+                                if (cand_cost + 1e-3 < best_cost) {
+                                    best_cost = cand_cost;
+                                    best_cams = std::move(c_cams);
+                                    best_Ks = std::move(c_Ks);
+                                    best_tracks = std::move(c_tracks);
+                                    improved = true;
+                                }
+                            }
+
+                            if (improved) {
+                                cams = std::move(best_cams);
+                                Ks = std::move(best_Ks);
+                                tracks = std::move(best_tracks);
+                            }
+                        };
+
+                        // Phase A: Dolly-Zoom focal length variable-projection probe (with lens-curve invariance)
+                        {
+                            std::vector<std::pair<double, double>> f_batch;
+                            for (double mul : f_probes) {
+                                f_batch.emplace_back(mul, 0.0);
+                            }
+                            run_vp_probe_batch(f_batch);
+                        }
+                        // Phase B: Scale-compensated radial k1 variable-projection probe at the updated focal!
+                        if (refine_distortion) {
+                            std::vector<std::pair<double, double>> k_batch;
+                            for (double dk1 : k1_probes) {
+                                k_batch.emplace_back(std::clamp(1.0 - 0.25 * dk1, 0.85, 1.15), dk1);
+                            }
+                            run_vp_probe_batch(k_batch);
+                        }
+                        (void)base_total;
                     }
                 }
             }
@@ -822,6 +1060,8 @@ IntrinsicsMatrix resolve_photo_intrinsics(const Project& project,
     double focal_px = 0.85 * max_dim;
     double cx = 0.5 * static_cast<double>(w);
     double cy = 0.5 * static_cast<double>(h);
+    double k1 = 0.0;
+    double k2 = 0.0;
 
     const CameraProfile* cp = !photo.camera_profile_id.empty()
         ? project.find_camera_profile(photo.camera_profile_id)
@@ -836,6 +1076,8 @@ IntrinsicsMatrix resolve_photo_intrinsics(const Project& project,
         } else {
             focal_px = cp->intrinsics.focal_length_px;
         }
+        k1 = std::clamp(cp->intrinsics.k1, -0.45, 0.45);
+        k2 = std::clamp(cp->intrinsics.k2, -0.35, 0.35);
     } else if (photo.intrinsics.focal_length_px > 10.0) {
         if (photo.width > 0 && photo.height > 0) {
             const double ph_max = static_cast<double>(std::max(photo.width, photo.height));
@@ -848,10 +1090,12 @@ IntrinsicsMatrix resolve_photo_intrinsics(const Project& project,
         } else {
             focal_px = photo.intrinsics.focal_length_px;
         }
+        k1 = std::clamp(photo.intrinsics.k1, -0.45, 0.45);
+        k2 = std::clamp(photo.intrinsics.k2, -0.35, 0.35);
     }
 
     focal_px = std::clamp(focal_px, 0.35 * max_dim, 4.0 * max_dim);
-    return IntrinsicsMatrix{focal_px, focal_px, cx, cy};
+    return IntrinsicsMatrix{focal_px, focal_px, cx, cy, k1, k2};
 }
 
 SfmResult SfmEngine::reconstruct_group(const Project& project,
@@ -1482,7 +1726,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             if (init_pts < 8) continue;
 
             run_bundle_adjustment(cams, Ks, init_focals, calib_groups, tracks, kp_to_track,
-                                  features, registered, locked_cams, gauge_cam, true, false,
+                                  features, registered, locked_cams, gauge_cam, true, false, false,
                                   opts.reproj_thresh_px, opts.min_triangulation_angle_deg * 0.5, 6,
                                   opts.max_threads, cancel_flag);
         }
@@ -1674,6 +1918,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                                           features, registered, locked_cams, gauge_cam,
                                           !used_additive_seed,
                                           opts.enable_focal_refinement && registered_count >= 5,
+                                          opts.enable_distortion_refinement && registered_count >= 8,
                                           opts.reproj_thresh_px, opts.min_triangulation_angle_deg, 5,
                                           opts.max_threads, cancel_flag);
                 }
@@ -1688,13 +1933,14 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             return result;
         }
 
-        // Global BA for this island
+        // Global BA for this island (joint focal + k1/k2 radial distortion self-calibration!)
         run_bundle_adjustment(cams, Ks, init_focals, calib_groups, tracks, kp_to_track,
                               features, registered, locked_cams, gauge_cam,
                               !used_additive_seed,
                               opts.enable_focal_refinement,
+                              opts.enable_distortion_refinement && registered_count >= 5,
                               opts.reproj_thresh_px, opts.min_triangulation_angle_deg,
-                              island_num == 1 ? std::max(6, opts.ba_iterations) : std::max(6, opts.ba_iterations / 2),
+                              island_num == 1 ? std::max(8, opts.ba_iterations) : std::max(6, opts.ba_iterations / 2),
                               opts.max_threads, cancel_flag);
 
         // Direct 3D-Track Guided RootSIFT PnP Rescue (can even absorb neighboring disconnected islands into Island 1!)
@@ -1850,6 +2096,7 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 run_bundle_adjustment(cams, Ks, init_focals, calib_groups, tracks, kp_to_track,
                                       features, registered, locked_cams, gauge_cam,
                                       !used_additive_seed, opts.enable_focal_refinement,
+                                      opts.enable_distortion_refinement && registered_count >= 5,
                                       opts.reproj_thresh_px, opts.min_triangulation_angle_deg, 6,
                                       opts.max_threads, cancel_flag);
             }
@@ -1857,7 +2104,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 run_bundle_adjustment(cams, Ks, init_focals, calib_groups, tracks, kp_to_track,
                                       features, registered, locked_cams, gauge_cam,
                                       !used_additive_seed, opts.enable_focal_refinement,
-                                      opts.reproj_thresh_px, opts.min_triangulation_angle_deg, 6,
+                                      opts.enable_distortion_refinement && registered_count >= 5,
+                                      opts.reproj_thresh_px * 0.85, opts.min_triangulation_angle_deg, 8,
                                       opts.max_threads, cancel_flag);
             }
         }
@@ -2108,6 +2356,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             isl.bbox_max = glm::max(isl.bbox_max, pose.position);
 
             result.refined_photo_focals_px[photos[i]->id] = Ks[i].fx;
+            result.refined_photo_k1[photos[i]->id] = Ks[i].k1;
+            result.refined_photo_k2[photos[i]->id] = Ks[i].k2;
             if (island_num == 1 && !photos[i]->camera_profile_id.empty()) {
                 const CameraProfile* cp = project.find_camera_profile(photos[i]->camera_profile_id);
                 double prof_f = Ks[i].fx;
@@ -2117,6 +2367,8 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                                          static_cast<double>(std::max(features[i].orig_width, features[i].orig_height)));
                 }
                 result.refined_profile_focals_px[photos[i]->camera_profile_id] = prof_f;
+                result.refined_profile_k1[photos[i]->camera_profile_id] = Ks[i].k1;
+                result.refined_profile_k2[photos[i]->camera_profile_id] = Ks[i].k2;
             }
         }
 
@@ -2207,6 +2459,15 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 if (!registered[static_cast<std::size_t>(pi)]) continue;
                 primary_track_refs.push_back({tr.xyz, features[static_cast<std::size_t>(pi)].keypoints[kpi].sift_desc});
             }
+            for (const auto& [cpid, fpx] : result.refined_profile_focals_px) {
+                const double rk1 = result.refined_profile_k1.count(cpid) ? result.refined_profile_k1[cpid] : 0.0;
+                const double rk2 = result.refined_profile_k2.count(cpid) ? result.refined_profile_k2[cpid] : 0.0;
+                char ibuf[192];
+                std::snprintf(ibuf, sizeof(ibuf),
+                              "Auto-calibracion intrinseca [%s]: f=%.1f px, k1=%.4f, k2=%.4f",
+                              cpid.c_str(), fpx, rk1, rk2);
+                result.logs.push_back(ibuf);
+            }
         }
         result.registered_photos = result.computed_poses.size();
     }
@@ -2265,6 +2526,12 @@ void apply_sfm_result_to_project(Project& project,
                     ph->intrinsics.fov_y_deg = glm::degrees(2.0 * std::atan(0.5 * static_cast<double>(ph->height) / fit->second));
                 }
             }
+            if (auto k1it = result.refined_photo_k1.find(pid); k1it != result.refined_photo_k1.end()) {
+                ph->intrinsics.k1 = k1it->second;
+            }
+            if (auto k2it = result.refined_photo_k2.find(pid); k2it != result.refined_photo_k2.end()) {
+                ph->intrinsics.k2 = k2it->second;
+            }
             project.mark_chunks_dirty_for_photo(group_id, pid);
         }
     }
@@ -2279,6 +2546,12 @@ void apply_sfm_result_to_project(Project& project,
                 if (cp->sensor_width_mm > 1.0 && ref_w > 1.0) {
                     cp->focal_mm = fpx * (cp->sensor_width_mm / std::max(ref_w, ref_h));
                 }
+            }
+            if (auto k1it = result.refined_profile_k1.find(cpid); k1it != result.refined_profile_k1.end()) {
+                cp->intrinsics.k1 = k1it->second;
+            }
+            if (auto k2it = result.refined_profile_k2.find(cpid); k2it != result.refined_profile_k2.end()) {
+                cp->intrinsics.k2 = k2it->second;
             }
         }
     }

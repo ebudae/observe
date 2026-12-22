@@ -3,7 +3,9 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -27,16 +29,74 @@ struct IntrinsicsMatrix {
     double fy = 1000.0;
     double cx = 640.0;
     double cy = 360.0;
+    double k1 = 0.0; // Radial lens distortion (2nd-order)
+    double k2 = 0.0; // Radial lens distortion (4th-order)
 
-    // Pixel (u right, v down) -> normalized camera ray direction (x_n, y_n, -1) in Observe (-Z forward, +Y up)
+    // Undistorts pixel (u right, v down) -> normalized pinhole ray (x_n, y_n, -1) in Observe (-Z forward, +Y up)
     [[nodiscard]] glm::dvec2 pixel_to_norm(const glm::dvec2& px) const noexcept {
-        return {(px.x - cx) / fx, (cy - px.y) / fy};
+        const double xd = (px.x - cx) / fx;
+        const double yd = (cy - px.y) / fy;
+        if (std::abs(k1) < 1e-10 && std::abs(k2) < 1e-10) {
+            return {xd, yd};
+        }
+        const double rd = std::hypot(xd, yd);
+        if (rd < 1e-10) return {xd, yd};
+        double r = std::min(rd, 1.8);
+        for (int it = 0; it < 6; ++it) {
+            const double r2 = r * r;
+            const double f = r * (1.0 + k1 * r2 + k2 * r2 * r2) - rd;
+            const double df = 1.0 + 3.0 * k1 * r2 + 5.0 * k2 * r2 * r2;
+            if (std::abs(df) < 1e-6) break;
+            const double step = std::clamp(f / df, -0.35, 0.35);
+            r = std::clamp(r - step, 0.0, 2.2);
+            if (std::abs(step) < 1e-10) break;
+        }
+        const double s = r / rd;
+        return {xd * s, yd * s};
     }
 
-    // Normalized camera point Xc (with Xc.z < 0 in front of camera) -> pixel (u right, v down)
+    // Projects camera point Xc (with Xc.z < 0 in front of camera) -> distorted pixel (u right, v down)
     [[nodiscard]] glm::dvec2 project_cam(const glm::dvec3& Xc) const noexcept {
         const double inv_d = 1.0 / (-Xc.z);
-        return {cx + fx * Xc.x * inv_d, cy - fy * Xc.y * inv_d};
+        const double xn = Xc.x * inv_d;
+        const double yn = Xc.y * inv_d;
+        if (std::abs(k1) < 1e-10 && std::abs(k2) < 1e-10) {
+            return {cx + fx * xn, cy - fy * yn};
+        }
+        const double r2 = std::min(xn * xn + yn * yn, 4.0);
+        const double rad = 1.0 + k1 * r2 + k2 * r2 * r2;
+        return {cx + fx * (xn * rad), cy - fy * (yn * rad)};
+    }
+
+    // Exact 2x3 analytical Jacobian d(u, v) / d(Xc) including radial distortion (k1, k2)
+    void project_jacobian_cam(const glm::dvec3& Xc, double Jp[2][3]) const noexcept {
+        const double inv_d = 1.0 / (-Xc.z);
+        const double xn = Xc.x * inv_d;
+        const double yn = Xc.y * inv_d;
+        if (std::abs(k1) < 1e-10 && std::abs(k2) < 1e-10) {
+            Jp[0][0] = fx * inv_d;
+            Jp[0][1] = 0.0;
+            Jp[0][2] = fx * xn * inv_d;
+            Jp[1][0] = 0.0;
+            Jp[1][1] = -fy * inv_d;
+            Jp[1][2] = -fy * yn * inv_d;
+            return;
+        }
+        const double r2_raw = xn * xn + yn * yn;
+        const double r2 = std::min(r2_raw, 4.0);
+        const double rad = 1.0 + k1 * r2 + k2 * r2 * r2;
+        const double drad_dr2 = (r2_raw < 4.0) ? (k1 + 2.0 * k2 * r2) : 0.0;
+        const double dxd_dxn = rad + 2.0 * xn * xn * drad_dr2;
+        const double dxd_dyn = 2.0 * xn * yn * drad_dr2;
+        const double dyd_dxn = dxd_dyn;
+        const double dyd_dyn = rad + 2.0 * yn * yn * drad_dr2;
+
+        Jp[0][0] = fx * dxd_dxn * inv_d;
+        Jp[0][1] = fx * dxd_dyn * inv_d;
+        Jp[0][2] = fx * (dxd_dxn * xn + dxd_dyn * yn) * inv_d;
+        Jp[1][0] = -fy * dyd_dxn * inv_d;
+        Jp[1][1] = -fy * dyd_dyn * inv_d;
+        Jp[1][2] = -fy * (dyd_dxn * xn + dyd_dyn * yn) * inv_d;
     }
 };
 

@@ -111,7 +111,8 @@ struct AppState {
     bool model_only_filter = false;
     bool hide_excluded_in_3d = true;
 
-    // Mesh reconstruction quality controls (Inspector -> Modelos)
+    // Mesh & MVS quality controls (Inspector -> Modelos)
+    int mvs_quality_preset = 1; // 0 = Rápido (400px/140k), 1 = Alto (540px/240k), 2 = Ultra (720px/350k)
     int mesh_grid_resolution = 160;
     int mesh_taubin_iterations = 8;
     bool mesh_clean_normals_and_shards = true;
@@ -811,6 +812,7 @@ bool action_start_sfm(AppState& state, bool additive_only) {
     observe::sfm::SfmOptions opts;
     opts.additive_only = additive_only;
     opts.enable_focal_refinement = true;
+    opts.enable_distortion_refinement = true;
 
     state.sfm_job_project_id = state.project.id;
     const bool started = state.sfm_runner.start(
@@ -847,6 +849,19 @@ bool action_start_dense_mvs(AppState& state) {
     }
 
     observe::sfm::MvsDenseOptions opts;
+    if (state.mvs_quality_preset == 0) {
+        opts.max_image_dim = 400;
+        opts.max_output_points = 140000;
+        opts.iterations = 3;
+    } else if (state.mvs_quality_preset == 2) {
+        opts.max_image_dim = 720;
+        opts.max_output_points = 350000;
+        opts.iterations = 4;
+    } else {
+        opts.max_image_dim = 540;
+        opts.max_output_points = 240000;
+        opts.iterations = 3;
+    }
     state.sfm_job_project_id = state.project.id;
     const bool started = state.sfm_runner.start_dense_mvs(
         state.project,
@@ -1178,7 +1193,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 0.6 — Fotogrametría Completa (SfM + MVS Denso + Malla 3D)",
+        "Observe 0.7 — Fotogrametría Calibrada (RootSIFT + Lente k1/k2 + MVS sin Distorsión + Malla TSDF)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -2389,8 +2404,31 @@ int main(int argc, char* argv[]) {
                         ImGui::TextDisabled("Sesión: %s  (%dx%d)", selected_photo->capture_session_id.c_str(),
                                             selected_photo->width, selected_photo->height);
                         if (!selected_photo->camera_profile_id.empty()) {
-                            const auto* cp = state.project.find_camera_profile(selected_photo->camera_profile_id);
+                            auto* cp = state.project.find_camera_profile(selected_photo->camera_profile_id);
                             ImGui::TextDisabled("Cámara: %s", cp ? cp->make_model.c_str() : selected_photo->camera_profile_id.c_str());
+                            if (cp) {
+                                ImGui::TextColored(ImVec4(0.68f, 0.86f, 0.98f, 1.0f),
+                                                   "Intrínsecas: f=%.0fpx (FOV %.1f°) | k1=%.3f, k2=%.3f",
+                                                   cp->intrinsics.focal_length_px, cp->intrinsics.fov_y_deg,
+                                                   cp->intrinsics.k1, cp->intrinsics.k2);
+                                if (ImGui::SmallButton("Resetear intrínsecas (re-calibrar en SfM)")) {
+                                    const int rw = cp->ref_width > 0 ? cp->ref_width : std::max(1, selected_photo->width);
+                                    const int rh = cp->ref_height > 0 ? cp->ref_height : std::max(1, selected_photo->height);
+                                    const double def_f = 0.85 * static_cast<double>(std::max(rw, rh));
+                                    cp->intrinsics.focal_length_px = def_f;
+                                    cp->intrinsics.fov_y_deg = glm::degrees(2.0 * std::atan(0.5 * static_cast<double>(rh) / def_f));
+                                    cp->intrinsics.k1 = 0.0;
+                                    cp->intrinsics.k2 = 0.0;
+                                    for (auto& ph_it : state.project.photos) {
+                                        if (ph_it.camera_profile_id == cp->id) {
+                                            ph_it.intrinsics.focal_length_px = def_f;
+                                            ph_it.intrinsics.k1 = 0.0;
+                                            ph_it.intrinsics.k2 = 0.0;
+                                        }
+                                    }
+                                    state.log("Intrínsecas reseteadas para perfil '" + cp->make_model + "' (pulsa Calcular SfM para auto-calibrar f, k1, k2).");
+                                }
+                            }
                         }
                         ImGui::TextColored(
                             selected_photo->integrated_in_model ? ImVec4(0.35f, 0.90f, 0.50f, 1.0f) : ImVec4(0.95f, 0.68f, 0.24f, 1.0f),
@@ -3017,10 +3055,21 @@ int main(int argc, char* argv[]) {
                 // ---- Tab 4: Models & Textures ----
                 if (ImGui::BeginTabItem("Modelos")) {
                     const bool busy_mod = state.sfm_runner.is_running();
+                    const char* mvs_presets[] = {
+                        "Rápido (400px, máx 140k pts)",
+                        "Alto (540px, máx 240k pts)",
+                        "Ultra (720px, máx 350k pts)"
+                    };
+                    ImGui::Combo("Calidad MVS", &state.mvs_quality_preset, mvs_presets, 3);
                     ImGui::SliderInt("Resolución TSDF", &state.mesh_grid_resolution, 96, 208, "%d vox");
                     ImGui::SliderInt("Suavizado Taubin", &state.mesh_taubin_iterations, 0, 16);
                     ImGui::Checkbox("Limpiar ruido, normales PCA y fragmentos", &state.mesh_clean_normals_and_shards);
                     ImGui::BeginDisabled(busy_mod);
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.58f, 0.72f, 1.0f));
+                    if (ImGui::Button("Reconstruir Nube Densa (MVS)", ImVec2(-1.0f, 0.0f))) {
+                        action_start_dense_mvs(state);
+                    }
+                    ImGui::PopStyleColor();
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.56f, 0.34f, 0.78f, 1.0f));
                     if (ImGui::Button("Generar Malla 3D (TSDF)", ImVec2(-1.0f, 0.0f))) {
                         action_start_mesh_reconstruct(state);
