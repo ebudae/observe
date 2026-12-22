@@ -1204,6 +1204,25 @@ void test_end_to_end_multiview_sfm_and_additive() {
 
         std::filesystem::remove_all(tmp_dir, tec);
     }
+
+    // Test 8: Negative-k2 radial distortion fold-back guard (prevents 60-80 deg off-axis rays folding back into image center!)
+    {
+        const IntrinsicsMatrix K_neg_k2{2172.0, 2172.0, 960.0, 1280.0, 0.1387, -0.1842};
+        // Valid in-FOV point near corner (r^2 ~ 0.32) must remain inside FOV and match exact polynomial
+        const glm::dvec3 X_in(0.35, 0.42, -1.0);
+        const glm::dvec2 p_in = K_neg_k2.project_cam(X_in);
+        check(K_neg_k2.is_in_fov_cam(X_in, 1920, 2560) &&
+              p_in.x > 0.0 && p_in.x < 1920.0 && p_in.y > 0.0 && p_in.y < 2560.0,
+              "Valid in-FOV point passes monotonicity-guarded projection cleanly");
+
+        // Extreme off-axis point at r^2 = 2.74 (where raw 1 + k1*r^2 + k2*r^4 < 0!) MUST be rejected and project outside image!
+        const glm::dvec3 X_fold(1.50, 0.70, -1.0);
+        const glm::dvec2 p_fold = K_neg_k2.project_cam(X_fold);
+        check(!K_neg_k2.is_in_fov_cam(X_fold, 1920, 2560) &&
+              (p_fold.x < 0.0 || p_fold.x >= 1920.0 || p_fold.y < 0.0 || p_fold.y >= 2560.0),
+              "Off-axis negative-k2 ray never folds back inside image (u=" + std::to_string(p_fold.x) +
+              ", v=" + std::to_string(p_fold.y) + ")");
+    }
 }
 
 } // namespace

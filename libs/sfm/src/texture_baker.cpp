@@ -290,11 +290,11 @@ void rasterize_view_zbuffer(TexView& v, const MeshPreview& mesh) {
     const std::size_t nv = mesh.vertices.size();
     const std::size_t nf = mesh.indices.size() / 3;
 
-    // Project all vertices once for this view
+    // Project all vertices once for this view (strictly within monotonic forward FOV cone)
     std::vector<glm::vec3> proj(nv, glm::vec3(0.0f, 0.0f, -1.0f));
     for (std::size_t i = 0; i < nv; ++i) {
         const glm::dvec3 Xc = v.ext.world_to_cam(glm::dvec3(mesh.vertices[i]));
-        if (Xc.z >= -1e-3) continue;
+        if (!v.K.is_in_fov_cam(Xc, v.w, v.h, 1.35)) continue;
         const glm::dvec2 p = v.K.project_cam(Xc);
         proj[i] = {static_cast<float>(p.x * v.z_scale_x),
                    static_cast<float>(p.y * v.z_scale_y),
@@ -347,7 +347,7 @@ void rasterize_view_zbuffer(TexView& v, const MeshPreview& mesh) {
 
 bool point_visible_in_view(const TexView& v, const glm::dvec3& Xw, glm::dvec2& out_px, double& out_d) noexcept {
     const glm::dvec3 Xc = v.ext.world_to_cam(Xw);
-    if (Xc.z >= -1e-3) return false;
+    if (!v.K.is_in_fov_cam(Xc, v.w, v.h, 1.25)) return false;
     out_d = -Xc.z;
     out_px = v.K.project_cam(Xc);
     if (out_px.x < 1.5 || out_px.x >= static_cast<double>(v.w) - 1.5 ||
@@ -502,11 +502,13 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
         const int vis_cnt = static_cast<int>(v0) + static_cast<int>(v1) + static_cast<int>(v2);
         if (strict_verts && vis_cnt < 2) return -1.0f;
         if (!strict_verts) {
-            // Still ensure vertices project inside image bounds
+            // Still ensure vertices project strictly inside monotonic forward FOV & image bounds
             const glm::dvec3 c0 = v.ext.world_to_cam(glm::dvec3(input_mesh.vertices[i0]));
             const glm::dvec3 c1 = v.ext.world_to_cam(glm::dvec3(input_mesh.vertices[i1]));
             const glm::dvec3 c2 = v.ext.world_to_cam(glm::dvec3(input_mesh.vertices[i2]));
-            if (c0.z >= -1e-3 || c1.z >= -1e-3 || c2.z >= -1e-3) return -1.0f;
+            if (!v.K.is_in_fov_cam(c0, v.w, v.h, 1.25) ||
+                !v.K.is_in_fov_cam(c1, v.w, v.h, 1.25) ||
+                !v.K.is_in_fov_cam(c2, v.w, v.h, 1.25)) return -1.0f;
             p0 = v.K.project_cam(c0); p1 = v.K.project_cam(c1); p2 = v.K.project_cam(c2);
             if (p0.x < 0 || p0.x >= v.w || p0.y < 0 || p0.y >= v.h ||
                 p1.x < 0 || p1.x >= v.w || p1.y < 0 || p1.y >= v.h ||

@@ -55,7 +55,28 @@ struct IntrinsicsMatrix {
         return {xd * s, yd * s};
     }
 
-    // Projects camera point Xc (with Xc.z < 0 in front of camera) -> distorted pixel (u right, v down)
+    // Returns true iff Xc lies strictly in front of the camera AND within the physically monotonic
+    // undistorted field-of-view cone (prevents negative-k2 Brown-Conrady fold-back of wide off-axis points!).
+    [[nodiscard]] bool is_in_fov_cam(const glm::dvec3& Xc, int img_w, int img_h, double margin_scale = 1.35) const noexcept {
+        if (Xc.z >= -1e-3 || img_w <= 0 || img_h <= 0 || fx <= 1e-6 || fy <= 1e-6) return false;
+        const double inv_d = 1.0 / (-Xc.z);
+        const double xn = Xc.x * inv_d;
+        const double yn = Xc.y * inv_d;
+        const double max_xn = std::max(cx, static_cast<double>(img_w) - cx) / fx;
+        const double max_yn = std::max(cy, static_cast<double>(img_h) - cy) / fy;
+        if (std::abs(xn) > max_xn * margin_scale || std::abs(yn) > max_yn * margin_scale) return false;
+        const double r2 = xn * xn + yn * yn;
+        if (r2 > (max_xn * max_xn + max_yn * max_yn) * (margin_scale * margin_scale)) return false;
+        if (std::abs(k1) >= 1e-10 || std::abs(k2) >= 1e-10) {
+            const double rad = 1.0 + k1 * r2 + k2 * r2 * r2;
+            const double d_rad = 1.0 + 3.0 * k1 * r2 + 5.0 * k2 * r2 * r2;
+            if (rad <= 0.30 || d_rad <= 0.15) return false;
+        }
+        return true;
+    }
+
+    // Projects camera point Xc (with Xc.z < 0 in front of camera) -> distorted pixel (u right, v down).
+    // Monotonicity-guarded so extreme off-axis rays with negative k2 never fold back into the image center!
     [[nodiscard]] glm::dvec2 project_cam(const glm::dvec3& Xc) const noexcept {
         const double inv_d = 1.0 / (-Xc.z);
         const double xn = Xc.x * inv_d;
@@ -63,8 +84,17 @@ struct IntrinsicsMatrix {
         if (std::abs(k1) < 1e-10 && std::abs(k2) < 1e-10) {
             return {cx + fx * xn, cy - fy * yn};
         }
-        const double r2 = std::min(xn * xn + yn * yn, 4.0);
-        const double rad = 1.0 + k1 * r2 + k2 * r2 * r2;
+        const double r2_raw = xn * xn + yn * yn;
+        if (r2_raw > 3.0) {
+            // Far off-axis ray: extrapolate outward with positive pinhole scale so it never folds back
+            return {cx + fx * xn, cy - fy * yn};
+        }
+        const double rad = 1.0 + k1 * r2_raw + k2 * r2_raw * r2_raw;
+        const double d_rad = 1.0 + 3.0 * k1 * r2_raw + 5.0 * k2 * r2_raw * r2_raw;
+        if (rad <= 0.30 || d_rad <= 0.15) {
+            // Past Brown-Conrady polynomial turnaround: keep ray strictly outward outside the sensor
+            return {cx + fx * xn, cy - fy * yn};
+        }
         return {cx + fx * (xn * rad), cy - fy * (yn * rad)};
     }
 
