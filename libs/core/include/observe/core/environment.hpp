@@ -45,7 +45,9 @@ struct MeshPreview {
     std::vector<glm::vec3> vertices;
     std::vector<glm::vec3> normals;  // Optional per-vertex normals
     std::vector<glm::vec3> colors;   // Optional per-vertex RGB colors [0..1]
+    std::vector<glm::vec2> uvs;      // Optional per-vertex UV coords [0..1] (top-left origin for PNG atlas)
     std::vector<std::uint32_t> indices; // Triangle indices
+    std::string texture_path;        // Optional baked photographic texture atlas (.png) path
 };
 
 // Non-destructive 3D semantic guide primitive (Blockout / Proxy) linked to an InstanceId.

@@ -38,6 +38,7 @@ bool SfmJobRunner::start(observe::core::Project project_snapshot,
         mvs_result_.reset();
         mesh_result_.reset();
         stitch_result_.reset();
+        texture_result_.reset();
         progress_.running = true;
         progress_.job_kind = ComputeJobKind::Sfm;
         progress_.fraction = 0.0f;
@@ -94,6 +95,7 @@ bool SfmJobRunner::start_dense_mvs(observe::core::Project project_snapshot,
         mvs_result_.reset();
         mesh_result_.reset();
         stitch_result_.reset();
+        texture_result_.reset();
         progress_.running = true;
         progress_.job_kind = ComputeJobKind::DenseMvs;
         progress_.fraction = 0.0f;
@@ -149,6 +151,7 @@ bool SfmJobRunner::start_mesh_reconstruct(observe::core::Project project_snapsho
         mvs_result_.reset();
         mesh_result_.reset();
         stitch_result_.reset();
+        texture_result_.reset();
         progress_.running = true;
         progress_.job_kind = ComputeJobKind::MeshReconstruct;
         progress_.fraction = 0.0f;
@@ -205,6 +208,7 @@ bool SfmJobRunner::start_visual_island_stitch(observe::core::Project project_sna
         mvs_result_.reset();
         mesh_result_.reset();
         stitch_result_.reset();
+        texture_result_.reset();
         progress_.running = true;
         progress_.job_kind = ComputeJobKind::IslandStitchVisual;
         progress_.fraction = 0.0f;
@@ -243,6 +247,65 @@ bool SfmJobRunner::start_visual_island_stitch(observe::core::Project project_sna
     return true;
 }
 
+bool SfmJobRunner::start_texture_bake(observe::core::Project project_snapshot,
+                                      std::string group_id,
+                                      std::filesystem::path project_root,
+                                      std::filesystem::path out_atlas_png,
+                                      observe::sfm::TextureBakeOptions options) {
+    if (running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    cancel_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
+        stitch_result_.reset();
+        texture_result_.reset();
+        progress_.running = true;
+        progress_.job_kind = ComputeJobKind::TextureBake;
+        progress_.fraction = 0.0f;
+        progress_.stage = "Iniciando Textura UV";
+        progress_.detail = "Cargando fotos calibradas para proyectar sobre la malla...";
+        progress_.group_id = group_id;
+    }
+    running_.store(true, std::memory_order_release);
+
+    worker_ = std::thread([this,
+                           proj = std::move(project_snapshot),
+                           gid = std::move(group_id),
+                           root = std::move(project_root),
+                           out_png = std::move(out_atlas_png),
+                           opts = std::move(options)]() mutable {
+        auto cb = [this](const observe::sfm::SfmProgress& p) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            progress_.fraction = p.fraction;
+            progress_.stage = p.stage;
+            progress_.detail = p.detail;
+        };
+
+        observe::sfm::TextureBakeResult tres = observe::sfm::MeshTextureBaker::bake_group_mesh_texture(
+            proj, gid, root, out_png, opts, &cancel_, cb);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            texture_result_ = std::move(tres);
+            progress_.running = false;
+            progress_.fraction = 1.0f;
+        }
+        running_.store(false, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::TextureBake), std::memory_order_release);
+    });
+
+    return true;
+}
+
 void SfmJobRunner::request_cancel() noexcept {
     cancel_.store(true, std::memory_order_release);
 }
@@ -259,6 +322,7 @@ void SfmJobRunner::cancel_and_join() {
     mvs_result_.reset();
     mesh_result_.reset();
     stitch_result_.reset();
+    texture_result_.reset();
     progress_.running = false;
     progress_.job_kind = ComputeJobKind::None;
 }
@@ -316,6 +380,20 @@ std::optional<VisualStitchJobResult> SfmJobRunner::take_finished_stitch_result()
     std::lock_guard<std::mutex> lk(mtx_);
     auto out = std::move(stitch_result_);
     stitch_result_.reset();
+    return out;
+}
+
+std::optional<observe::sfm::TextureBakeResult> SfmJobRunner::take_finished_texture_result() {
+    if (finished_kind_.load(std::memory_order_acquire) != static_cast<int>(ComputeJobKind::TextureBake)) {
+        return std::nullopt;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto out = std::move(texture_result_);
+    texture_result_.reset();
     return out;
 }
 

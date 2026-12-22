@@ -63,8 +63,18 @@ public:
                                 std::size_t active_group_idx,
                                 double blur_threshold);
 
-    // Optional callback invoked on the UI thread when PaTask requests `pipeline.run_sfm`.
+    // Optional callbacks invoked safely on the UI thread when PaTask requests pipeline/project actions.
+    struct ActionCallbacks {
+        std::function<bool(const std::string& project_name, const std::string& group_name)> project_new;
+        std::function<int(const std::string& folder_path)> import_folder;
+        std::function<bool(bool additive)> run_sfm;
+        std::function<bool(int quality_preset)> run_mvs; // 0=fast, 1=high, 2=ultra
+        std::function<bool(int grid_resolution, int taubin_iterations)> run_mesh;
+        std::function<bool(int atlas_size)> run_texture; // 1024 | 2048 | 4096
+        std::function<bool(const std::string& out_path)> export_mesh;
+    };
     void set_sfm_trigger_callback(std::function<bool(bool additive)> cb);
+    void set_action_callbacks(ActionCallbacks cbs);
 
     // Executes any remote PaTask commands safely on the UI thread (call once per frame).
     void pump_main_thread_commands(observe::core::Project& project,

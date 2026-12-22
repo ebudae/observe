@@ -30,3 +30,4 @@ Thumbs.db
 observe_workspace.observe.json
 *.log
 .observe_thumbs/
+/datasets/

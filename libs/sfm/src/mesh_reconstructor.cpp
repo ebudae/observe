@@ -1,4 +1,5 @@
 #include "observe/sfm/mesh_reconstructor.hpp"
+#include "observe/core/path_utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <queue>
 #include <unordered_map>
@@ -45,6 +47,14 @@ struct TsdfVoxel {
     float b_w = 0.0f;
     float color_w = 0.0f;
     float ground_w = 0.0f;
+    float smooth_tsdf = 0.0f;
+};
+
+struct TsdfBrick {
+    int bx = 0;
+    int by = 0;
+    int bz = 0;
+    std::array<TsdfVoxel, 512> v{};
 };
 
 struct CellKeyHash {
@@ -811,7 +821,7 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
         return out;
     }
 
-    const int target_res = std::clamp(opts.grid_resolution, 24, 208);
+    const int target_res = std::clamp(opts.grid_resolution, 24, 512);
     const float init_voxel_size = init_max_ext / static_cast<float>(target_res);
 
     // Measure empirical surface point spacing (fast 220-sample 6-NN) so SOR & TSDF splat never punch holes!
@@ -846,35 +856,47 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
         return out;
     }
 
+    // Sparse 8x8x8 brick TSDF: zero memory in empty air!
+    // Automatically tightens voxel size on wide outdoor scans (e.g. Monstree park + hero trunk) down to surface detail!
     float voxel_size = max_ext / static_cast<float>(target_res);
-    const glm::vec3 pad = glm::max(raw_ext * 0.04f, glm::vec3(voxel_size * 4.0f));
+    if (target_res >= 128 && pts.size() >= 25000 && med_d6 > 1e-4f && voxel_size > med_d6 * 1.15f) {
+        const float max_effective_res = std::min(640.0f, static_cast<float>(target_res) * 3.0f);
+        const float detail_vs = std::max(med_d6 * 0.90f, max_ext / max_effective_res);
+        voxel_size = std::min(voxel_size, detail_vs);
+    }
+    const glm::vec3 pad = glm::max(raw_ext * 0.03f, glm::vec3(voxel_size * 4.0f));
     bmin -= pad;
     bmax += pad;
 
-    auto compute_dims = [&](float vs, int& nx, int& ny, int& nz) {
-        const glm::vec3 ext = bmax - bmin;
-        nx = std::max(8, static_cast<int>(std::ceil(ext.x / vs)) + 2);
-        ny = std::max(8, static_cast<int>(std::ceil(ext.y / vs)) + 2);
-        nz = std::max(8, static_cast<int>(std::ceil(ext.z / vs)) + 2);
-    };
-
-    int nx = 0, ny = 0, nz = 0;
-    compute_dims(voxel_size, nx, ny, nz);
-    while (static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny) * static_cast<std::size_t>(nz) > 4800000ULL) {
-        voxel_size *= 1.08f;
-        compute_dims(voxel_size, nx, ny, nz);
-    }
+    const glm::vec3 ext = bmax - bmin;
+    const int nx = std::max(8, static_cast<int>(std::ceil(ext.x / voxel_size)) + 2);
+    const int ny = std::max(8, static_cast<int>(std::ceil(ext.y / voxel_size)) + 2);
+    const int nz = std::max(8, static_cast<int>(std::ceil(ext.z / voxel_size)) + 2);
     const float surf_spacing = std::max(voxel_size * 0.85f, med_d6 / 1.45f);
 
-    // Step 2: Splat oriented points into TSDF voxel volume with per-point adaptive tangential support & thin-wall protection!
-    report_prog(progress, 0.30f, "Malla 3D (TSDF)",
-                "Integrando " + std::to_string(pts.size()) + " pts en rejilla " +
+    // Step 2: Splat oriented points into Sparse 8x8x8 Voxel-Brick TSDF (zero empty-air allocation!)
+    report_prog(progress, 0.30f, "Malla 3D (TSDF Disperso)",
+                "Integrando " + std::to_string(pts.size()) + " pts en rejilla dispersa " +
                 std::to_string(nx) + "x" + std::to_string(ny) + "x" + std::to_string(nz) + "...");
 
-    const std::size_t total_voxels = static_cast<std::size_t>(nx) * ny * nz;
-    std::vector<TsdfVoxel> grid(total_voxels);
-    auto vidx = [&](int x, int y, int z) noexcept -> std::size_t {
-        return (static_cast<std::size_t>(z) * ny + static_cast<std::size_t>(y)) * nx + static_cast<std::size_t>(x);
+    std::unordered_map<std::uint64_t, std::unique_ptr<TsdfBrick>, CellKeyHash> bricks;
+    bricks.reserve(std::min<std::size_t>(pts.size() / 6 + 256, 32768));
+
+    auto get_or_create_brick = [&](int bx, int by, int bz) -> TsdfBrick* {
+        const std::uint64_t key = pack_grid_key(bx, by, bz);
+        auto it = bricks.find(key);
+        if (it != bricks.end()) return it->second.get();
+        auto nb = std::make_unique<TsdfBrick>();
+        nb->bx = bx; nb->by = by; nb->bz = bz;
+        TsdfBrick* ptr = nb.get();
+        bricks.emplace(key, std::move(nb));
+        return ptr;
+    };
+    auto find_voxel = [&](int x, int y, int z) noexcept -> const TsdfVoxel* {
+        if (x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz) return nullptr;
+        auto it = bricks.find(pack_grid_key(x >> 3, y >> 3, z >> 3));
+        if (it == bricks.end()) return nullptr;
+        return &it->second->v[((z & 7) << 6) | ((y & 7) << 3) | (x & 7)];
     };
 
     const bool sparse_input = (pts.size() < 10000);
@@ -893,13 +915,11 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
             return out;
         }
         const auto& p = pts[pi];
-        // Per-point adaptive tangential radius seals sparse walls/floor while keeping dense geometry razor-sharp!
         const float rad_perp_i = (p.local_spacing > 1e-5f)
             ? std::clamp(p.local_spacing * 1.55f, rad_perp_base, rad_perp_cap)
             : rad_perp_base;
         const float rad_perp2 = rad_perp_i * rad_perp_i;
         const float inv_2sigma2 = 0.5f / (rad_perp2 * 0.42f);
-        // Tighter behind-surface truncation prevents back faces of thin parts from poisoning front free space!
         const float trunc_front = trunc_base;
         const float trunc_back = std::min(trunc_base, std::max(voxel_size * 1.75f, rad_perp_i * 0.90f));
         const int reach = std::min(5, static_cast<int>(std::ceil(std::max(trunc_front, rad_perp_i) * inv_vs)));
@@ -921,13 +941,19 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
         const int z0 = std::max(0, cz - reach);
         const int z1 = std::min(nz - 1, cz + reach + 1);
 
+        int cached_bx = -1, cached_by = -1, cached_bz = -1;
+        TsdfBrick* cached_brick = nullptr;
+
         for (int z = z0; z <= z1; ++z) {
             const float vz = bmin.z + static_cast<float>(z) * voxel_size;
             const float dz = vz - p.pos.z;
+            const int bz = z >> 3;
+            const int lz_off = (z & 7) << 6;
             for (int y = y0; y <= y1; ++y) {
                 const float vy = bmin.y + static_cast<float>(y) * voxel_size;
                 const float dy = vy - p.pos.y;
-                const std::size_t row_off = (static_cast<std::size_t>(z) * ny + static_cast<std::size_t>(y)) * nx;
+                const int by = y >> 3;
+                const int lyz_off = lz_off | ((y & 7) << 3);
                 for (int x = x0; x <= x1; ++x) {
                     const float vx = bmin.x + static_cast<float>(x) * voxel_size;
                     const float dx = vx - p.pos.x;
@@ -941,13 +967,18 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
                     const float perp2 = px * px + py * py + pz * pz;
                     if (perp2 > rad_perp2) continue;
 
+                    const int bx = x >> 3;
+                    if (bx != cached_bx || by != cached_by || bz != cached_bz) {
+                        cached_brick = get_or_create_brick(bx, by, bz);
+                        cached_bx = bx; cached_by = by; cached_bz = bz;
+                    }
+
                     const float u_n = (sd >= 0.0f) ? (sd / trunc_front) : (-sd / trunc_back);
                     const float tsdf = std::clamp(sd / trunc_front, -1.0f, 1.0f);
-                    // Smooth quadratic falloff reaching 0 at truncation boundary eliminates thin-wall overshoot
                     const float w_n = (1.0f - u_n) * (1.0f - u_n);
                     const float w = p.weight * std::exp(-perp2 * inv_2sigma2) * (0.05f + 0.95f * w_n);
                     const float cw = w * std::exp(-sd * sd * inv_color_sigma2);
-                    TsdfVoxel& cell = grid[row_off + static_cast<std::size_t>(x)];
+                    TsdfVoxel& cell = cached_brick->v[static_cast<std::size_t>(lyz_off | (x & 7))];
                     cell.tsdf_w += w * tsdf;
                     cell.weight += w;
                     cell.r_w += cw * p.color.r;
@@ -966,54 +997,71 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
         return out;
     }
 
-    // Step 3: Conservative 1-voxel micro-gap bridging + 3x3x3 weighted Gaussian TSDF scalar pre-smoothing
-    report_prog(progress, 0.48f, "Malla 3D (Volumen)", "Suavizando campo volumétrico TSDF...");
+    // Step 3: Sparse 1-voxel micro-gap bridging + 3x3x3 weighted Gaussian TSDF scalar pre-smoothing
+    report_prog(progress, 0.48f, "Malla 3D (Volumen)", "Suavizando campo volumétrico TSDF disperso...");
     const float min_corner_w = (pts.size() >= 8000) ? 0.035f : 0.015f;
     {
-        // Bridge isolated 1-voxel pinholes only when surrounded by >= 13 valid 3x3x3 neighbors
+        auto lookup_in_or_out = [&](const TsdfBrick& brk, int lx, int ly, int lz, int x, int y, int z) noexcept -> const TsdfVoxel* {
+            if (static_cast<unsigned>(lx) < 8u && static_cast<unsigned>(ly) < 8u && static_cast<unsigned>(lz) < 8u) {
+                return &brk.v[static_cast<std::size_t>((lz << 6) | (ly << 3) | lx)];
+            }
+            return find_voxel(x, y, z);
+        };
+
         struct GapFill {
-            std::size_t idx;
+            TsdfVoxel* cell;
             float tsdf;
             glm::vec3 col;
             float gnd;
         };
         std::vector<GapFill> fills;
-        for (int z = 1; z < nz - 1; ++z) {
-            for (int y = 1; y < ny - 1; ++y) {
-                const std::size_t row = (static_cast<std::size_t>(z) * ny + static_cast<std::size_t>(y)) * nx;
-                for (int x = 1; x < nx - 1; ++x) {
-                    const std::size_t ci = row + static_cast<std::size_t>(x);
-                    if (grid[ci].weight >= min_corner_w) continue;
-                    int valid_nb = 0;
-                    float t_sum = 0.0f, g_sum = 0.0f, w_sum = 0.0f;
-                    glm::vec3 c_sum(0.0f);
-                    for (int dz = -1; dz <= 1; ++dz) {
-                        for (int dy = -1; dy <= 1; ++dy) {
-                            const std::size_t nrow = (static_cast<std::size_t>(z + dz) * ny + static_cast<std::size_t>(y + dy)) * nx;
-                            for (int dx = -1; dx <= 1; ++dx) {
-                                if (dx == 0 && dy == 0 && dz == 0) continue;
-                                const TsdfVoxel& nb = grid[nrow + static_cast<std::size_t>(x + dx)];
-                                if (nb.weight < min_corner_w) continue;
-                                ++valid_nb;
-                                const float nw = std::min(nb.weight, 2.0f);
-                                t_sum += (nb.tsdf_w / nb.weight) * nw;
-                                g_sum += (nb.ground_w / nb.weight) * nw;
-                                if (nb.color_w > 1e-6f) {
-                                    c_sum += glm::vec3(nb.r_w, nb.g_w, nb.b_w) * (nw / nb.color_w);
+        for (auto& [_, brk_ptr] : bricks) {
+            TsdfBrick& brk = *brk_ptr;
+            const int x_base = brk.bx << 3;
+            const int y_base = brk.by << 3;
+            const int z_base = brk.bz << 3;
+            for (int lz = 0; lz < 8; ++lz) {
+                const int z = z_base + lz;
+                if (z < 1 || z >= nz - 1) continue;
+                for (int ly = 0; ly < 8; ++ly) {
+                    const int y = y_base + ly;
+                    if (y < 1 || y >= ny - 1) continue;
+                    for (int lx = 0; lx < 8; ++lx) {
+                        const int x = x_base + lx;
+                        if (x < 1 || x >= nx - 1) continue;
+                        TsdfVoxel& cv = brk.v[static_cast<std::size_t>((lz << 6) | (ly << 3) | lx)];
+                        if (cv.weight >= min_corner_w) continue;
+
+                        int valid_nb = 0;
+                        float t_sum = 0.0f, g_sum = 0.0f, w_sum = 0.0f;
+                        glm::vec3 c_sum(0.0f);
+                        for (int dz = -1; dz <= 1; ++dz) {
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    if (dx == 0 && dy == 0 && dz == 0) continue;
+                                    const TsdfVoxel* nb = lookup_in_or_out(brk, lx + dx, ly + dy, lz + dz, x + dx, y + dy, z + dz);
+                                    if (!nb || nb->weight < min_corner_w) continue;
+                                    ++valid_nb;
+                                    const float nw = std::min(nb->weight, 2.0f);
+                                    t_sum += (nb->tsdf_w / nb->weight) * nw;
+                                    g_sum += (nb->ground_w / nb->weight) * nw;
+                                    if (nb->color_w > 1e-6f) {
+                                        c_sum += glm::vec3(nb->r_w, nb->g_w, nb->b_w) * (nw / nb->color_w);
+                                    }
+                                    w_sum += nw;
                                 }
-                                w_sum += nw;
                             }
                         }
-                    }
-                    if (valid_nb >= 13 && w_sum > 1e-6f) {
-                        fills.push_back({ci, t_sum / w_sum, c_sum / w_sum, g_sum / w_sum});
+                        if (valid_nb >= 13 && w_sum > 1e-6f) {
+                            fills.push_back({&cv, t_sum / w_sum, c_sum / w_sum, g_sum / w_sum});
+                        }
                     }
                 }
             }
         }
         const float fill_w = min_corner_w * 1.15f;
         for (const auto& gf : fills) {
-            TsdfVoxel& c = grid[gf.idx];
+            TsdfVoxel& c = *gf.cell;
             c.tsdf_w = gf.tsdf * fill_w;
             c.weight = fill_w;
             c.r_w = gf.col.r * fill_w;
@@ -1023,64 +1071,79 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
             c.ground_w = gf.gnd * fill_w;
         }
 
-        std::vector<float> smooth_tsdf(total_voxels, 0.0f);
         const float active_w = min_corner_w * 0.4f;
-        for (int z = 1; z < nz - 1; ++z) {
-            for (int y = 1; y < ny - 1; ++y) {
-                const std::size_t row = (static_cast<std::size_t>(z) * ny + static_cast<std::size_t>(y)) * nx;
-                for (int x = 1; x < nx - 1; ++x) {
-                    const TsdfVoxel& c = grid[row + static_cast<std::size_t>(x)];
-                    if (c.weight < active_w) continue;
+        for (auto& [_, brk_ptr] : bricks) {
+            TsdfBrick& brk = *brk_ptr;
+            const int x_base = brk.bx << 3;
+            const int y_base = brk.by << 3;
+            const int z_base = brk.bz << 3;
+            for (int lz = 0; lz < 8; ++lz) {
+                const int z = z_base + lz;
+                if (z < 1 || z >= nz - 1) continue;
+                for (int ly = 0; ly < 8; ++ly) {
+                    const int y = y_base + ly;
+                    if (y < 1 || y >= ny - 1) continue;
+                    for (int lx = 0; lx < 8; ++lx) {
+                        const int x = x_base + lx;
+                        if (x < 1 || x >= nx - 1) continue;
+                        TsdfVoxel& c = brk.v[static_cast<std::size_t>((lz << 6) | (ly << 3) | lx)];
+                        if (c.weight < active_w) continue;
 
-                    float num = 0.0f;
-                    float den = 0.0f;
-                    for (int dz = -1; dz <= 1; ++dz) {
-                        const float wz = (dz == 0) ? 2.0f : 1.0f;
-                        for (int dy = -1; dy <= 1; ++dy) {
-                            const float wzy = wz * ((dy == 0) ? 2.0f : 1.0f);
-                            const std::size_t nrow =
-                                (static_cast<std::size_t>(z + dz) * ny + static_cast<std::size_t>(y + dy)) * nx;
-                            for (int dx = -1; dx <= 1; ++dx) {
-                                const TsdfVoxel& nb = grid[nrow + static_cast<std::size_t>(x + dx)];
-                                if (nb.weight < active_w) continue;
-                                const float wk = wzy * ((dx == 0) ? 2.0f : 1.0f);
-                                const float nb_tsdf = nb.tsdf_w / nb.weight;
-                                const float wtot = wk * std::min(nb.weight, 4.0f);
-                                num += wtot * nb_tsdf;
-                                den += wtot;
+                        float num = 0.0f;
+                        float den = 0.0f;
+                        for (int dz = -1; dz <= 1; ++dz) {
+                            const float wz = (dz == 0) ? 2.0f : 1.0f;
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                const float wzy = wz * ((dy == 0) ? 2.0f : 1.0f);
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    const TsdfVoxel* nb = lookup_in_or_out(brk, lx + dx, ly + dy, lz + dz, x + dx, y + dy, z + dz);
+                                    if (!nb || nb->weight < active_w) continue;
+                                    const float wk = wzy * ((dx == 0) ? 2.0f : 1.0f);
+                                    const float nb_tsdf = nb->tsdf_w / nb->weight;
+                                    const float wtot = wk * std::min(nb->weight, 4.0f);
+                                    num += wtot * nb_tsdf;
+                                    den += wtot;
+                                }
                             }
                         }
-                    }
-                    if (den > 1e-6f) {
-                        smooth_tsdf[row + static_cast<std::size_t>(x)] = num / den;
+                        c.smooth_tsdf = (den > 1e-6f) ? (num / den) : (c.tsdf_w / c.weight);
                     }
                 }
             }
         }
-        for (int z = 1; z < nz - 1; ++z) {
-            for (int y = 1; y < ny - 1; ++y) {
-                const std::size_t row = (static_cast<std::size_t>(z) * ny + static_cast<std::size_t>(y)) * nx;
-                for (int x = 1; x < nx - 1; ++x) {
-                    TsdfVoxel& c = grid[row + static_cast<std::size_t>(x)];
-                    if (c.weight >= active_w) {
-                        c.tsdf_w = smooth_tsdf[row + static_cast<std::size_t>(x)] * c.weight;
+        for (auto& [_, brk_ptr] : bricks) {
+            TsdfBrick& brk = *brk_ptr;
+            const int x_base = brk.bx << 3;
+            const int y_base = brk.by << 3;
+            const int z_base = brk.bz << 3;
+            for (int lz = 0; lz < 8; ++lz) {
+                const int z = z_base + lz;
+                if (z < 1 || z >= nz - 1) continue;
+                for (int ly = 0; ly < 8; ++ly) {
+                    const int y = y_base + ly;
+                    if (y < 1 || y >= ny - 1) continue;
+                    for (int lx = 0; lx < 8; ++lx) {
+                        const int x = x_base + lx;
+                        if (x < 1 || x >= nx - 1) continue;
+                        TsdfVoxel& c = brk.v[static_cast<std::size_t>((lz << 6) | (ly << 3) | lx)];
+                        if (c.weight >= active_w) {
+                            c.tsdf_w = c.smooth_tsdf * c.weight;
+                        }
                     }
                 }
             }
         }
     }
 
-    // Step 4: Dual Surface Nets iso-surface extraction
+    // Step 4: Sparse Dual Surface Nets iso-surface extraction (iterates ONLY occupied bricks!)
     report_prog(progress, 0.62f, "Malla 3D (Superficie)", "Extrayendo isosuperficie TSDF y colores RGB...");
 
     const int cx_n = nx - 1;
     const int cy_n = ny - 1;
     const int cz_n = nz - 1;
     constexpr std::uint32_t kNoVert = 0xFFFFFFFFu;
-    std::vector<std::uint32_t> cell_vert(static_cast<std::size_t>(cx_n) * cy_n * cz_n, kNoVert);
-    auto cidx = [&](int x, int y, int z) noexcept -> std::size_t {
-        return (static_cast<std::size_t>(z) * cy_n + static_cast<std::size_t>(y)) * cx_n + static_cast<std::size_t>(x);
-    };
+    std::unordered_map<std::uint64_t, std::uint32_t, CellKeyHash> cell_vert;
+    cell_vert.reserve(pts.size() + 1024);
 
     static constexpr int kCornerOff[8][3] = {
         {0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
@@ -1095,71 +1158,94 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
     MeshPreview mesh;
     std::vector<float> vert_ground_ratio;
 
-    for (int z = 0; z < cz_n; ++z) {
-        if ((z & 7) == 0 && is_cancelled(cancel_flag)) {
+    std::size_t b_iter = 0;
+    for (const auto& [_, brk_ptr] : bricks) {
+        if ((b_iter++ & 63u) == 0u && is_cancelled(cancel_flag)) {
             out.cancelled = true;
             out.summary = "Reconstrucción de malla cancelada.";
             return out;
         }
-        for (int y = 0; y < cy_n; ++y) {
-            for (int x = 0; x < cx_n; ++x) {
-                float vals[8];
-                glm::vec3 cols[8];
-                float gnds[8];
-                int neg_cnt = 0;
-                bool valid = true;
-                for (int c = 0; c < 8; ++c) {
-                    const TsdfVoxel& v = grid[vidx(x + kCornerOff[c][0], y + kCornerOff[c][1], z + kCornerOff[c][2])];
-                    if (v.weight < min_corner_w) {
-                        valid = false;
-                        break;
+        const TsdfBrick& brk = *brk_ptr;
+        const int x_base = brk.bx << 3;
+        const int y_base = brk.by << 3;
+        const int z_base = brk.bz << 3;
+
+        for (int lz = 0; lz < 8; ++lz) {
+            const int z = z_base + lz;
+            if (z < 0 || z >= cz_n) continue;
+            for (int ly = 0; ly < 8; ++ly) {
+                const int y = y_base + ly;
+                if (y < 0 || y >= cy_n) continue;
+                for (int lx = 0; lx < 8; ++lx) {
+                    const int x = x_base + lx;
+                    if (x < 0 || x >= cx_n) continue;
+
+                    const TsdfVoxel& v0 = brk.v[static_cast<std::size_t>((lz << 6) | (ly << 3) | lx)];
+                    if (v0.weight < min_corner_w) continue;
+
+                    const bool inside_brick = (lx < 7 && ly < 7 && lz < 7);
+                    float vals[8];
+                    glm::vec3 cols[8];
+                    float gnds[8];
+                    int neg_cnt = 0;
+                    bool valid = true;
+                    for (int c = 0; c < 8; ++c) {
+                        const TsdfVoxel* vp = inside_brick
+                            ? &brk.v[static_cast<std::size_t>(((lz + kCornerOff[c][2]) << 6) |
+                                                              ((ly + kCornerOff[c][1]) << 3) |
+                                                              (lx + kCornerOff[c][0]))]
+                            : find_voxel(x + kCornerOff[c][0], y + kCornerOff[c][1], z + kCornerOff[c][2]);
+                        if (!vp || vp->weight < min_corner_w) {
+                            valid = false;
+                            break;
+                        }
+                        const float inv_w = 1.0f / vp->weight;
+                        const float inv_cw = (vp->color_w > 1e-6f) ? (1.0f / vp->color_w) : inv_w;
+                        vals[c] = vp->tsdf_w * inv_w;
+                        cols[c] = glm::vec3(vp->r_w * inv_cw, vp->g_w * inv_cw, vp->b_w * inv_cw);
+                        gnds[c] = vp->ground_w * inv_w;
+                        if (vals[c] < 0.0f) ++neg_cnt;
                     }
-                    const float inv_w = 1.0f / v.weight;
-                    const float inv_cw = (v.color_w > 1e-6f) ? (1.0f / v.color_w) : inv_w;
-                    vals[c] = v.tsdf_w * inv_w;
-                    cols[c] = glm::vec3(v.r_w * inv_cw, v.g_w * inv_cw, v.b_w * inv_cw);
-                    gnds[c] = v.ground_w * inv_w;
-                    if (vals[c] < 0.0f) ++neg_cnt;
+                    if (!valid || neg_cnt == 0 || neg_cnt == 8) continue;
+
+                    glm::vec3 acc_pos(0.0f);
+                    glm::vec3 acc_col(0.0f);
+                    float acc_gnd = 0.0f;
+                    int crossings = 0;
+
+                    for (int e = 0; e < 12; ++e) {
+                        const int a = kCubeEdges[e][0];
+                        const int b = kCubeEdges[e][1];
+                        const float va = vals[a];
+                        const float vb = vals[b];
+                        if ((va < 0.0f) == (vb < 0.0f)) continue;
+                        const float denom = vb - va;
+                        const float t = (std::abs(denom) > 1e-6f) ? std::clamp(-va / denom, 0.0f, 1.0f) : 0.5f;
+
+                        const glm::vec3 pa(static_cast<float>(x + kCornerOff[a][0]),
+                                           static_cast<float>(y + kCornerOff[a][1]),
+                                           static_cast<float>(z + kCornerOff[a][2]));
+                        const glm::vec3 pb(static_cast<float>(x + kCornerOff[b][0]),
+                                           static_cast<float>(y + kCornerOff[b][1]),
+                                           static_cast<float>(z + kCornerOff[b][2]));
+                        acc_pos += pa + t * (pb - pa);
+                        acc_col += cols[a] + t * (cols[b] - cols[a]);
+                        acc_gnd += gnds[a] + t * (gnds[b] - gnds[a]);
+                        ++crossings;
+                    }
+                    if (crossings == 0) continue;
+
+                    const float inv_c = 1.0f / static_cast<float>(crossings);
+                    const glm::vec3 grid_p = acc_pos * inv_c;
+                    const glm::vec3 world_p = bmin + grid_p * voxel_size;
+                    const glm::vec3 rgb = glm::clamp(acc_col * inv_c, glm::vec3(0.0f), glm::vec3(1.0f));
+
+                    const std::uint32_t vid = static_cast<std::uint32_t>(mesh.vertices.size());
+                    cell_vert.emplace(pack_grid_key(x, y, z), vid);
+                    mesh.vertices.push_back(world_p);
+                    mesh.colors.push_back(rgb);
+                    vert_ground_ratio.push_back(acc_gnd * inv_c);
                 }
-                if (!valid || neg_cnt == 0 || neg_cnt == 8) continue;
-
-                glm::vec3 acc_pos(0.0f);
-                glm::vec3 acc_col(0.0f);
-                float acc_gnd = 0.0f;
-                int crossings = 0;
-
-                for (int e = 0; e < 12; ++e) {
-                    const int a = kCubeEdges[e][0];
-                    const int b = kCubeEdges[e][1];
-                    const float va = vals[a];
-                    const float vb = vals[b];
-                    if ((va < 0.0f) == (vb < 0.0f)) continue;
-                    const float denom = vb - va;
-                    const float t = (std::abs(denom) > 1e-6f) ? std::clamp(-va / denom, 0.0f, 1.0f) : 0.5f;
-
-                    const glm::vec3 pa(static_cast<float>(x + kCornerOff[a][0]),
-                                       static_cast<float>(y + kCornerOff[a][1]),
-                                       static_cast<float>(z + kCornerOff[a][2]));
-                    const glm::vec3 pb(static_cast<float>(x + kCornerOff[b][0]),
-                                       static_cast<float>(y + kCornerOff[b][1]),
-                                       static_cast<float>(z + kCornerOff[b][2]));
-                    acc_pos += pa + t * (pb - pa);
-                    acc_col += cols[a] + t * (cols[b] - cols[a]);
-                    acc_gnd += gnds[a] + t * (gnds[b] - gnds[a]);
-                    ++crossings;
-                }
-                if (crossings == 0) continue;
-
-                const float inv_c = 1.0f / static_cast<float>(crossings);
-                const glm::vec3 grid_p = acc_pos * inv_c;
-                const glm::vec3 world_p = bmin + grid_p * voxel_size;
-                const glm::vec3 rgb = glm::clamp(acc_col * inv_c, glm::vec3(0.0f), glm::vec3(1.0f));
-
-                const std::uint32_t vid = static_cast<std::uint32_t>(mesh.vertices.size());
-                cell_vert[cidx(x, y, z)] = vid;
-                mesh.vertices.push_back(world_p);
-                mesh.colors.push_back(rgb);
-                vert_ground_ratio.push_back(acc_gnd * inv_c);
             }
         }
     }
@@ -1168,6 +1254,11 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
         out.error = "No se pudo extraer superficie continua del volumen TSDF (nube demasiado dispersa).";
         return out;
     }
+
+    auto lookup_cv = [&](int x, int y, int z) noexcept -> std::uint32_t {
+        auto it = cell_vert.find(pack_grid_key(x, y, z));
+        return (it != cell_vert.end()) ? it->second : kNoVert;
+    };
 
     auto emit_quad = [&](std::uint32_t v0, std::uint32_t v1, std::uint32_t v2, std::uint32_t v3, bool flip) {
         if (v0 == kNoVert || v1 == kNoVert || v2 == kNoVert || v3 == kNoVert) return;
@@ -1193,41 +1284,59 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
         }
     };
 
-    for (int z = 1; z < cz_n; ++z) {
-        for (int y = 1; y < cy_n; ++y) {
-            for (int x = 1; x < cx_n; ++x) {
-                const TsdfVoxel& va = grid[vidx(x, y, z)];
-                if (va.weight < min_corner_w) continue;
-                const bool a_neg = (va.tsdf_w < 0.0f);
+    for (const auto& [_, brk_ptr] : bricks) {
+        const TsdfBrick& brk = *brk_ptr;
+        const int x_base = brk.bx << 3;
+        const int y_base = brk.by << 3;
+        const int z_base = brk.bz << 3;
+        for (int lz = 0; lz < 8; ++lz) {
+            const int z = z_base + lz;
+            if (z < 1 || z >= cz_n) continue;
+            for (int ly = 0; ly < 8; ++ly) {
+                const int y = y_base + ly;
+                if (y < 1 || y >= cy_n) continue;
+                for (int lx = 0; lx < 8; ++lx) {
+                    const int x = x_base + lx;
+                    if (x < 1 || x >= cx_n) continue;
+                    const TsdfVoxel& va = brk.v[static_cast<std::size_t>((lz << 6) | (ly << 3) | lx)];
+                    if (va.weight < min_corner_w) continue;
+                    const bool a_neg = (va.tsdf_w < 0.0f);
 
-                if (x < cx_n) {
-                    const TsdfVoxel& vb = grid[vidx(x + 1, y, z)];
-                    if (vb.weight >= min_corner_w && a_neg != (vb.tsdf_w < 0.0f)) {
-                        emit_quad(cell_vert[cidx(x, y - 1, z - 1)],
-                                  cell_vert[cidx(x, y,     z - 1)],
-                                  cell_vert[cidx(x, y,     z    )],
-                                  cell_vert[cidx(x, y - 1, z    )],
-                                  !a_neg);
+                    if (x < cx_n) {
+                        const TsdfVoxel* vb = (lx < 7)
+                            ? &brk.v[static_cast<std::size_t>((lz << 6) | (ly << 3) | (lx + 1))]
+                            : find_voxel(x + 1, y, z);
+                        if (vb && vb->weight >= min_corner_w && a_neg != (vb->tsdf_w < 0.0f)) {
+                            emit_quad(lookup_cv(x, y - 1, z - 1),
+                                      lookup_cv(x, y,     z - 1),
+                                      lookup_cv(x, y,     z    ),
+                                      lookup_cv(x, y - 1, z    ),
+                                      !a_neg);
+                        }
                     }
-                }
-                if (y < cy_n) {
-                    const TsdfVoxel& vb = grid[vidx(x, y + 1, z)];
-                    if (vb.weight >= min_corner_w && a_neg != (vb.tsdf_w < 0.0f)) {
-                        emit_quad(cell_vert[cidx(x - 1, y, z - 1)],
-                                  cell_vert[cidx(x - 1, y, z    )],
-                                  cell_vert[cidx(x,     y, z    )],
-                                  cell_vert[cidx(x,     y, z - 1)],
-                                  !a_neg);
+                    if (y < cy_n) {
+                        const TsdfVoxel* vb = (ly < 7)
+                            ? &brk.v[static_cast<std::size_t>((lz << 6) | ((ly + 1) << 3) | lx)]
+                            : find_voxel(x, y + 1, z);
+                        if (vb && vb->weight >= min_corner_w && a_neg != (vb->tsdf_w < 0.0f)) {
+                            emit_quad(lookup_cv(x - 1, y, z - 1),
+                                      lookup_cv(x - 1, y, z    ),
+                                      lookup_cv(x,     y, z    ),
+                                      lookup_cv(x,     y, z - 1),
+                                      !a_neg);
+                        }
                     }
-                }
-                if (z < cz_n) {
-                    const TsdfVoxel& vb = grid[vidx(x, y, z + 1)];
-                    if (vb.weight >= min_corner_w && a_neg != (vb.tsdf_w < 0.0f)) {
-                        emit_quad(cell_vert[cidx(x - 1, y - 1, z)],
-                                  cell_vert[cidx(x,     y - 1, z)],
-                                  cell_vert[cidx(x,     y,     z)],
-                                  cell_vert[cidx(x - 1, y,     z)],
-                                  !a_neg);
+                    if (z < cz_n) {
+                        const TsdfVoxel* vb = (lz < 7)
+                            ? &brk.v[static_cast<std::size_t>(((lz + 1) << 6) | (ly << 3) | lx)]
+                            : find_voxel(x, y, z + 1);
+                        if (vb && vb->weight >= min_corner_w && a_neg != (vb->tsdf_w < 0.0f)) {
+                            emit_quad(lookup_cv(x - 1, y - 1, z),
+                                      lookup_cv(x,     y - 1, z),
+                                      lookup_cv(x,     y,     z),
+                                      lookup_cv(x - 1, y,     z),
+                                      !a_neg);
+                        }
                     }
                 }
             }
@@ -1265,6 +1374,7 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
     out.model.preview = std::move(mesh);
     out.vertex_count = out.model.preview.vertices.size();
     out.triangle_count = out.model.preview.indices.size() / 3;
+    out.voxel_size = voxel_size;
     out.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     out.success = true;
 
@@ -1409,6 +1519,7 @@ MeshReconstructResult MeshReconstructor::reconstruct_group_mesh(
         }
         total_pts += sub.input_points_used;
         total_outliers += sub.outliers_removed;
+        if (out.voxel_size <= 0.0f && sub.voxel_size > 0.0f) out.voxel_size = sub.voxel_size;
         ++built_islands;
         for (const auto& l : sub.logs) out.logs.push_back("[" + (iid.empty() ? "grupo" : iid) + "] " + l);
     }
@@ -1604,7 +1715,8 @@ bool export_mesh_ply(const MeshPreview& mesh,
 
 bool export_mesh_obj(const MeshPreview& mesh,
                      const std::filesystem::path& out_path,
-                     std::string* error_out) {
+                     std::string* error_out,
+                     const std::filesystem::path& texture_search_root) {
     const std::size_t nv = mesh.vertices.size();
     const std::size_t nf = mesh.indices.size() / 3;
     if (nv == 0 || nf == 0) {
@@ -1623,11 +1735,62 @@ bool export_mesh_obj(const MeshPreview& mesh,
 
     const bool has_normals = (mesh.normals.size() == nv);
     const bool has_colors = (mesh.colors.size() == nv);
+    const bool has_uvs = (mesh.uvs.size() == nv && !mesh.uvs.empty());
+
+    // Write companion .MTL + copy baked PNG texture alongside OBJ when UVs & texture_path are present!
+    std::string mtl_filename;
+    if (has_uvs && !mesh.texture_path.empty()) {
+        std::filesystem::path src_tex = path_from_utf8(mesh.texture_path);
+        std::error_code copy_ec;
+        if (src_tex.is_relative() && !std::filesystem::exists(src_tex, copy_ec)) {
+            copy_ec.clear();
+            if (!texture_search_root.empty() && std::filesystem::exists(texture_search_root / src_tex, copy_ec) && !copy_ec) {
+                src_tex = texture_search_root / src_tex;
+            } else {
+                copy_ec.clear();
+                if (out_path.has_parent_path() && std::filesystem::exists(out_path.parent_path() / src_tex, copy_ec) && !copy_ec) {
+                    src_tex = out_path.parent_path() / src_tex;
+                }
+            }
+        }
+        std::filesystem::path dst_tex_name = src_tex.filename();
+        if (dst_tex_name.empty()) dst_tex_name = out_path.stem().string() + "_albedo.png";
+        const std::filesystem::path dst_tex = out_path.parent_path() / dst_tex_name;
+        copy_ec.clear();
+        if (std::filesystem::exists(src_tex, copy_ec) && !copy_ec) {
+            const auto c_src = std::filesystem::weakly_canonical(src_tex, copy_ec);
+            const auto c_dst = std::filesystem::weakly_canonical(dst_tex, copy_ec);
+            if (c_src != c_dst) {
+                std::filesystem::copy_file(src_tex, dst_tex, std::filesystem::copy_options::overwrite_existing, copy_ec);
+            }
+        }
+        std::filesystem::path mtl_path = out_path;
+        mtl_path.replace_extension(".mtl");
+        mtl_filename = path_to_utf8(mtl_path.filename());
+        std::ofstream mofs(mtl_path, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (mofs) {
+            mofs << "# Material exported by Observe Photogrammetry\n";
+            mofs << "newmtl ObservePhotogrammetryMat\n";
+            mofs << "Ka 0.15 0.15 0.15\n";
+            mofs << "Kd 1.00 1.00 1.00\n";
+            mofs << "Ks 0.04 0.04 0.04\n";
+            mofs << "Ns 12.0\n";
+            mofs << "d 1.0\n";
+            mofs << "illum 1\n";
+            mofs << "map_Kd " << path_to_utf8(dst_tex_name) << "\n";
+        }
+    }
 
     std::string buf;
-    buf.reserve(std::min<std::size_t>((nv + nf) * 56 + 256, 32 * 1024 * 1024));
+    buf.reserve(std::min<std::size_t>((nv + nf) * 72 + 256, 32 * 1024 * 1024));
     buf += "# Exported by Observe Photogrammetry\n";
+    if (!mtl_filename.empty()) {
+        buf += "mtllib " + mtl_filename + "\n";
+    }
     buf += "o ObserveMesh\n";
+    if (!mtl_filename.empty()) {
+        buf += "usemtl ObservePhotogrammetryMat\n";
+    }
 
     char line[192];
     for (std::size_t i = 0; i < nv; ++i) {
@@ -1646,6 +1809,18 @@ bool export_mesh_obj(const MeshPreview& mesh,
             buf.clear();
         }
     }
+    if (has_uvs) {
+        for (std::size_t i = 0; i < nv; ++i) {
+            const glm::vec2& uv = mesh.uvs[i];
+            // Wavefront OBJ uses bottom-left V=0; PNG atlas uses top-left V=0 -> flip V = 1 - uv.y
+            const int len = std::snprintf(line, sizeof(line), "vt %.6f %.6f\n", uv.x, 1.0f - uv.y);
+            if (len > 0) buf.append(line, static_cast<std::size_t>(len));
+            if (buf.size() >= 4 * 1024 * 1024) {
+                ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+                buf.clear();
+            }
+        }
+    }
     if (has_normals) {
         for (std::size_t i = 0; i < nv; ++i) {
             const glm::vec3& n = mesh.normals[i];
@@ -1662,7 +1837,12 @@ bool export_mesh_obj(const MeshPreview& mesh,
         const unsigned i1 = mesh.indices[f * 3 + 1] + 1u;
         const unsigned i2 = mesh.indices[f * 3 + 2] + 1u;
         int len = 0;
-        if (has_normals) {
+        if (has_uvs && has_normals) {
+            len = std::snprintf(line, sizeof(line), "f %u/%u/%u %u/%u/%u %u/%u/%u\n",
+                                i0, i0, i0, i1, i1, i1, i2, i2, i2);
+        } else if (has_uvs) {
+            len = std::snprintf(line, sizeof(line), "f %u/%u %u/%u %u/%u\n", i0, i0, i1, i1, i2, i2);
+        } else if (has_normals) {
             len = std::snprintf(line, sizeof(line), "f %u//%u %u//%u %u//%u\n", i0, i0, i1, i1, i2, i2);
         } else {
             len = std::snprintf(line, sizeof(line), "f %u %u %u\n", i0, i1, i2);

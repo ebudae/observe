@@ -439,6 +439,100 @@ void OpenGLRenderBackend::draw_mesh_colored(const std::vector<glm::vec3>& vertic
     }
 }
 
+void OpenGLRenderBackend::draw_mesh_textured(const std::vector<glm::vec3>& vertices,
+                                             const std::vector<glm::vec3>& normals,
+                                             const std::vector<glm::vec2>& uvs,
+                                             const std::vector<std::uint32_t>& indices,
+                                             std::uint32_t texture_id,
+                                             const glm::mat4& world_transform,
+                                             float alpha) {
+    if (vertices.empty() || indices.size() < 3) return;
+    if (texture_id == 0 || uvs.size() != vertices.size()) {
+        draw_mesh_shaded(vertices, indices, world_transform, {0.72f, 0.76f, 0.82f}, alpha);
+        return;
+    }
+
+    const std::size_t nv = vertices.size();
+    const glm::mat3 m3(world_transform);
+    const float det = glm::determinant(m3);
+    const glm::mat3 normal_mat = (std::abs(det) > 1e-8f) ? glm::transpose(glm::inverse(m3)) : m3;
+    const glm::vec3 key_dir = glm::normalize(glm::vec3(0.42f, 0.82f, 0.38f));
+    const glm::vec3 fill_dir = glm::normalize(glm::vec3(-0.65f, 0.40f, -0.64f));
+
+    std::vector<glm::vec3> smooth_n;
+    const std::vector<glm::vec3>* n_ptr = nullptr;
+    if (normals.size() == nv) {
+        n_ptr = &normals;
+    } else {
+        smooth_n.assign(nv, glm::vec3(0.0f));
+        for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+            const auto i0 = indices[i];
+            const auto i1 = indices[i + 1];
+            const auto i2 = indices[i + 2];
+            if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+            const glm::vec3 fn = glm::cross(vertices[i1] - vertices[i0], vertices[i2] - vertices[i0]);
+            smooth_n[i0] += fn;
+            smooth_n[i1] += fn;
+            smooth_n[i2] += fn;
+        }
+        for (auto& n : smooth_n) {
+            const float l = glm::length(n);
+            n = (l > 1e-7f) ? (n / l) : glm::vec3(0.0f, 1.0f, 0.0f);
+        }
+        n_ptr = &smooth_n;
+    }
+
+    // Gentle studio lighting modulation so photographic albedo detail stays true and crisp
+    std::vector<glm::vec4> light_rgba(nv);
+    for (std::size_t i = 0; i < nv; ++i) {
+        glm::vec3 wn = normal_mat * (*n_ptr)[i];
+        const float wl = glm::length(wn);
+        wn = (wl > 1e-6f) ? (wn / wl) : glm::vec3(0.0f, 1.0f, 0.0f);
+        const float kd = glm::dot(wn, key_dir);
+        const float fd = glm::dot(wn, fill_dir);
+        const float key = std::max(0.0f, kd) + 0.25f * std::max(0.0f, -kd);
+        const float fill = std::max(0.0f, fd) + 0.18f * std::max(0.0f, -fd);
+        const float hemi = 0.5f + 0.5f * wn.y;
+        const float shade = std::clamp(0.70f + 0.24f * key + 0.08f * fill + 0.06f * hemi, 0.66f, 1.05f);
+        light_rgba[i] = glm::vec4(shade, shade, shade, alpha);
+    }
+
+    const bool translucent = (alpha < 0.99f);
+    if (translucent) {
+        glDepthMask(GL_FALSE);
+    }
+
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.0f, 1.0f);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture_id));
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+
+    glPushMatrix();
+    glMultMatrixf(glm::value_ptr(world_transform));
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+
+    glVertexPointer(3, GL_FLOAT, 0, vertices.data());
+    glTexCoordPointer(2, GL_FLOAT, 0, uvs.data());
+    glColorPointer(4, GL_FLOAT, 0, light_rgba.data());
+    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(indices.size()), GL_UNSIGNED_INT, indices.data());
+
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glPopMatrix();
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+
+    if (translucent) {
+        glDepthMask(GL_TRUE);
+    }
+}
+
 void OpenGLRenderBackend::draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,
                                               const std::vector<std::uint32_t>& indices,
                                               const glm::mat4& world_transform,

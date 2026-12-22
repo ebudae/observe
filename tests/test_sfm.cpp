@@ -1,3 +1,4 @@
+#include "observe/core/exif_reader.hpp"
 #include "observe/core/path_utf8.hpp"
 #include "observe/core/project.hpp"
 #include "observe/core/serialization.hpp"
@@ -6,6 +7,7 @@
 #include "observe/sfm/mvs_dense.hpp"
 #include "observe/sfm/sfm_engine.hpp"
 #include "observe/sfm/sfm_math.hpp"
+#include "observe/sfm/texture_baker.hpp"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -1035,11 +1037,342 @@ void test_end_to_end_multiview_sfm_and_additive() {
               "Thin double-sided wall survives PCA/TSDF without normal cancellation or Taubin rim shrinkage (tris=" +
               std::to_string(mres.triangle_count) + ", span_x=" + std::to_string(span_x) + "/1.20m)");
     }
+
+    // Test 6: Sparse 8x8x8 Voxel-Brick TSDF outdoor-span tightening (wide 16m AABB must keep fine hero resolution!)
+    {
+        std::vector<EnvironmentPoint> outdoor_pts;
+        // Dense hero monument (1.2m x 1.2m curved wall, 1.5cm spacing = ~6400 pts) + sparse park perimeter at +-8m (400 pts)
+        // Replicate enough points (>= 26k total) so the automatic outdoor-span voxel tightening kicks in!
+        for (int iy = 0; iy < 160; ++iy) {
+            for (int ix = 0; ix < 160; ++ix) {
+                const double u = static_cast<double>(ix) / 159.0;
+                const double v = static_cast<double>(iy) / 159.0;
+                const double x = -0.6 + 1.2 * u;
+                const double y = 0.0 + 1.2 * v;
+                const double z = 0.08 * std::sin(u * 3.1415926535) * std::sin(v * 3.1415926535);
+                EnvironmentPoint ep;
+                ep.position = {x, y, z};
+                ep.normal = {0.0f, 0.0f, 1.0f};
+                ep.has_normal = true;
+                ep.color = {0.55f + 0.2f * static_cast<float>(u), 0.48f, 0.36f};
+                outdoor_pts.push_back(ep);
+            }
+        }
+        // Distant park ground strip spanning X in [-8m, +8m] (16m total span!)
+        for (int ix = -40; ix <= 40; ++ix) {
+            for (int iz = 0; iz < 6; ++iz) {
+                EnvironmentPoint g;
+                g.position = {ix * 0.2, 0.0, 0.5 + iz * 0.2};
+                g.normal = {0.0f, 1.0f, 0.0f};
+                g.has_normal = true;
+                g.color = {0.42f, 0.50f, 0.34f};
+                g.semantic_class = SemanticClass::Ground;
+                outdoor_pts.push_back(g);
+            }
+        }
+        MeshReconstructOptions sopts;
+        sopts.grid_resolution = 160;
+        sopts.taubin_iterations = 4;
+        sopts.filter_outliers = true;
+        sopts.reestimate_coherent_normals = false;
+        const MeshReconstructResult sres = MeshReconstructor::reconstruct_from_points(
+            outdoor_pts, {{0.0, 0.8, 3.0}, {-4.0, 1.2, 3.0}, {4.0, 1.2, 3.0}}, sopts);
+        check(sres.success && sres.voxel_size < 0.045f && sres.triangle_count >= 5000,
+              "Sparse 8x8x8 TSDF tightens outdoor voxel size on 16m span (voxel=" +
+              std::to_string(sres.voxel_size) + "m, tris=" + std::to_string(sres.triangle_count) + ")");
+    }
+
+    // Test 7: UV Photographic Texture Atlas Baker + Rule R-05 + JSON roundtrip + OBJ/MTL/PNG export
+    {
+        // Build a simple calibrated 2-camera scene viewing a textured quad mesh in front of the cameras
+        Project pt;
+        pt.id = "tex-test";
+        pt.name = "Texture Test";
+        Group gt;
+        gt.id = "grp-tex";
+        gt.name = "Grupo Tex";
+        gt.kind = GroupKind::Atomic;
+
+        const int tw = 320, th = 240;
+        const IntrinsicsMatrix Kt{300.0, 300.0, 160.0, 120.0};
+        CameraPose c0 = CameraPose::look_at({-0.5, 0.5, 2.2}, {0.0, 0.5, 0.0}, Provenance::Computed);
+        CameraPose c1 = CameraPose::look_at({+0.5, 0.5, 2.2}, {0.0, 0.5, 0.0}, Provenance::Computed);
+
+        auto make_photo = [&](const std::string& pid, const CameraPose& cp) {
+            Photo ph;
+            ph.id = pid;
+            ph.name = pid + ".jpg";
+            ph.width = tw;
+            ph.height = th;
+            ph.intrinsics.focal_length_px = Kt.fx;
+            ph.intrinsics.cx = Kt.cx;
+            ph.intrinsics.cy = Kt.cy;
+            ph.computed_pose = cp;
+            return ph;
+        };
+        pt.photos.push_back(make_photo("tp0", c0));
+        pt.photos.push_back(make_photo("tp1", c1));
+        gt.photo_ids = {"tp0", "tp1"};
+
+        // Subdivided 10x10 front-facing mesh in [-0.6, +0.6] x [0, 1.0] at z=0
+        MeshPreview qmesh;
+        const int gn = 10;
+        for (int iy = 0; iy <= gn; ++iy) {
+            for (int ix = 0; ix <= gn; ++ix) {
+                const float u = static_cast<float>(ix) / static_cast<float>(gn);
+                const float v = static_cast<float>(iy) / static_cast<float>(gn);
+                qmesh.vertices.emplace_back(-0.6f + 1.2f * u, 1.0f * v, 0.0f);
+                qmesh.normals.emplace_back(0.0f, 0.0f, 1.0f);
+                qmesh.colors.emplace_back(0.5f, 0.5f, 0.5f);
+            }
+        }
+        for (int iy = 0; iy < gn; ++iy) {
+            for (int ix = 0; ix < gn; ++ix) {
+                const std::uint32_t a = static_cast<std::uint32_t>(iy * (gn + 1) + ix);
+                const std::uint32_t b = a + 1;
+                const std::uint32_t c = a + static_cast<std::uint32_t>(gn + 1);
+                const std::uint32_t d = c + 1;
+                qmesh.indices.push_back(a); qmesh.indices.push_back(b); qmesh.indices.push_back(d);
+                qmesh.indices.push_back(a); qmesh.indices.push_back(d); qmesh.indices.push_back(c);
+            }
+        }
+        ModelAsset ma;
+        ma.id = "mesh-reconstructed";
+        ma.name = "Malla Base";
+        ma.preview = qmesh;
+        gt.models.push_back(ma);
+        pt.groups.push_back(gt);
+
+        // Two colorful synthetic checkerboard photos
+        std::vector<unsigned char> img0(static_cast<std::size_t>(tw) * th * 4, 255);
+        std::vector<unsigned char> img1(static_cast<std::size_t>(tw) * th * 4, 255);
+        for (int y = 0; y < th; ++y) {
+            for (int x = 0; x < tw; ++x) {
+                const std::size_t o = (static_cast<std::size_t>(y) * tw + x) * 4;
+                const bool chk = (((x / 16) + (y / 16)) & 1) != 0;
+                img0[o + 0] = chk ? 220 : 40;
+                img0[o + 1] = chk ? 80  : 190;
+                img0[o + 2] = 60;
+                img1[o + 0] = chk ? 210 : 50;
+                img1[o + 1] = chk ? 90  : 185;
+                img1[o + 2] = 75;
+            }
+        }
+        std::vector<InMemoryImageView> tviews = {
+            {"tp0", img0.data(), tw, th},
+            {"tp1", img1.data(), tw, th}
+        };
+
+        std::error_code tec;
+        const auto tmp_dir = std::filesystem::temp_directory_path(tec) / "observe_tex_unit_test";
+        std::filesystem::create_directories(tmp_dir, tec);
+        const auto out_png = tmp_dir / "unit_albedo.png";
+        const auto out_obj = tmp_dir / "unit_mesh.obj";
+        const auto out_mtl = tmp_dir / "unit_mesh.mtl";
+
+        TextureBakeOptions topts;
+        topts.atlas_size = 512;
+        topts.max_photo_dim = 320;
+        const TextureBakeResult tres = MeshTextureBaker::bake_mesh_texture_from_rgba(
+            pt, "grp-tex", qmesh, tviews, out_png, topts);
+        check(tres.success && tres.textured_triangles == qmesh.indices.size() / 3 &&
+              tres.textured_mesh.uvs.size() == tres.textured_mesh.vertices.size() &&
+              std::filesystem::exists(out_png, tec),
+              "MeshTextureBaker projects all triangles into PNG UV atlas (" + tres.summary + ")");
+
+        apply_texture_bake_to_project(pt, "grp-tex", tres);
+        const std::string jstr = serialize_project_to_json(pt);
+        const auto pt_rt = deserialize_project_from_json(jstr);
+        check(pt_rt.has_value() && !pt_rt->groups.empty() && !pt_rt->groups[0].models.empty() &&
+              pt_rt->groups[0].models[0].preview.uvs.size() == tres.textured_mesh.uvs.size() &&
+              !pt_rt->groups[0].models[0].preview.texture_path.empty(),
+              "JSON serialization roundtrip preserves preview_uvs and preview_texture_path");
+
+        std::string oerr;
+        const bool obj_ok = export_mesh_obj(pt.groups[0].models[0].preview, out_obj, &oerr, tmp_dir);
+        std::string obj_head, mtl_text;
+        if (std::ifstream ifs(out_obj); ifs.is_open()) {
+            std::ostringstream ss; ss << ifs.rdbuf(); obj_head = ss.str();
+        }
+        if (std::ifstream ifs(out_mtl); ifs.is_open()) {
+            std::ostringstream ss; ss << ifs.rdbuf(); mtl_text = ss.str();
+        }
+        check(obj_ok && obj_head.find("mtllib unit_mesh.mtl") != std::string::npos &&
+              obj_head.find("\nvt ") != std::string::npos &&
+              mtl_text.find("map_Kd unit_albedo.png") != std::string::npos,
+              "export_mesh_obj emits textured .OBJ + .MTL + map_Kd .PNG cleanly");
+
+        std::filesystem::remove_all(tmp_dir, tec);
+    }
 }
 
 } // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc >= 3 && std::string(argv[1]) == "--bench-folder") {
+        const auto folder = observe::core::path_from_utf8(argv[2]);
+        const auto out_json = (argc >= 4)
+            ? observe::core::path_from_utf8(argv[3])
+            : (folder.parent_path() / "reconstructed.observe.json");
+        const std::string quality = (argc >= 5) ? std::string(argv[4]) : "high";
+
+        auto probe_jpeg_dims = [](const std::filesystem::path& p, int& w, int& h) -> bool {
+            std::ifstream ifs(p, std::ios::binary);
+            if (!ifs.is_open()) return false;
+            std::uint8_t sig[2]{};
+            if (!ifs.read(reinterpret_cast<char*>(sig), 2) || sig[0] != 0xFF || sig[1] != 0xD8) return false;
+            while (ifs.good()) {
+                int c = ifs.get();
+                if (c == EOF) break;
+                if (c != 0xFF) continue;
+                while ((c = ifs.get()) == 0xFF) {}
+                if (c == EOF || c == 0xD9 || c == 0xDA) break;
+                if (c == 0x01 || (c >= 0xD0 && c <= 0xD8)) continue;
+                const int b0 = ifs.get(), b1 = ifs.get();
+                if (b0 == EOF || b1 == EOF) break;
+                const std::uint16_t len = static_cast<std::uint16_t>((b0 << 8) | b1);
+                if (len < 2) break;
+                if ((c >= 0xC0 && c <= 0xC3) || (c >= 0xC5 && c <= 0xC7) ||
+                    (c >= 0xC9 && c <= 0xCB) || (c >= 0xCD && c <= 0xCF)) {
+                    std::uint8_t sof[5]{};
+                    if (ifs.read(reinterpret_cast<char*>(sof), 5)) {
+                        h = (sof[1] << 8) | sof[2];
+                        w = (sof[3] << 8) | sof[4];
+                        return (w > 0 && h > 0);
+                    }
+                    break;
+                }
+                ifs.seekg(static_cast<std::streamoff>(len - 2), std::ios::cur);
+            }
+            return false;
+        };
+
+        std::vector<std::filesystem::path> files;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(folder, ec)) {
+            if (ec || !e.is_regular_file()) continue;
+            std::string ext = e.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") files.push_back(e.path());
+        }
+        std::sort(files.begin(), files.end());
+        if (files.size() < 2) {
+            std::cerr << "[BENCH-FOLDER ERROR] Need >= 2 images in " << observe::core::path_to_utf8(folder) << "\n";
+            return 1;
+        }
+
+        Project proj;
+        proj.id = "proj-monstree";
+        proj.name = observe::core::path_to_utf8(folder.parent_path().filename());
+        proj.root_directory = observe::core::path_to_utf8(out_json.parent_path());
+        Group grp;
+        grp.id = "grp-01";
+        grp.name = "Grupo 1";
+        grp.kind = GroupKind::Atomic;
+        grp.folder_path = observe::core::path_to_utf8(folder);
+
+        for (const auto& fp : files) {
+            Photo ph;
+            ph.id = "photo-" + std::to_string(proj.photos.size() + 1);
+            ph.name = observe::core::path_to_utf8(fp.filename());
+            ph.file_path = observe::core::path_to_utf8(fp);
+            ph.capture_session_id = "session-grp-01";
+            int w = 1920, h = 1080;
+            const bool probed = probe_jpeg_dims(fp, w, h);
+            ph.width = w;
+            ph.height = h;
+            const ExifMetadata exif = read_jpeg_exif_file(fp);
+            if (probed && (exif.orientation == 6 || exif.orientation == 8)) std::swap(ph.width, ph.height);
+            CameraProfile& cp = proj.find_or_create_camera_profile_from_exif(exif, ph.width, ph.height);
+            ph.camera_profile_id = cp.id;
+            ph.intrinsics = cp.intrinsics;
+            grp.photo_ids.push_back(ph.id);
+            proj.photos.push_back(std::move(ph));
+        }
+        proj.groups.push_back(std::move(grp));
+
+        std::cout << "[BENCH] Loaded " << proj.photos.size() << " photos ("
+                  << proj.camera_profiles.size() << " EXIF camera profile(s)):\n";
+        for (const auto& cp : proj.camera_profiles) {
+            std::cout << "  Profile [" << cp.id << "]: " << cp.make_model << " "
+                      << cp.ref_width << "x" << cp.ref_height << " focal_mm=" << cp.focal_mm
+                      << " f_px=" << cp.intrinsics.focal_length_px << "\n";
+        }
+
+        SfmOptions sfm_opts;
+        const SfmResult sfm_res = SfmEngine::reconstruct_group(proj, "grp-01", out_json.parent_path(), sfm_opts);
+        for (const auto& l : sfm_res.logs) std::cout << "[SfM] " << l << "\n";
+        if (!sfm_res.success) {
+            std::cerr << "[SfM ERROR] " << sfm_res.error << "\n";
+            return 1;
+        }
+        apply_sfm_result_to_project(proj, "grp-01", sfm_res, false);
+
+        MvsDenseOptions mvs_opts;
+        if (quality == "fast") {
+            mvs_opts.max_image_dim = 400; mvs_opts.max_output_points = 140000; mvs_opts.iterations = 3;
+        } else if (quality == "ultra") {
+            mvs_opts.max_image_dim = 720; mvs_opts.max_output_points = 350000; mvs_opts.iterations = 4;
+        } else {
+            mvs_opts.max_image_dim = 540; mvs_opts.max_output_points = 240000; mvs_opts.iterations = 3;
+        }
+        const MvsDenseResult mvs_res = MvsDenseEngine::reconstruct_dense_group(proj, "grp-01", out_json.parent_path(), mvs_opts);
+        for (const auto& l : mvs_res.logs) std::cout << "[MVS] " << l << "\n";
+        if (mvs_res.success) {
+            apply_mvs_dense_to_project(proj, "grp-01", mvs_res);
+        }
+
+        MeshReconstructOptions mesh_opts;
+        mesh_opts.grid_resolution = 176;
+        mesh_opts.taubin_iterations = 8;
+        const MeshReconstructResult mesh_res = MeshReconstructor::reconstruct_group_mesh(proj, "grp-01", mesh_opts);
+        for (const auto& l : mesh_res.logs) std::cout << "[Mesh] " << l << "\n";
+        if (mesh_res.success) {
+            apply_mesh_result_to_project(proj, "grp-01", mesh_res);
+        }
+
+        bool tex_ok = false;
+        if (mesh_res.success) {
+            TextureBakeOptions tex_opts;
+            tex_opts.atlas_size = 2048;
+            tex_opts.max_photo_dim = 1600;
+            const std::filesystem::path out_png = out_json.parent_path() /
+                (observe::core::path_to_utf8(out_json.stem()) + "_albedo.png");
+            const TextureBakeResult tex_res = MeshTextureBaker::bake_group_mesh_texture(
+                proj, "grp-01", out_json.parent_path(), out_png, tex_opts);
+            for (const auto& l : tex_res.logs) std::cout << "[Texture] " << l << "\n";
+            if (!tex_res.success) {
+                std::cerr << "[Texture ERROR] " << tex_res.error << "\n";
+            } else {
+                apply_texture_bake_to_project(proj, "grp-01", tex_res);
+                tex_ok = true;
+            }
+        }
+
+        std::string err;
+        if (save_project_file(proj, out_json, &err)) {
+            std::cout << "[BENCH] Saved Observe project: " << observe::core::path_to_utf8(out_json) << "\n";
+        } else {
+            std::cerr << "[BENCH ERROR] Save failed: " << err << "\n";
+        }
+        if (mesh_res.success && !proj.groups.empty() && !proj.groups[0].models.empty()) {
+            const auto& final_preview = proj.groups[0].models.back().preview;
+            auto out_obj = out_json;
+            out_obj.replace_extension(".obj");
+            std::string perr;
+            if (export_mesh_obj(final_preview, out_obj, &perr, out_json.parent_path())) {
+                std::cout << "[BENCH] Exported OBJ" << (tex_ok ? " (+MTL+PNG)" : "")
+                          << ": " << observe::core::path_to_utf8(out_obj) << "\n";
+            }
+            auto out_ply = out_json;
+            out_ply.replace_extension(".ply");
+            if (export_mesh_ply(final_preview, out_ply, &perr)) {
+                std::cout << "[BENCH] Exported PLY mesh: " << observe::core::path_to_utf8(out_ply) << "\n";
+            }
+        }
+        return 0;
+    }
+
     if (argc >= 3 && std::string(argv[1]) == "--bench-project") {
         const auto ppath = observe::core::path_from_utf8(argv[2]);
         std::string err;
@@ -1062,6 +1395,38 @@ int main(int argc, char* argv[]) {
             std::cerr << "[SfM ERROR] " << res.error << "\n";
         }
         return res.success ? 0 : 1;
+    }
+
+    if (argc >= 3 && std::string(argv[1]) == "--retexture-project") {
+        const auto ppath = observe::core::path_from_utf8(argv[2]);
+        const int atlas_sz = (argc >= 4) ? std::clamp(std::atoi(argv[3]), 512, 4096) : 2048;
+        std::string err;
+        auto loaded = observe::core::load_project_file(ppath, &err);
+        if (!loaded || loaded->groups.empty()) {
+            std::cerr << "[RETEX ERROR] Failed to load project: " << err << "\n";
+            return 1;
+        }
+        const std::string gid = loaded->groups[0].id;
+        TextureBakeOptions topts;
+        topts.atlas_size = atlas_sz;
+        topts.max_photo_dim = (atlas_sz >= 4096) ? 2048 : 1600;
+        const auto out_png = ppath.parent_path() / (observe::core::path_to_utf8(ppath.stem()) + "_albedo.png");
+        const auto tres = MeshTextureBaker::bake_group_mesh_texture(*loaded, gid, ppath.parent_path(), out_png, topts);
+        for (const auto& l : tres.logs) std::cout << "[Texture] " << l << "\n";
+        if (!tres.success) {
+            std::cerr << "[Texture ERROR] " << tres.error << "\n";
+            return 1;
+        }
+        apply_texture_bake_to_project(*loaded, gid, tres);
+        if (!save_project_file(*loaded, ppath, &err)) {
+            std::cerr << "[RETEX ERROR] Save failed: " << err << "\n";
+            return 1;
+        }
+        auto out_obj = ppath;
+        out_obj.replace_extension(".obj");
+        (void)export_mesh_obj(loaded->groups[0].models.back().preview, out_obj, &err, ppath.parent_path());
+        std::cout << "[RETEX] Updated project + OBJ (+MTL+PNG): " << observe::core::path_to_utf8(out_obj) << "\n";
+        return 0;
     }
 
     std::cout << "=== Observe SfM Test Suite ===\n";

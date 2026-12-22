@@ -14,7 +14,7 @@ namespace observe::sfm {
 
 struct MeshReconstructOptions {
     std::string target_island_id;         // Empty = all visible islands (each in its own tight TSDF grid)
-    int grid_resolution = 160;            // Max voxel divisions per island along longest axis (32..208)
+    int grid_resolution = 176;            // Target voxel divisions per island along longest axis (32..512 sparse TSDF)
     float trunc_voxels = 2.4f;            // TSDF truncation band in voxels
     float tangential_voxels = 1.65f;      // Tangential splat radius in voxels (auto-widened for sparse clouds)
     int taubin_iterations = 8;            // Edge-preserving non-shrinking Taubin smoothing passes
@@ -38,6 +38,7 @@ struct MeshReconstructResult {
     std::size_t outliers_removed = 0;
     std::size_t vertex_count = 0;
     std::size_t triangle_count = 0;
+    float voxel_size = 0.0f;
     double elapsed_seconds = 0.0;
 };
 
@@ -79,6 +80,7 @@ void apply_mesh_result_to_project(observe::core::Project& project,
 // Exports a colored triangle mesh to Wavefront OBJ (with per-vertex RGB `v x y z r g b` + normals `vn`).
 [[nodiscard]] bool export_mesh_obj(const observe::core::MeshPreview& mesh,
                                    const std::filesystem::path& out_path,
-                                   std::string* error_out = nullptr);
+                                   std::string* error_out = nullptr,
+                                   const std::filesystem::path& texture_search_root = {});
 
 } // namespace observe::sfm

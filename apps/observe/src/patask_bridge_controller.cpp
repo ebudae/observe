@@ -247,6 +247,7 @@ struct ObservePataskBridge::Impl {
     const std::function<void(const std::string&)>* active_log_fn = nullptr;
     bool* active_mutated_flag = nullptr;
     std::function<bool(bool)> sfm_trigger_cb;
+    ActionCallbacks action_cbs;
 
     std::unique_ptr<patask::core::Client> client;
 
@@ -262,7 +263,7 @@ struct ObservePataskBridge::Impl {
     void rebuild_client_locked() {
         patask::core::Config cfg;
         cfg.toolName = "Observe";
-        cfg.toolVersion = "0.1.0";
+        cfg.toolVersion = "0.9.0";
         cfg.toolKind = "3d";
         cfg.hostName = "Observe Desktop";
         cfg.deviceName = get_computer_name_utf8();
@@ -591,6 +592,161 @@ struct ObservePataskBridge::Impl {
                 }
                 return patask::core::CommandResult::success(
                     std::string("{\"started\":true,\"additive\":") + (additive ? "true}" : "false}"));
+            });
+
+        // 9. project.new (mutating: creates a fresh clean project with an atomic group)
+        client->registerCommand(
+            {"project.new", "Nuevo Proyecto Observe",
+             "Crea un proyecto vacío listo para importar fotos con EXIF y reconstruir.",
+             true,
+             {{"name", "string", "Nombre del proyecto", false},
+              {"group_name", "string", "Nombre del grupo inicial", false}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!action_cbs.project_new) {
+                    return patask::core::CommandResult::failure("project.new callback not wired.");
+                }
+                std::string pname = "Proyecto PaTask";
+                std::string gname = "Grupo 1";
+                rapidjson::Document pd;
+                if (!pd.Parse(params_json.c_str()).HasParseError() && pd.IsObject()) {
+                    if (pd.HasMember("name") && pd["name"].IsString() && pd["name"].GetStringLength() > 0) {
+                        pname = pd["name"].GetString();
+                    }
+                    if (pd.HasMember("group_name") && pd["group_name"].IsString() && pd["group_name"].GetStringLength() > 0) {
+                        gname = pd["group_name"].GetString();
+                    }
+                }
+                if (!action_cbs.project_new(pname, gname)) {
+                    return patask::core::CommandResult::failure("No se pudo crear el proyecto (puede haber un cálculo en curso).");
+                }
+                if (active_mutated_flag) *active_mutated_flag = true;
+                return patask::core::CommandResult::success(
+                    "{\"created\":true,\"name\":\"" + patask::core::detail::jsonEscape(pname) + "\"}");
+            });
+
+        // 10. photos.import_folder (mutating: imports all images from a local directory with EXIF parsing)
+        client->registerCommand(
+            {"photos.import_folder", "Importar Carpeta de Fotos",
+             "Importa todas las fotos (.jpg/.png) de una carpeta local leyendo EXIF y perfil de cámara.",
+             true,
+             {{"folder_path", "string", "Ruta absoluta de la carpeta con fotos", true}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!action_cbs.import_folder) {
+                    return patask::core::CommandResult::failure("photos.import_folder callback not wired.");
+                }
+                rapidjson::Document pd;
+                if (pd.Parse(params_json.c_str()).HasParseError() || !pd.IsObject() ||
+                    !pd.HasMember("folder_path") || !pd["folder_path"].IsString()) {
+                    return patask::core::CommandResult::failure("folder_path is required.");
+                }
+                const std::string folder = pd["folder_path"].GetString();
+                const int imported = action_cbs.import_folder(folder);
+                if (imported <= 0) {
+                    return patask::core::CommandResult::failure("No se importaron imágenes desde la carpeta indicada.");
+                }
+                if (active_mutated_flag) *active_mutated_flag = true;
+                return patask::core::CommandResult::success("{\"imported_count\":" + std::to_string(imported) + "}");
+            });
+
+        // 11. pipeline.run_mvs (mutating: launches async Semantic PatchMatch Dense MVS)
+        client->registerCommand(
+            {"pipeline.run_mvs", "Reconstruir Nube Densa (MVS)",
+             "Inicia el motor MVS denso en segundo plano sobre las cámaras SfM calculadas.",
+             true,
+             {{"quality", "string", "fast | high | ultra (por defecto high)", false}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!action_cbs.run_mvs) {
+                    return patask::core::CommandResult::failure("pipeline.run_mvs callback not wired.");
+                }
+                int preset = 1;
+                rapidjson::Document pd;
+                if (!pd.Parse(params_json.c_str()).HasParseError() && pd.IsObject() &&
+                    pd.HasMember("quality") && pd["quality"].IsString()) {
+                    const std::string q = pd["quality"].GetString();
+                    if (q == "fast") preset = 0;
+                    else if (q == "ultra") preset = 2;
+                    else preset = 1;
+                }
+                if (!action_cbs.run_mvs(preset)) {
+                    return patask::core::CommandResult::failure("No se pudo iniciar MVS denso (cálculo en curso o faltan poses SfM).");
+                }
+                return patask::core::CommandResult::success("{\"started\":true,\"quality_preset\":" + std::to_string(preset) + "}");
+            });
+
+        // 12. pipeline.run_mesh (mutating: launches async TSDF Colored 3D Mesh reconstruction)
+        client->registerCommand(
+            {"pipeline.run_mesh", "Generar Malla 3D (TSDF)",
+             "Genera la malla 3D coloreada y suavizada desde la nube densa del grupo activo.",
+             true,
+             {{"grid_resolution", "number", "Resolución TSDF dispersa en vóxeles (96..384, por defecto 176)", false},
+              {"taubin_iterations", "number", "Pasadas de suavizado Taubin (0..16, por defecto 8)", false}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!action_cbs.run_mesh) {
+                    return patask::core::CommandResult::failure("pipeline.run_mesh callback not wired.");
+                }
+                int res = 176;
+                int taubin = 8;
+                rapidjson::Document pd;
+                if (!pd.Parse(params_json.c_str()).HasParseError() && pd.IsObject()) {
+                    if (pd.HasMember("grid_resolution") && pd["grid_resolution"].IsInt()) {
+                        res = std::clamp(pd["grid_resolution"].GetInt(), 64, 384);
+                    }
+                    if (pd.HasMember("taubin_iterations") && pd["taubin_iterations"].IsInt()) {
+                        taubin = std::clamp(pd["taubin_iterations"].GetInt(), 0, 16);
+                    }
+                }
+                if (!action_cbs.run_mesh(res, taubin)) {
+                    return patask::core::CommandResult::failure("No se pudo iniciar Malla 3D (cálculo en curso o faltan puntos 3D).");
+                }
+                return patask::core::CommandResult::success(
+                    "{\"started\":true,\"grid_resolution\":" + std::to_string(res) + "}");
+            });
+
+        // 13. pipeline.run_texture (mutating: launches async UV Photographic Texture Atlas Baking)
+        client->registerCommand(
+            {"pipeline.run_texture", "Texturizar Malla 3D (Atlas UV)",
+             "Proyecta las fotos calibradas sobre la malla 3D generando un atlas fotográfico PNG con UVs (R-05).",
+             true,
+             {{"atlas_size", "number", "Tamaño del atlas PNG en píxeles (1024, 2048 o 4096)", false}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!action_cbs.run_texture) {
+                    return patask::core::CommandResult::failure("pipeline.run_texture callback not wired.");
+                }
+                int atlas_sz = 2048;
+                rapidjson::Document pd;
+                if (!pd.Parse(params_json.c_str()).HasParseError() && pd.IsObject() &&
+                    pd.HasMember("atlas_size") && pd["atlas_size"].IsInt()) {
+                    const int v = pd["atlas_size"].GetInt();
+                    atlas_sz = (v <= 1024) ? 1024 : (v >= 4096 ? 4096 : 2048);
+                }
+                if (!action_cbs.run_texture(atlas_sz)) {
+                    return patask::core::CommandResult::failure("No se pudo iniciar Textura UV (cálculo en curso, sin malla o sin cámaras SfM).");
+                }
+                return patask::core::CommandResult::success(
+                    "{\"started\":true,\"atlas_size\":" + std::to_string(atlas_sz) + "}");
+            });
+
+        // 14. export.mesh (mutating: exports active group's reconstructed mesh to .ply or .obj+.mtl+.png)
+        client->registerCommand(
+            {"export.mesh", "Exportar Malla 3D (.PLY / .OBJ)",
+             "Exporta la malla 3D reconstruida del grupo activo a un archivo .ply o .obj.",
+             true,
+             {{"out_path", "string", "Ruta absoluta de salida (.ply o .obj)", true}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!action_cbs.export_mesh) {
+                    return patask::core::CommandResult::failure("export.mesh callback not wired.");
+                }
+                rapidjson::Document pd;
+                if (pd.Parse(params_json.c_str()).HasParseError() || !pd.IsObject() ||
+                    !pd.HasMember("out_path") || !pd["out_path"].IsString()) {
+                    return patask::core::CommandResult::failure("out_path is required.");
+                }
+                const std::string op = pd["out_path"].GetString();
+                if (!action_cbs.export_mesh(op)) {
+                    return patask::core::CommandResult::failure("No se pudo exportar la malla 3D (verifica que exista una malla reconstruida).");
+                }
+                return patask::core::CommandResult::success(
+                    "{\"exported\":true,\"path\":\"" + patask::core::detail::jsonEscape(op) + "\"}");
             });
     }
 
@@ -1003,17 +1159,22 @@ void ObservePataskBridge::update_scene_telemetry(const observe::core::Project& p
                                                  double blur_threshold) {
     if (!impl_->client) return;
 
-    std::size_t blurry = 0, excluded = 0, priors = 0, guides = 0;
+    std::size_t blurry = 0, excluded = 0, priors = 0, registered = 0, guides = 0;
+    std::size_t dense_pts = 0, mesh_tris = 0, islands = 0;
     for (const auto& ph : project.photos) {
         if (ph.sharpness_score >= 0.0 && ph.sharpness_score < blur_threshold) ++blurry;
         if (ph.excluded_blurry) ++excluded;
         if (ph.prior_pose.has_value()) ++priors;
+        if (ph.computed_pose.has_value()) ++registered;
     }
     std::string group_name = "-";
     if (!project.groups.empty()) {
         const auto& g = project.groups[active_group_idx % project.groups.size()];
         group_name = g.name;
         guides = g.environment.guide_objects.size();
+        dense_pts = g.environment.points.size();
+        islands = g.environment.islands.size();
+        for (const auto& m : g.models) mesh_tris += m.preview.indices.size() / 3;
     }
 
     impl_->client->setContext({
@@ -1022,14 +1183,23 @@ void ObservePataskBridge::update_scene_telemetry(const observe::core::Project& p
         {"default_class", std::string(to_string(project.default_unassigned_class))}
     });
     impl_->client->setMetric("observe:photos_total", static_cast<double>(project.photos.size()), "photos");
+    impl_->client->setMetric("observe:photos_registered", static_cast<double>(registered), "photos");
     impl_->client->setMetric("observe:photos_blurry", static_cast<double>(blurry), "photos");
     impl_->client->setMetric("observe:photos_excluded", static_cast<double>(excluded), "photos");
     impl_->client->setMetric("observe:photos_with_prior", static_cast<double>(priors), "photos");
     impl_->client->setMetric("observe:guides_3d", static_cast<double>(guides), "guides");
+    impl_->client->setMetric("observe:islands", static_cast<double>(islands), "islands");
+    impl_->client->setMetric("observe:points_3d", static_cast<double>(dense_pts), "points");
+    impl_->client->setMetric("observe:mesh_triangles", static_cast<double>(mesh_tris), "tris");
 }
 
 void ObservePataskBridge::set_sfm_trigger_callback(std::function<bool(bool additive)> cb) {
     impl_->sfm_trigger_cb = std::move(cb);
+}
+
+void ObservePataskBridge::set_action_callbacks(ActionCallbacks cbs) {
+    impl_->sfm_trigger_cb = cbs.run_sfm;
+    impl_->action_cbs = std::move(cbs);
 }
 
 void ObservePataskBridge::pump_main_thread_commands(observe::core::Project& project,
@@ -1141,6 +1311,7 @@ void ObservePataskBridge::set_api_base_url(const std::string&) {}
 void ObservePataskBridge::set_control_mode(const std::string&) {}
 void ObservePataskBridge::update_scene_telemetry(const observe::core::Project&, std::size_t, double) {}
 void ObservePataskBridge::set_sfm_trigger_callback(std::function<bool(bool)>) {}
+void ObservePataskBridge::set_action_callbacks(ActionCallbacks) {}
 void ObservePataskBridge::pump_main_thread_commands(observe::core::Project&, std::size_t, double,
                                                     const std::function<void(const std::string&)>&, bool&) {}
 int ObservePataskBridge::apply_pending_suggestions(observe::core::Project&, std::size_t, double,

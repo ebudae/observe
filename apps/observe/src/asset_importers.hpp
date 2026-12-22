@@ -74,6 +74,12 @@ public:
     // High-res texture (~1600px max) for the single active photo in the 2D Layer Editor.
     const LoadedTexture& get_or_load(const observe::core::Photo& photo,
                                      const std::filesystem::path& project_root);
+
+    // Baked 3D mesh UV texture atlas loader & cache (full atlas resolution up to GPU limit).
+    const LoadedTexture* get_mesh_texture(const std::string& texture_path,
+                                          const std::filesystem::path& project_root);
+    void invalidate_mesh_texture(const std::string& texture_path);
+
     void clear();
     void shutdown();
 
@@ -109,6 +115,7 @@ private:
     void worker_loop();
 
     std::unordered_map<std::string, LoadedTexture> thumb_cache_;
+    std::unordered_map<std::string, LoadedTexture> mesh_tex_cache_;
     std::string active_full_key_;
     LoadedTexture active_full_tex_;
 

@@ -16,6 +16,7 @@
 #include "observe/sfm/mesh_reconstructor.hpp"
 #include "observe/sfm/mvs_dense.hpp"
 #include "observe/sfm/sfm_engine.hpp"
+#include "observe/sfm/texture_baker.hpp"
 
 #include <SDL2/SDL.h>
 #include <glm/gtc/quaternion.hpp>
@@ -106,16 +107,18 @@ struct AppState {
     float camera_frustum_scale = 0.28f;
     bool show_point_cloud = true;
     bool show_models_solid = true;
+    bool show_mesh_texture = true;
     bool show_models_wireframe = true;
     bool show_grid = true;
     bool model_only_filter = false;
     bool hide_excluded_in_3d = true;
 
-    // Mesh & MVS quality controls (Inspector -> Modelos)
+    // Mesh, MVS & UV Texture quality controls (Inspector -> Modelos)
     int mvs_quality_preset = 1; // 0 = Rápido (400px/140k), 1 = Alto (540px/240k), 2 = Ultra (720px/350k)
-    int mesh_grid_resolution = 160;
+    int mesh_grid_resolution = 176;
     int mesh_taubin_iterations = 8;
     bool mesh_clean_normals_and_shards = true;
+    int texture_atlas_preset = 1; // 0 = 1024px, 1 = 2048px, 2 = 4096px
 
     // Island ICP controls (Inspector -> Islas)
     bool icp_use_current_pos = false;
@@ -891,7 +894,7 @@ bool action_start_mesh_reconstruct(AppState& state) {
     }
 
     observe::sfm::MeshReconstructOptions opts;
-    opts.grid_resolution = std::clamp(state.mesh_grid_resolution, 64, 208);
+    opts.grid_resolution = std::clamp(state.mesh_grid_resolution, 64, 384);
     opts.taubin_iterations = std::clamp(state.mesh_taubin_iterations, 0, 20);
     opts.reestimate_coherent_normals = state.mesh_clean_normals_and_shards;
     opts.filter_outliers = state.mesh_clean_normals_and_shards;
@@ -902,8 +905,72 @@ bool action_start_mesh_reconstruct(AppState& state) {
         target_group->id,
         opts);
     if (started) {
-        state.log("Generando Malla 3D coloreada (TSDF + suavizado Taubin) desde " +
+        state.log("Generando Malla 3D (TSDF disperso 8x8x8 + suavizado Taubin) desde " +
                   std::to_string(target_group->environment.points.size()) + " puntos en '" + target_group->name + "'...");
+    }
+    return started;
+}
+
+bool action_start_texture_bake(AppState& state) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Ya hay un cálculo en curso. Pulsa 'Cancelar' para detenerlo.");
+        return false;
+    }
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Selecciona un grupo atómico antes de texturizar la malla 3D.");
+        return false;
+    }
+    bool has_mesh = false;
+    for (const auto& m : target_group->models) {
+        if (!m.preview.vertices.empty() && m.preview.indices.size() >= 3) {
+            has_mesh = true;
+            break;
+        }
+    }
+    if (!has_mesh) {
+        state.log("Genera primero una Malla 3D antes de proyectar la textura UV.");
+        return false;
+    }
+    std::size_t reg_photos = 0;
+    for (const auto& pid : target_group->photo_ids) {
+        if (const Photo* ph = state.project.find_photo(pid)) {
+            if (!ph->excluded_blurry && ph->computed_pose.has_value()) ++reg_photos;
+        }
+    }
+    if (reg_photos == 0) {
+        state.log("Texturizar Malla UV requiere al menos 1 foto con pose calculada (SfM).");
+        return false;
+    }
+
+    observe::sfm::TextureBakeOptions opts;
+    opts.atlas_size = (state.texture_atlas_preset == 0) ? 1024
+                    : (state.texture_atlas_preset == 2) ? 4096 : 2048;
+    opts.max_photo_dim = (opts.atlas_size >= 4096) ? 2048 : 1600;
+
+    std::filesystem::path out_dir;
+    if (!state.current_project_path.empty()) {
+        out_dir = state.current_project_path.parent_path();
+    } else if (!state.project.root_directory.empty()) {
+        out_dir = path_from_utf8(state.project.root_directory);
+    } else {
+        std::error_code ec;
+        out_dir = std::filesystem::current_path(ec);
+    }
+    const std::string png_name = sanitize_filename_component(state.project.id) + "_" +
+                                 sanitize_filename_component(target_group->id) + "_albedo.png";
+    const std::filesystem::path out_png = out_dir / png_name;
+
+    state.sfm_job_project_id = state.project.id;
+    const bool started = state.sfm_runner.start_texture_bake(
+        state.project,
+        target_group->id,
+        path_from_utf8(state.project.root_directory),
+        out_png,
+        opts);
+    if (started) {
+        state.log("Proyectando Textura Fotográfica UV (" + std::to_string(opts.atlas_size) + "px) desde " +
+                  std::to_string(reg_photos) + " fotos en '" + target_group->name + "'...");
     }
     return started;
 }
@@ -965,19 +1032,23 @@ void action_export_mesh(AppState& state, const ModelAsset* explicit_model = null
         return;
     }
 
-    const std::string def_name = sanitize_filename_component(group_name) + ".ply";
+    const bool has_uv_tex = (!target->preview.uvs.empty() &&
+                             target->preview.uvs.size() == target->preview.vertices.size() &&
+                             !target->preview.texture_path.empty());
+    const std::string def_name = sanitize_filename_component(group_name) + (has_uv_tex ? ".obj" : ".ply");
     auto picked = save_mesh_dialog(def_name);
     if (!picked) return;
 
     std::string ext = path_to_utf8(picked->extension());
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     std::string err;
+    const std::filesystem::path tex_root = path_from_utf8(state.project.root_directory);
     const bool ok = (ext == ".obj")
-        ? observe::sfm::export_mesh_obj(target->preview, *picked, &err)
+        ? observe::sfm::export_mesh_obj(target->preview, *picked, &err, tex_root)
         : observe::sfm::export_mesh_ply(target->preview, *picked, &err);
     if (ok) {
         state.log("Malla 3D exportada (" + std::to_string(target->preview.indices.size() / 3) +
-                  " tris): " + path_to_utf8(*picked));
+                  " tris" + ((ext == ".obj" && has_uv_tex) ? " + .MTL + .PNG" : "") + "): " + path_to_utf8(*picked));
     } else {
         state.log("Error al exportar malla 3D: " + err);
     }
@@ -1107,6 +1178,9 @@ int main(int argc, char* argv[]) {
     bool ui_test = false;
     bool run_sfm_cli = false;
     std::filesystem::path project_to_load;
+    std::filesystem::path run_folder_path;
+    std::filesystem::path run_folder_out;
+    std::string run_folder_quality = "high";
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -1123,7 +1197,126 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             project_to_load = path_from_utf8(argv[++i]);
+        } else if (arg == "--run-folder") {
+            if (i + 1 >= argc) {
+                std::cerr << "--run-folder requires a directory path\n";
+                shutdown_logging();
+                return 1;
+            }
+            run_folder_path = path_from_utf8(argv[++i]);
+        } else if (arg == "--out") {
+            if (i + 1 < argc) run_folder_out = path_from_utf8(argv[++i]);
+        } else if (arg == "--quality") {
+            if (i + 1 < argc) run_folder_quality = argv[++i];
         }
+    }
+
+    if (!run_folder_path.empty()) {
+        std::vector<std::filesystem::path> files;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(run_folder_path, ec)) {
+            if (ec || !entry.is_regular_file()) continue;
+            std::string ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") files.push_back(entry.path());
+        }
+        std::sort(files.begin(), files.end());
+        if (files.size() < 2) {
+            std::cerr << "[CLI] Need at least 2 images in " << path_to_utf8(run_folder_path) << "\n";
+            shutdown_logging();
+            return 1;
+        }
+        state.project = Project{};
+        state.project.id = "proj-" + sanitize_filename_component(path_to_utf8(run_folder_path.filename()));
+        state.project.name = path_to_utf8(run_folder_path.filename());
+        state.project.root_directory = path_to_utf8(run_folder_path.parent_path());
+        Group g;
+        g.id = "grp-01";
+        g.name = "Grupo 1";
+        g.kind = GroupKind::Atomic;
+        g.folder_path = path_to_utf8(run_folder_path);
+        state.project.groups.push_back(std::move(g));
+        state.active_group_idx = 0;
+        import_photo_files_into_group(state, &state.project.groups[0], files);
+
+        observe::sfm::SfmOptions sfm_opts;
+        const auto sfm_res = observe::sfm::SfmEngine::reconstruct_group(
+            state.project, "grp-01", path_from_utf8(state.project.root_directory), sfm_opts);
+        for (const auto& l : sfm_res.logs) std::cout << "[SfM] " << l << "\n";
+        if (!sfm_res.success) {
+            std::cerr << "[SfM ERROR] " << sfm_res.error << "\n";
+            shutdown_logging();
+            return 1;
+        }
+        observe::sfm::apply_sfm_result_to_project(state.project, "grp-01", sfm_res, false);
+
+        observe::sfm::MvsDenseOptions mvs_opts;
+        if (run_folder_quality == "fast") {
+            mvs_opts.max_image_dim = 400; mvs_opts.max_output_points = 140000; mvs_opts.iterations = 3;
+        } else if (run_folder_quality == "ultra") {
+            mvs_opts.max_image_dim = 720; mvs_opts.max_output_points = 350000; mvs_opts.iterations = 4;
+        } else {
+            mvs_opts.max_image_dim = 540; mvs_opts.max_output_points = 240000; mvs_opts.iterations = 3;
+        }
+        const auto mvs_res = observe::sfm::MvsDenseEngine::reconstruct_dense_group(
+            state.project, "grp-01", path_from_utf8(state.project.root_directory), mvs_opts);
+        for (const auto& l : mvs_res.logs) std::cout << "[MVS] " << l << "\n";
+        if (mvs_res.success) {
+            observe::sfm::apply_mvs_dense_to_project(state.project, "grp-01", mvs_res);
+        }
+
+        observe::sfm::MeshReconstructOptions mesh_opts;
+        mesh_opts.grid_resolution = 176;
+        mesh_opts.taubin_iterations = 8;
+        const auto mesh_res = observe::sfm::MeshReconstructor::reconstruct_group_mesh(state.project, "grp-01", mesh_opts);
+        for (const auto& l : mesh_res.logs) std::cout << "[Mesh] " << l << "\n";
+        if (mesh_res.success) {
+            observe::sfm::apply_mesh_result_to_project(state.project, "grp-01", mesh_res);
+        }
+
+        const std::filesystem::path out_proj = run_folder_out.empty()
+            ? (run_folder_path.parent_path() / (state.project.id + ".observe.json"))
+            : run_folder_out;
+        state.project.root_directory = path_to_utf8(out_proj.parent_path());
+
+        bool textured_ok = false;
+        if (mesh_res.success) {
+            observe::sfm::TextureBakeOptions tex_opts;
+            tex_opts.atlas_size = 2048;
+            const std::filesystem::path out_png = out_proj.parent_path() /
+                (sanitize_filename_component(path_to_utf8(out_proj.stem())) + "_albedo.png");
+            const auto tex_res = observe::sfm::MeshTextureBaker::bake_group_mesh_texture(
+                state.project, "grp-01", out_proj.parent_path(), out_png, tex_opts);
+            for (const auto& l : tex_res.logs) std::cout << "[Texture] " << l << "\n";
+            if (tex_res.success) {
+                observe::sfm::apply_texture_bake_to_project(state.project, "grp-01", tex_res);
+                textured_ok = true;
+            }
+        }
+
+        std::string serr;
+        if (save_project_file(state.project, out_proj, &serr)) {
+            std::cout << "[CLI] Saved project: " << path_to_utf8(out_proj) << "\n";
+        } else {
+            std::cerr << "[CLI ERROR] Save failed: " << serr << "\n";
+        }
+        if (mesh_res.success && !state.project.groups.empty() && !state.project.groups[0].models.empty()) {
+            const auto& final_preview = state.project.groups[0].models.back().preview;
+            auto out_obj = out_proj;
+            out_obj.replace_extension(".obj");
+            std::string perr;
+            if (observe::sfm::export_mesh_obj(final_preview, out_obj, &perr, out_proj.parent_path())) {
+                std::cout << "[CLI] Exported OBJ" << (textured_ok ? " (+MTL+PNG)" : "")
+                          << ": " << path_to_utf8(out_obj) << "\n";
+            }
+            auto out_ply = out_proj;
+            out_ply.replace_extension(".ply");
+            if (observe::sfm::export_mesh_ply(final_preview, out_ply, &perr)) {
+                std::cout << "[CLI] Exported PLY: " << path_to_utf8(out_ply) << "\n";
+            }
+        }
+        shutdown_logging();
+        return 0;
     }
 
     if (!project_to_load.empty()) {
@@ -1172,9 +1365,81 @@ int main(int argc, char* argv[]) {
         return res.success ? 0 : 1;
     }
 
-    state.patask_bridge.set_sfm_trigger_callback([&](bool additive) -> bool {
-        return action_start_sfm(state, additive);
-    });
+    {
+        ObservePataskBridge::ActionCallbacks cbs;
+        cbs.project_new = [&](const std::string& project_name, const std::string& group_name) -> bool {
+            if (state.sfm_runner.is_running()) return false;
+            state.sfm_job_project_id.clear();
+            state.project = Project{};
+            state.project.id = "proj-" + sanitize_filename_component(project_name);
+            state.project.name = project_name;
+            Group g;
+            g.id = "grp-01";
+            g.name = group_name.empty() ? "Grupo 1" : group_name;
+            g.kind = GroupKind::Atomic;
+            state.project.groups.push_back(std::move(g));
+            state.current_project_path.clear();
+            state.active_group_idx = 0;
+            state.selected_camera_idx = 0;
+            state.selected_guide_id.clear();
+            state.selected_island_id.clear();
+            state.tex_cache.clear();
+            state.log("[PaTask] Nuevo proyecto creado: " + project_name);
+            return true;
+        };
+        cbs.import_folder = [&](const std::string& folder_path) -> int {
+            Group* target_group = resolve_editable_atomic_group(state);
+            if (!target_group) return 0;
+            const std::filesystem::path folder = path_from_utf8(folder_path);
+            std::vector<std::filesystem::path> files;
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+                if (ec || !entry.is_regular_file()) continue;
+                std::string ext = entry.path().extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" || ext == ".tga") {
+                    files.push_back(entry.path());
+                }
+            }
+            std::sort(files.begin(), files.end());
+            if (files.empty()) return 0;
+            target_group->folder_path = folder_path;
+            import_photo_files_into_group(state, target_group, files);
+            return static_cast<int>(files.size());
+        };
+        cbs.run_sfm = [&](bool additive) -> bool {
+            return action_start_sfm(state, additive);
+        };
+        cbs.run_mvs = [&](int quality_preset) -> bool {
+            state.mvs_quality_preset = std::clamp(quality_preset, 0, 2);
+            return action_start_dense_mvs(state);
+        };
+        cbs.run_mesh = [&](int grid_resolution, int taubin_iterations) -> bool {
+            state.mesh_grid_resolution = std::clamp(grid_resolution, 64, 384);
+            state.mesh_taubin_iterations = std::clamp(taubin_iterations, 0, 16);
+            return action_start_mesh_reconstruct(state);
+        };
+        cbs.run_texture = [&](int atlas_size) -> bool {
+            state.texture_atlas_preset = (atlas_size <= 1024) ? 0 : (atlas_size >= 4096 ? 2 : 1);
+            return action_start_texture_bake(state);
+        };
+        cbs.export_mesh = [&](const std::string& out_path) -> bool {
+            Group* target_group = resolve_editable_atomic_group(state);
+            if (!target_group || target_group->models.empty()) return false;
+            const ModelAsset& mdl = target_group->models.back();
+            if (mdl.preview.vertices.empty() || mdl.preview.indices.empty()) return false;
+            const std::filesystem::path p = path_from_utf8(out_path);
+            std::string ext = p.extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            std::string err;
+            const bool ok = (ext == ".obj")
+                ? observe::sfm::export_mesh_obj(mdl.preview, p, &err, path_from_utf8(state.project.root_directory))
+                : observe::sfm::export_mesh_ply(mdl.preview, p, &err);
+            state.log(ok ? ("[PaTask] Malla exportada: " + out_path) : ("[PaTask ERROR] " + err));
+            return ok;
+        };
+        state.patask_bridge.set_action_callbacks(std::move(cbs));
+    }
     if (!ui_test) {
         state.patask_bridge.start();
     }
@@ -1193,7 +1458,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 0.7 — Fotogrametría Calibrada (RootSIFT + Lente k1/k2 + MVS sin Distorsión + Malla TSDF)",
+        "Observe 0.9 — Fotogrametría Calibrada (RootSIFT + MVS Espacial + TSDF 8x8x8 + Textura UV + PaTask)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -1322,6 +1587,28 @@ int main(int argc, char* argv[]) {
                     state.log("[Islas] " + stitch_res->stitch.summary + " Pulsa 'Malla 3D' para unir la superficie.");
                 } else {
                     state.log("[Islas] " + stitch_res->stitch.error);
+                    state.bottom_tab = 1;
+                }
+            }
+            state.sfm_job_project_id.clear();
+        }
+        if (auto tex_res = state.sfm_runner.take_finished_texture_result()) {
+            if (!state.sfm_job_project_id.empty() && state.sfm_job_project_id == state.project.id) {
+                for (const auto& l : tex_res->logs) {
+                    state.log("[Textura] " + l);
+                }
+                if (tex_res->success) {
+                    observe::sfm::apply_texture_bake_to_project(state.project, tex_res->group_id, *tex_res);
+                    state.tex_cache.invalidate_mesh_texture(tex_res->textured_mesh.texture_path);
+                    state.show_models_solid = true;
+                    state.show_mesh_texture = true;
+                    state.show_models_wireframe = false;
+                    state.show_point_cloud = false;
+                    state.log(tex_res->summary);
+                } else if (tex_res->cancelled) {
+                    state.log(tex_res->summary.empty() ? "Texturizado UV cancelado por el usuario." : tex_res->summary);
+                } else {
+                    state.log("[Textura ERROR] " + tex_res->error);
                     state.bottom_tab = 1;
                 }
             }
@@ -2256,6 +2543,7 @@ int main(int argc, char* argv[]) {
 
                 bool has_existing_computed = false;
                 bool has_points_for_mesh = false;
+                bool has_mesh_for_texture = false;
                 if (resolved_opt) {
                     std::size_t comp_n = 0;
                     for (const auto& cam : resolved_opt->cameras) {
@@ -2263,6 +2551,14 @@ int main(int argc, char* argv[]) {
                     }
                     has_existing_computed = (comp_n >= 2);
                     has_points_for_mesh = (resolved_opt->environment_points.size() >= 16);
+                    if (comp_n >= 1) {
+                        for (const auto& m : resolved_opt->models) {
+                            if (!m.asset.preview.vertices.empty() && m.asset.preview.indices.size() >= 3) {
+                                has_mesh_for_texture = true;
+                                break;
+                            }
+                        }
+                    }
                 }
                 if (has_existing_computed) {
                     ImGui::SameLine();
@@ -2292,7 +2588,18 @@ int main(int argc, char* argv[]) {
                         action_start_mesh_reconstruct(state);
                     }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Reconstruye malla 3D coloreada TSDF + suavizado Taubin preservando aristas (exportable a .PLY/.OBJ)");
+                        ImGui::SetTooltip("Reconstruye malla 3D TSDF disperso 8x8x8 + suavizado Taubin (exportable a .OBJ/.PLY)");
+                    }
+                    ImGui::PopStyleColor();
+                }
+                if (has_mesh_for_texture) {
+                    ImGui::SameLine();
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.48f, 0.14f, 1.0f));
+                    if (ImGui::Button("Textura UV")) {
+                        action_start_texture_bake(state);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Proyecta las fotos calibradas sobre la malla 3D generando un atlas fotográfico UV (.PNG/.OBJ/.MTL)");
                     }
                     ImGui::PopStyleColor();
                 }
@@ -2329,6 +2636,7 @@ int main(int argc, char* argv[]) {
                 ImGui::Checkbox("Ocultar [X]", &state.hide_excluded_in_3d); ImGui::SameLine();
                 ImGui::Checkbox("Puntos", &state.show_point_cloud); ImGui::SameLine();
                 ImGui::Checkbox("Sólido", &state.show_models_solid); ImGui::SameLine();
+                ImGui::Checkbox("Textura", &state.show_mesh_texture); ImGui::SameLine();
                 ImGui::Checkbox("Malla", &state.show_models_wireframe); ImGui::SameLine();
                 ImGui::Checkbox("Rejilla", &state.show_grid); ImGui::SameLine();
                 ImGui::TextDisabled("Cám:"); ImGui::SameLine();
@@ -3061,9 +3369,11 @@ int main(int argc, char* argv[]) {
                         "Ultra (720px, máx 350k pts)"
                     };
                     ImGui::Combo("Calidad MVS", &state.mvs_quality_preset, mvs_presets, 3);
-                    ImGui::SliderInt("Resolución TSDF", &state.mesh_grid_resolution, 96, 208, "%d vox");
+                    ImGui::SliderInt("Resolución TSDF", &state.mesh_grid_resolution, 96, 384, "%d vox");
                     ImGui::SliderInt("Suavizado Taubin", &state.mesh_taubin_iterations, 0, 16);
                     ImGui::Checkbox("Limpiar ruido, normales PCA y fragmentos", &state.mesh_clean_normals_and_shards);
+                    const char* atlas_presets[] = {"1024 x 1024 px (Rápido)", "2048 x 2048 px (Alto)", "4096 x 4096 px (Ultra)"};
+                    ImGui::Combo("Atlas UV", &state.texture_atlas_preset, atlas_presets, 3);
                     ImGui::BeginDisabled(busy_mod);
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.58f, 0.72f, 1.0f));
                     if (ImGui::Button("Reconstruir Nube Densa (MVS)", ImVec2(-1.0f, 0.0f))) {
@@ -3071,8 +3381,13 @@ int main(int argc, char* argv[]) {
                     }
                     ImGui::PopStyleColor();
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.56f, 0.34f, 0.78f, 1.0f));
-                    if (ImGui::Button("Generar Malla 3D (TSDF)", ImVec2(-1.0f, 0.0f))) {
+                    if (ImGui::Button("Generar Malla 3D (TSDF 8x8x8)", ImVec2(-1.0f, 0.0f))) {
                         action_start_mesh_reconstruct(state);
+                    }
+                    ImGui::PopStyleColor();
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.48f, 0.14f, 1.0f));
+                    if (ImGui::Button("Texturizar Malla (Atlas UV)", ImVec2(-1.0f, 0.0f))) {
+                        action_start_texture_bake(state);
                     }
                     ImGui::PopStyleColor();
                     ImGui::EndDisabled();
@@ -3091,19 +3406,24 @@ int main(int argc, char* argv[]) {
                             const auto& m = resolved_opt->models[mi];
                             ImGui::PushID(static_cast<int>(mi));
                             ImGui::BulletText("%s", m.asset.name.c_str());
-                            ImGui::TextDisabled("   Capa: %s | %zu verts, %zu tris%s",
+                            const bool mdl_rgb = (!m.asset.preview.colors.empty() &&
+                                                  m.asset.preview.colors.size() == m.asset.preview.vertices.size());
+                            const bool mdl_uv = (!m.asset.preview.uvs.empty() &&
+                                                 m.asset.preview.uvs.size() == m.asset.preview.vertices.size() &&
+                                                 !m.asset.preview.texture_path.empty());
+                            ImGui::TextDisabled("   Capa: %s | %zu verts, %zu tris%s%s",
                                                 std::string(to_string(m.asset.layer)).c_str(),
                                                 m.asset.preview.vertices.size(),
                                                 m.asset.preview.indices.size() / 3,
-                                                m.asset.preview.colors.size() == m.asset.preview.vertices.size() && !m.asset.preview.colors.empty()
-                                                    ? " [RGB]" : "");
+                                                mdl_rgb ? " [RGB]" : "",
+                                                mdl_uv ? " [UV]" : "");
                             if (!m.asset.instance_id.empty()) {
                                 ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.22f, 1.0f), "   InstanceId: %s",
                                                    m.asset.instance_id.c_str());
                             }
                             if (!m.asset.preview.vertices.empty() && !m.asset.preview.indices.empty()) {
                                 ImGui::Indent(14.0f);
-                                if (ImGui::SmallButton("Exportar .PLY / .OBJ")) {
+                                if (ImGui::SmallButton(mdl_uv ? "Exportar .OBJ (+Textura) / .PLY" : "Exportar .PLY / .OBJ")) {
                                     action_export_mesh(state, &m.asset);
                                 }
                                 ImGui::Unindent(14.0f);
@@ -3181,14 +3501,18 @@ int main(int argc, char* argv[]) {
                     ? ImVec4(0.18f, 0.72f, 0.86f, 1.0f)
                     : (sfm_prog.job_kind == ComputeJobKind::MeshReconstruct)
                         ? ImVec4(0.64f, 0.42f, 0.88f, 1.0f)
-                        : (sfm_prog.job_kind == ComputeJobKind::IslandStitchVisual)
-                            ? ImVec4(0.95f, 0.74f, 0.22f, 1.0f)
-                            : ImVec4(0.24f, 0.78f, 0.44f, 1.0f);
+                        : (sfm_prog.job_kind == ComputeJobKind::TextureBake)
+                            ? ImVec4(0.92f, 0.58f, 0.18f, 1.0f)
+                            : (sfm_prog.job_kind == ComputeJobKind::IslandStitchVisual)
+                                ? ImVec4(0.95f, 0.74f, 0.22f, 1.0f)
+                                : ImVec4(0.24f, 0.78f, 0.44f, 1.0f);
                 const char* job_tag = (sfm_prog.job_kind == ComputeJobKind::DenseMvs)
                     ? "MVS"
                     : (sfm_prog.job_kind == ComputeJobKind::MeshReconstruct)
                         ? "Malla"
-                        : (sfm_prog.job_kind == ComputeJobKind::IslandStitchVisual) ? "Islas" : "SfM";
+                        : (sfm_prog.job_kind == ComputeJobKind::TextureBake)
+                            ? "Textura"
+                            : (sfm_prog.job_kind == ComputeJobKind::IslandStitchVisual) ? "Islas" : "SfM";
                 ImGui::PushStyleColor(ImGuiCol_PlotHistogram, bar_col);
                 char pbuf[64];
                 std::snprintf(pbuf, sizeof(pbuf), "%s %.0f%%", job_tag, sfm_prog.fraction * 100.0f);
@@ -3725,6 +4049,8 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
+                const std::filesystem::path proj_root_3d = path_from_utf8(state.project.root_directory);
+
                 for (const auto& m : scene.models) {
                     const glm::mat4 world_m = glm::mat4(m.world_transform.to_matrix());
                     const glm::vec3 base_col = (m.asset.layer == ModelLayer::InstanceSubmesh)
@@ -3732,8 +4058,18 @@ int main(int argc, char* argv[]) {
                         : glm::mix(m.source_group_color, glm::vec3(0.75f), 0.45f);
                     const bool has_vcol = (!m.asset.preview.colors.empty() &&
                                            m.asset.preview.colors.size() == m.asset.preview.vertices.size());
+                    const bool has_uv = (!m.asset.preview.uvs.empty() &&
+                                         m.asset.preview.uvs.size() == m.asset.preview.vertices.size() &&
+                                         !m.asset.preview.texture_path.empty());
                     if (state.show_models_solid) {
-                        if (has_vcol) {
+                        const LoadedTexture* mesh_tex = (state.show_mesh_texture && has_uv)
+                            ? state.tex_cache.get_mesh_texture(m.asset.preview.texture_path, proj_root_3d)
+                            : nullptr;
+                        if (mesh_tex && mesh_tex->gl_id != 0) {
+                            renderer.draw_mesh_textured(m.asset.preview.vertices, m.asset.preview.normals,
+                                                        m.asset.preview.uvs, m.asset.preview.indices,
+                                                        mesh_tex->gl_id, world_m, 1.0f);
+                        } else if (has_vcol) {
                             renderer.draw_mesh_colored(m.asset.preview.vertices, m.asset.preview.normals,
                                                        m.asset.preview.colors, m.asset.preview.indices, world_m, 1.0f);
                         } else {
@@ -3776,7 +4112,6 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
-                const std::filesystem::path proj_root_3d = path_from_utf8(state.project.root_directory);
                 std::vector<RenderLineVertex> links;
                 for (std::size_t i = 0; i < scene.cameras.size(); ++i) {
                     const auto& cam = scene.cameras[i];

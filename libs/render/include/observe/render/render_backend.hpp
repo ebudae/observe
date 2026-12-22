@@ -64,6 +64,13 @@ public:
                                    const std::vector<std::uint32_t>& indices,
                                    const glm::mat4& world_transform,
                                    float alpha = 1.0f) = 0;
+    virtual void draw_mesh_textured(const std::vector<glm::vec3>& vertices,
+                                    const std::vector<glm::vec3>& normals,
+                                    const std::vector<glm::vec2>& uvs,
+                                    const std::vector<std::uint32_t>& indices,
+                                    std::uint32_t texture_id,
+                                    const glm::mat4& world_transform,
+                                    float alpha = 1.0f) = 0;
     virtual void draw_mesh_wireframe(const std::vector<glm::vec3>& vertices,
                                      const std::vector<std::uint32_t>& indices,
                                      const glm::mat4& world_transform,

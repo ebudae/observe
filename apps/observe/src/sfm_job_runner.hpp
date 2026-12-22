@@ -4,6 +4,7 @@
 #include "observe/sfm/mesh_reconstructor.hpp"
 #include "observe/sfm/mvs_dense.hpp"
 #include "observe/sfm/sfm_engine.hpp"
+#include "observe/sfm/texture_baker.hpp"
 
 #include <atomic>
 #include <filesystem>
@@ -19,7 +20,8 @@ enum class ComputeJobKind {
     Sfm = 1,
     DenseMvs = 2,
     MeshReconstruct = 3,
-    IslandStitchVisual = 4
+    IslandStitchVisual = 4,
+    TextureBake = 5
 };
 
 struct VisualStitchJobResult {
@@ -75,6 +77,13 @@ public:
                                     std::string island_a_id,
                                     std::string island_b_id);
 
+    // Launches an async UV Photographic Texture Atlas Bake job.
+    bool start_texture_bake(observe::core::Project project_snapshot,
+                            std::string group_id,
+                            std::filesystem::path project_root,
+                            std::filesystem::path out_atlas_png,
+                            observe::sfm::TextureBakeOptions options = {});
+
     void request_cancel() noexcept;
     void cancel_and_join();
 
@@ -83,6 +92,7 @@ public:
     [[nodiscard]] std::optional<observe::sfm::MvsDenseResult> take_finished_mvs_result();
     [[nodiscard]] std::optional<observe::sfm::MeshReconstructResult> take_finished_mesh_result();
     [[nodiscard]] std::optional<VisualStitchJobResult> take_finished_stitch_result();
+    [[nodiscard]] std::optional<observe::sfm::TextureBakeResult> take_finished_texture_result();
 
 private:
     mutable std::mutex mtx_;
@@ -96,6 +106,7 @@ private:
     std::optional<observe::sfm::MvsDenseResult> mvs_result_;
     std::optional<observe::sfm::MeshReconstructResult> mesh_result_;
     std::optional<VisualStitchJobResult> stitch_result_;
+    std::optional<observe::sfm::TextureBakeResult> texture_result_;
 };
 
 } // namespace observe::app

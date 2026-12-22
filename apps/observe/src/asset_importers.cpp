@@ -943,6 +943,70 @@ const LoadedTexture& PhotoTextureCache::get_or_load(const observe::core::Photo& 
     return active_full_tex_;
 }
 
+const LoadedTexture* PhotoTextureCache::get_mesh_texture(const std::string& texture_path,
+                                                         const std::filesystem::path& project_root) {
+    if (texture_path.empty()) return nullptr;
+    const std::filesystem::path resolved = resolve_photo_path(texture_path, project_root);
+    const std::string key = observe::core::path_to_utf8(resolved);
+    if (auto it = mesh_tex_cache_.find(key); it != mesh_tex_cache_.end()) {
+        return it->second.gl_id != 0 ? &it->second : nullptr;
+    }
+
+    LoadedTexture loaded;
+    std::error_code ec;
+    if (std::filesystem::exists(resolved, ec) && !ec) {
+        std::ifstream in(resolved, std::ios::binary | std::ios::ate);
+        if (in.is_open()) {
+            const std::streamsize sz = in.tellg();
+            if (sz > 0 && sz <= 256 * 1024 * 1024) {
+                in.seekg(0, std::ios::beg);
+                std::vector<std::uint8_t> raw(static_cast<std::size_t>(sz));
+                if (in.read(reinterpret_cast<char*>(raw.data()), sz)) {
+                    int w = 0, h = 0, comp = 0;
+                    if (unsigned char* px = stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &comp, 4)) {
+                        GLint max_tex = 4096;
+                        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex);
+                        max_tex = std::clamp(max_tex, 1024, 8192);
+                        if (w > max_tex || h > max_tex) {
+                            int dw = 0, dh = 0;
+                            auto scaled = downsample_and_orient_rgba(px, w, h, max_tex, 1, dw, dh);
+                            stbi_image_free(px);
+                            if (!scaled.empty()) {
+                                loaded.gl_id = upload_rgba_texture(scaled.data(), dw, dh);
+                                loaded.width = dw;
+                                loaded.height = dh;
+                            }
+                        } else {
+                            loaded.gl_id = upload_rgba_texture(px, w, h);
+                            loaded.width = w;
+                            loaded.height = h;
+                            stbi_image_free(px);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    auto [it, _] = mesh_tex_cache_.emplace(key, loaded);
+    return it->second.gl_id != 0 ? &it->second : nullptr;
+}
+
+void PhotoTextureCache::invalidate_mesh_texture(const std::string& texture_path) {
+    if (texture_path.empty()) return;
+    for (auto it = mesh_tex_cache_.begin(); it != mesh_tex_cache_.end(); ) {
+        if (it->first == texture_path || it->first.find(texture_path) != std::string::npos) {
+            if (it->second.gl_id != 0) {
+                const GLuint id = static_cast<GLuint>(it->second.gl_id);
+                glDeleteTextures(1, &id);
+            }
+            it = mesh_tex_cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void PhotoTextureCache::clear() {
     {
         std::lock_guard<std::mutex> lock(queue_mtx_);
@@ -961,6 +1025,14 @@ void PhotoTextureCache::clear() {
         }
     }
     thumb_cache_.clear();
+
+    for (auto& [_, tex] : mesh_tex_cache_) {
+        if (tex.gl_id != 0) {
+            const GLuint id = static_cast<GLuint>(tex.gl_id);
+            glDeleteTextures(1, &id);
+        }
+    }
+    mesh_tex_cache_.clear();
 
     if (active_full_tex_.gl_id != 0) {
         const GLuint id = static_cast<GLuint>(active_full_tex_.gl_id);

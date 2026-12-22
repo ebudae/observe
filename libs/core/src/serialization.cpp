@@ -501,6 +501,21 @@ std::string serialize_project_to_json(const Project& project) {
                 }
                 w.EndArray();
             }
+            if (!m.preview.uvs.empty() && m.preview.uvs.size() == m.preview.vertices.size()) {
+                w.Key("preview_uvs");
+                w.StartArray();
+                for (const auto& uv : m.preview.uvs) {
+                    w.StartArray();
+                    w.Double(uv.x);
+                    w.Double(uv.y);
+                    w.EndArray();
+                }
+                w.EndArray();
+            }
+            if (!m.preview.texture_path.empty()) {
+                w.Key("preview_texture_path");
+                write_str(w, m.preview.texture_path);
+            }
             w.Key("preview_indices");
             w.StartArray();
             for (const auto idx : m.preview.indices) {
@@ -925,6 +940,18 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                             }
                         }
                     }
+                    if (mv.HasMember("preview_uvs") && mv["preview_uvs"].IsArray()) {
+                        for (const auto& uvv : mv["preview_uvs"].GetArray()) {
+                            if (uvv.IsArray() && uvv.Size() == 2 && uvv[0].IsNumber() && uvv[1].IsNumber()) {
+                                const float u = static_cast<float>(uvv[0].GetDouble());
+                                const float v = static_cast<float>(uvv[1].GetDouble());
+                                if (std::isfinite(u) && std::isfinite(v)) {
+                                    m.preview.uvs.emplace_back(u, v);
+                                }
+                            }
+                        }
+                    }
+                    m.preview.texture_path = read_str(mv, "preview_texture_path");
                     if (mv.HasMember("preview_indices") && mv["preview_indices"].IsArray()) {
                         for (const auto& iv : mv["preview_indices"].GetArray()) {
                             if (iv.IsUint()) {

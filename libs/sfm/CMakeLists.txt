@@ -4,6 +4,7 @@ add_library(observe_sfm STATIC
     src/sfm_engine.cpp
     src/mvs_dense.cpp
     src/mesh_reconstructor.cpp
+    src/texture_baker.cpp
 )
 
 add_library(observe::sfm ALIAS observe_sfm)
