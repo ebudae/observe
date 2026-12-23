@@ -95,6 +95,25 @@ std::vector<std::filesystem::path> open_photos_dialog() {
     return results;
 }
 
+std::optional<std::filesystem::path> open_video_file_dialog() {
+#ifdef _WIN32
+    wchar_t file_buf[4096] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFilter =
+        L"Videos (*.mp4;*.mov;*.avi;*.wmv;*.mkv;*.m4v)\0*.mp4;*.mov;*.avi;*.wmv;*.mkv;*.m4v\0"
+        L"Todos los archivos (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+    ofn.lpstrTitle = L"Seleccionar video para extraer fotogramas nitidos";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) {
+        return std::filesystem::path(file_buf);
+    }
+#endif
+    return std::nullopt;
+}
+
 std::optional<std::filesystem::path> open_folder_dialog() {
 #ifdef _WIN32
     std::optional<std::filesystem::path> result;

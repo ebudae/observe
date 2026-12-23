@@ -168,6 +168,8 @@ struct Project {
     SemanticClass default_unassigned_class = SemanticClass::Static; // Fallback semantic class for label 0 (Rule R-05)
     std::vector<CameraProfile> camera_profiles;
     std::vector<InstanceDefinition> instances;
+    std::vector<ControlPoint> control_points;                   // Manual 2D-2D / 3D Tie Points (Observe 1.1)
+    std::vector<TiePointDistanceConstraint> distance_constraints; // Exact metric scale bars between Tie Points
     std::vector<Photo> photos;
     std::vector<Group> groups;
 
@@ -184,6 +186,14 @@ struct Project {
 
     [[nodiscard]] InstanceDefinition* find_instance(std::string_view instance_id);
     [[nodiscard]] const InstanceDefinition* find_instance(std::string_view instance_id) const;
+
+    [[nodiscard]] ControlPoint* find_control_point(std::string_view cp_id);
+    [[nodiscard]] const ControlPoint* find_control_point(std::string_view cp_id) const;
+    // Sets or updates a photo's 2D UV observation on a ControlPoint (creates ControlPoint if missing).
+    ControlPoint& upsert_control_point_observation(std::string_view cp_id,
+                                                   std::string_view photo_id,
+                                                   const glm::vec2& uv);
+    bool remove_control_point_observation(std::string_view cp_id, std::string_view photo_id);
 
     [[nodiscard]] SemanticClassPolicy effective_policy(std::string_view group_id, SemanticClass cls) const;
     [[nodiscard]] SemanticClass effective_default_class(std::string_view group_id) const noexcept;

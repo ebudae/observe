@@ -48,6 +48,7 @@ struct MeshPreview {
     std::vector<glm::vec2> uvs;      // Optional per-vertex UV coords [0..1] (top-left origin for PNG atlas)
     std::vector<std::uint32_t> indices; // Triangle indices
     std::string texture_path;        // Optional baked photographic texture atlas (.png) path
+    std::string normal_texture_path; // Optional baked tangent-space detail normal map (.png) path (Observe 1.1)
 };
 
 // Non-destructive 3D semantic guide primitive (Blockout / Proxy) linked to an InstanceId.

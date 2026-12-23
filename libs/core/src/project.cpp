@@ -713,4 +713,57 @@ std::vector<std::string> Project::find_shared_instances(std::string_view group_a
     return shared;
 }
 
+ControlPoint* Project::find_control_point(std::string_view cp_id) {
+    for (auto& cp : control_points) {
+        if (cp.id == cp_id) return &cp;
+    }
+    return nullptr;
+}
+
+const ControlPoint* Project::find_control_point(std::string_view cp_id) const {
+    for (const auto& cp : control_points) {
+        if (cp.id == cp_id) return &cp;
+    }
+    return nullptr;
+}
+
+ControlPoint& Project::upsert_control_point_observation(std::string_view cp_id,
+                                                        std::string_view photo_id,
+                                                        const glm::vec2& uv) {
+    ControlPoint* cp = find_control_point(cp_id);
+    if (!cp) {
+        static constexpr glm::vec3 kCpPalette[8] = {
+            {0.98f, 0.28f, 0.72f}, {0.22f, 0.94f, 0.86f}, {0.98f, 0.80f, 0.18f}, {0.42f, 0.96f, 0.34f},
+            {0.98f, 0.45f, 0.22f}, {0.58f, 0.48f, 0.98f}, {0.96f, 0.96f, 0.30f}, {0.32f, 0.74f, 0.98f}
+        };
+        ControlPoint created;
+        created.id = std::string(cp_id);
+        created.name = std::string(cp_id);
+        created.color = kCpPalette[control_points.size() % 8];
+        created.provenance = Provenance::Manual;
+        control_points.push_back(std::move(created));
+        cp = &control_points.back();
+    }
+    const glm::vec2 clamped(std::clamp(uv.x, 0.0f, 1.0f), std::clamp(uv.y, 0.0f, 1.0f));
+    for (auto& obs : cp->observations) {
+        if (obs.photo_id == photo_id) {
+            obs.uv = clamped;
+            return *cp;
+        }
+    }
+    cp->observations.push_back({std::string(photo_id), clamped, 4.0});
+    return *cp;
+}
+
+bool Project::remove_control_point_observation(std::string_view cp_id, std::string_view photo_id) {
+    ControlPoint* cp = find_control_point(cp_id);
+    if (!cp) return false;
+    const auto old_sz = cp->observations.size();
+    cp->observations.erase(
+        std::remove_if(cp->observations.begin(), cp->observations.end(),
+                       [&](const TiePointObservation& o) { return o.photo_id == photo_id; }),
+        cp->observations.end());
+    return cp->observations.size() != old_sz;
+}
+
 } // namespace observe::core

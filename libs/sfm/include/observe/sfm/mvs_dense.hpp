@@ -25,6 +25,7 @@ struct MvsDenseOptions {
     double reproj_consistency_px = 1.5;   // Max forward-backward reprojection error (working px)
     double voxel_size = 0.0;              // 0.0 = auto-computed from median physical pixel footprint
     std::size_t max_output_points = 140000;
+    bool enable_coarse_to_fine = true;    // 2-level pyramid (0.5x -> 1.0x) fills smooth/low-texture walls & tabletops (Observe 1.1)
     int max_threads = 0;              // 0 = auto (clamped 1..8)
 };
 

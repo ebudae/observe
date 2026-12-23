@@ -18,6 +18,8 @@ struct TextureBakeOptions {
     int gutter_px = 3;              // Chart margin & edge dilation bleed passes to avoid UV seams
     int label_smooth_iters = 2;     // Potts MRF view-label smoothing strength (0 = off)
     bool equalize_exposure = true;  // Cross-seam per-view RGB exposure/white-balance equalization
+    bool bake_normal_map = true;    // Also bakes companion tangent-space detail normal map (*_normal.png, Observe 1.1)
+    float normal_map_strength = 1.6f; // Relief strength for tangent-space detail normal map
     int max_threads = 0;            // 0 = auto (clamped 1..16)
 };
 
@@ -29,8 +31,9 @@ struct TextureBakeResult {
     std::string error;
     std::vector<std::string> logs;
 
-    observe::core::MeshPreview textured_mesh; // Seam-split mesh with UVs + texture_path
+    observe::core::MeshPreview textured_mesh; // Seam-split mesh with UVs + texture_path + optional normal_texture_path
     std::filesystem::path atlas_png_path;
+    std::filesystem::path normal_png_path;
     std::size_t charts_packed = 0;
     std::size_t textured_triangles = 0;
     std::size_t total_triangles = 0;

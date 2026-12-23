@@ -1191,6 +1191,81 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
         next_mask = atlas_mask;
     }
 
+    // 6.5. Optional Tangent-Space Detail Normal Map baking (*_normal.png, OpenGL/glTF +Y up convention, Observe 1.1)
+    std::filesystem::path out_normal_png;
+    std::string stored_normal_path;
+    if (opts.bake_normal_map && !is_cancelled(cancel_flag)) {
+        // Build companion filename: foo_albedo.png -> foo_normal.png (else foo_normal.png)
+        std::string stem_u8 = path_to_utf8(out_atlas_png.stem());
+        const std::string suffix = "_albedo";
+        if (stem_u8.size() > suffix.size() &&
+            stem_u8.compare(stem_u8.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            stem_u8.resize(stem_u8.size() - suffix.size());
+        }
+        out_normal_png = out_atlas_png.parent_path() / path_from_utf8(stem_u8 + "_normal.png");
+
+        const std::size_t npix = static_cast<std::size_t>(atlas_sz) * atlas_sz;
+        std::vector<float> lum(npix, 0.0f);
+        for (std::size_t i = 0; i < npix; ++i) {
+            lum[i] = (0.299f * atlas_rgb[i * 3 + 0] +
+                      0.587f * atlas_rgb[i * 3 + 1] +
+                      0.114f * atlas_rgb[i * 3 + 2]) * (1.0f / 255.0f);
+        }
+        // Default neutral OpenGL/glTF tangent-space normal = (0, 0, 1) -> RGB (128, 128, 255)
+        std::vector<std::uint8_t> norm_rgb(npix * 3, 128);
+        for (std::size_t i = 0; i < npix; ++i) norm_rgb[i * 3 + 2] = 255;
+
+        const float strength = std::clamp(opts.normal_map_strength, 0.2f, 6.0f);
+        for (int y = 1; y < atlas_sz - 1; ++y) {
+            const std::size_t rm = static_cast<std::size_t>(y - 1) * atlas_sz;
+            const std::size_t r0 = static_cast<std::size_t>(y) * atlas_sz;
+            const std::size_t rp = static_cast<std::size_t>(y + 1) * atlas_sz;
+            for (int x = 1; x < atlas_sz - 1; ++x) {
+                const std::size_t o = r0 + static_cast<std::size_t>(x);
+                if (!atlas_mask[o]) continue;
+                // Keep neutral normal on 1px chart border so chart seams never get artificial normal bevels
+                if (!atlas_mask[o - 1] || !atlas_mask[o + 1] || !atlas_mask[rm + x] || !atlas_mask[rp + x]) {
+                    continue;
+                }
+                const float gx = (-lum[rm + x - 1] + lum[rm + x + 1]
+                                  - 2.0f * lum[r0 + x - 1] + 2.0f * lum[r0 + x + 1]
+                                  - lum[rp + x - 1] + lum[rp + x + 1]) * 0.25f;
+                const float gy = (-lum[rm + x - 1] - 2.0f * lum[rm + x] - lum[rm + x + 1]
+                                  + lum[rp + x - 1] + 2.0f * lum[rp + x] + lum[rp + x + 1]) * 0.25f;
+                glm::vec3 n(-gx * strength, gy * strength, 1.0f);
+                n = glm::normalize(n);
+                norm_rgb[o * 3 + 0] = static_cast<std::uint8_t>(std::clamp(std::lround((n.x * 0.5f + 0.5f) * 255.0f), 0L, 255L));
+                norm_rgb[o * 3 + 1] = static_cast<std::uint8_t>(std::clamp(std::lround((n.y * 0.5f + 0.5f) * 255.0f), 0L, 255L));
+                norm_rgb[o * 3 + 2] = static_cast<std::uint8_t>(std::clamp(std::lround((n.z * 0.5f + 0.5f) * 255.0f), 128L, 255L));
+            }
+        }
+
+        std::vector<std::uint8_t> npng;
+        npng.reserve(npix);
+        auto nwrite_cb = [](void* ctx, void* data, int size) {
+            auto* v = static_cast<std::vector<std::uint8_t>*>(ctx);
+            const auto* b = static_cast<const std::uint8_t*>(data);
+            v->insert(v->end(), b, b + size);
+        };
+        if (stbi_write_png_to_func(nwrite_cb, &npng, atlas_sz, atlas_sz, 3, norm_rgb.data(), atlas_sz * 3) && !npng.empty()) {
+            std::ofstream nofs(out_normal_png, std::ios::binary | std::ios::trunc);
+            if (nofs.is_open()) {
+                nofs.write(reinterpret_cast<const char*>(npng.data()), static_cast<std::streamsize>(npng.size()));
+                if (nofs.good()) {
+                    stored_normal_path = path_to_utf8(out_normal_png);
+                    if (!project_root.empty()) {
+                        std::error_code nec;
+                        const auto rel_n = std::filesystem::relative(out_normal_png, project_root, nec);
+                        if (!nec && !rel_n.empty() && rel_n.native()[0] != '.') {
+                            stored_normal_path = path_to_utf8(rel_n);
+                        }
+                    }
+                    res.normal_png_path = out_normal_png;
+                }
+            }
+        }
+    }
+
     // 7. Write PNG atlas file safely via UTF-8 wide-path ofstream using stbi_write_png_to_func
     std::error_code ec;
     if (out_atlas_png.has_parent_path()) {
@@ -1230,6 +1305,7 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
         }
     }
     out_mesh.texture_path = stored_tex_path;
+    out_mesh.normal_texture_path = stored_normal_path;
 
     res.textured_mesh = std::move(out_mesh);
     res.atlas_png_path = out_atlas_png;
@@ -1405,6 +1481,7 @@ void apply_texture_bake_to_project(Project& project,
         if (tx.id == "tex-baked-uv") {
             tx.name = "Atlas Fotográfico UV (" + std::to_string(result.atlas_width) + "px)";
             tx.albedo_path = result.textured_mesh.texture_path;
+            tx.normal_path = result.textured_mesh.normal_texture_path;
             updated = true;
             break;
         }
@@ -1414,6 +1491,7 @@ void apply_texture_bake_to_project(Project& project,
         ts.id = "tex-baked-uv";
         ts.name = "Atlas Fotográfico UV (" + std::to_string(result.atlas_width) + "px)";
         ts.albedo_path = result.textured_mesh.texture_path;
+        ts.normal_path = result.textured_mesh.normal_texture_path;
         grp->textures.push_back(std::move(ts));
     }
     project.mark_dependents_dirty(group_id);

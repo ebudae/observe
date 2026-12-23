@@ -1549,6 +1549,268 @@ void test_end_to_end_multiview_sfm_and_additive() {
         check(painted == 128 && r03_kept_manual && undo_ok,
               "apply_ai_class_suggestions enforces Brain Rule R-03 (manual pixels untouched, Ctrl+Z reverts cleanly)");
     }
+
+    // 12. Observe 1.1 Full Suite: Tie Points (JSON, Stitch, PnP Rescue, Metric Scale), QEM Decimation, Large Hole Fill, Normal Map + GLB, SmartBrush
+    {
+        // 12A: JSON roundtrip for ControlPoints, DistanceConstraints & MeshPreview::normal_texture_path
+        Project p11;
+        p11.id = "obs-11-json";
+        p11.name = "Observe 1.1 Test";
+        ControlPoint cp1;
+        cp1.id = "TP-1"; cp1.name = "Esquina Mesa";
+        cp1.observations.push_back({"ph-0", {0.25f, 0.40f}, 4.0});
+        cp1.observations.push_back({"ph-1", {0.62f, 0.44f}, 4.0});
+        cp1.world_position = glm::dvec3(1.25, 0.75, -0.50);
+        p11.control_points.push_back(cp1);
+        p11.distance_constraints.push_back({"dc-1", "TP-1", "TP-2", 1.45});
+        Group g11;
+        g11.id = "g1"; g11.name = "G1"; g11.kind = GroupKind::Atomic;
+        ModelAsset ma;
+        ma.id = "m1"; ma.name = "Mesh";
+        ma.preview.texture_path = "mesh_albedo.png";
+        ma.preview.normal_texture_path = "mesh_normal.png";
+        g11.models.push_back(ma);
+        p11.groups.push_back(g11);
+
+        const std::string j11 = serialize_project_to_json(p11);
+        std::string jerr;
+        auto p11_rt = deserialize_project_from_json(j11, &jerr);
+        const bool rt_ok = p11_rt.has_value() &&
+                           p11_rt->control_points.size() == 1 &&
+                           p11_rt->control_points[0].observations.size() == 2 &&
+                           p11_rt->control_points[0].world_position.has_value() &&
+                           glm::length(*p11_rt->control_points[0].world_position - *cp1.world_position) < 1e-6 &&
+                           p11_rt->distance_constraints.size() == 1 &&
+                           std::abs(p11_rt->distance_constraints[0].distance_m - 1.45) < 1e-6 &&
+                           !p11_rt->groups.empty() && !p11_rt->groups[0].models.empty() &&
+                           p11_rt->groups[0].models[0].preview.normal_texture_path == "mesh_normal.png";
+        check(rt_ok, "Observe 1.1 JSON roundtrip preserves ControlPoints, DistanceConstraints & normal_texture_path");
+
+        // 12B: Tie Points -> Island Sim(3) Stitch + Orphan Photo PnP Rescue + Exact Metric Scale
+        Project ptp;
+        ptp.id = "tp-sfm-test";
+        Group gtp; gtp.id = "g1"; gtp.name = "TPGroup"; gtp.kind = GroupKind::Atomic;
+        const int tpW = 800, tpH = 600;
+        const IntrinsicsMatrix Ktp{720.0, 720.0, 400.0, 300.0};
+
+        // 5 known 3D points (non-coplanar) in true world coordinates
+        const std::array<glm::dvec3, 5> gt_pts = {
+            glm::dvec3(-0.60, 0.20, 0.00),
+            glm::dvec3( 0.60, 0.20, 0.00), // distance TP-1 <-> TP-2 is 1.20m
+            glm::dvec3( 0.60, 1.10, -0.35),
+            glm::dvec3(-0.60, 1.10, -0.35),
+            glm::dvec3( 0.00, 0.65,  0.45)
+        };
+        const CameraPose cam_a0 = CameraPose::look_at({-1.1, 0.85, 2.4}, {0.0, 0.65, 0.0}, Provenance::Computed);
+        const CameraPose cam_a1 = CameraPose::look_at({ 1.1, 0.85, 2.4}, {0.0, 0.65, 0.0}, Provenance::Computed);
+        const CameraPose cam_b0_gt = CameraPose::look_at({-0.8, 1.35, 2.2}, {0.0, 0.65, 0.0}, Provenance::Computed);
+        const CameraPose cam_b1_gt = CameraPose::look_at({ 0.9, 1.35, 2.2}, {0.0, 0.65, 0.0}, Provenance::Computed);
+        const CameraPose cam_orphan_gt = CameraPose::look_at({0.15, 0.40, 2.55}, {0.0, 0.65, 0.0}, Provenance::Computed);
+
+        // Deliberately misplace Island B by scale 1.8x + yaw 40 deg + translation (5, -2, 3)
+        const double b_scale = 1.8;
+        const glm::dquat b_rot = glm::angleAxis(glm::radians(40.0), glm::dvec3(0.0, 1.0, 0.0));
+        const glm::dvec3 b_trans(5.0, -2.0, 3.0);
+        auto warp_pose = [&](const CameraPose& p) -> CameraPose {
+            CameraPose w = p;
+            w.position = b_scale * (b_rot * p.position) + b_trans;
+            w.orientation = glm::normalize(b_rot * p.orientation);
+            return w;
+        };
+
+        auto add_tp_photo = [&](const std::string& pid, std::optional<CameraPose> comp) {
+            Photo ph;
+            ph.id = pid; ph.name = pid + ".jpg";
+            ph.width = tpW; ph.height = tpH;
+            ph.intrinsics.focal_length_px = Ktp.fx; ph.intrinsics.cx = Ktp.cx; ph.intrinsics.cy = Ktp.cy;
+            ph.computed_pose = comp;
+            ptp.photos.push_back(ph);
+            gtp.photo_ids.push_back(pid);
+        };
+        add_tp_photo("a0", cam_a0);
+        add_tp_photo("a1", cam_a1);
+        add_tp_photo("b0", warp_pose(cam_b0_gt));
+        add_tp_photo("b1", warp_pose(cam_b1_gt));
+        add_tp_photo("orphan", std::nullopt);
+
+        SfmIsland islA; islA.id = "island-1"; islA.name = "Isla 1"; islA.photo_ids = {"a0", "a1"};
+        SfmIsland islB; islB.id = "island-2"; islB.name = "Isla 2"; islB.photo_ids = {"b0", "b1"};
+        gtp.environment.islands = {islA, islB};
+        for (const auto& p3 : gt_pts) {
+            EnvironmentPoint epA; epA.position = p3; epA.island_id = "island-1";
+            gtp.environment.points.push_back(epA);
+            EnvironmentPoint epB; epB.position = b_scale * (b_rot * p3) + b_trans; epB.island_id = "island-2";
+            gtp.environment.points.push_back(epB);
+        }
+        ptp.groups.push_back(std::move(gtp));
+
+        // Project all 5 ground-truth 3D points into a0, a1, b0, b1, and orphan as Tie Point observations
+        const std::vector<std::pair<std::string, CameraPose>> obs_cams = {
+            {"a0", cam_a0}, {"a1", cam_a1}, {"b0", cam_b0_gt}, {"b1", cam_b1_gt}, {"orphan", cam_orphan_gt}
+        };
+        for (std::size_t ti = 0; ti < gt_pts.size(); ++ti) {
+            const std::string tpid = "TP-" + std::to_string(ti + 1);
+            for (const auto& [pid, gt_cam] : obs_cams) {
+                const Extrinsics ext = camera_pose_to_extrinsics(gt_cam);
+                const glm::dvec2 px = Ktp.project_cam(ext.world_to_cam(gt_pts[ti]));
+                ptp.upsert_control_point_observation(tpid, pid, {px.x / tpW, px.y / tpH});
+            }
+        }
+
+        // Stitch Island 2 onto Island 1 via Tie Points
+        const IslandStitchResult tp_stitch = stitch_sfm_islands_by_control_points(ptp, "g1", "island-1", "island-2", true);
+        const Photo* pb0 = ptp.find_photo("b0");
+        const double b0_err = (pb0 && pb0->computed_pose) ? glm::length(pb0->computed_pose->position - cam_b0_gt.position) : 99.0;
+        check(tp_stitch.success && tp_stitch.merged && b0_err < 0.02,
+              "stitch_sfm_islands_by_control_points recovers exact Sim(3) between islands (b0_err=" + std::to_string(b0_err) + "m)");
+
+        // Rescue orphan photo via PnP using the triangulated Tie Points
+        const PhotoRescueResult rescue = rescue_photo_by_control_points(ptp, "g1", "orphan");
+        const Photo* porph = ptp.find_photo("orphan");
+        const double orph_err = (porph && porph->computed_pose) ? glm::length(porph->computed_pose->position - cam_orphan_gt.position) : 99.0;
+        check(rescue.success && porph && porph->computed_pose.has_value() && orph_err < 0.03,
+              "rescue_photo_by_control_points registers orphan camera via PnP (err=" + std::to_string(orph_err) + "m)");
+
+        // Apply exact metric distance bar: set TP-1 <-> TP-2 = 2.40 m (2.0x true 1.20 m)
+        ptp.distance_constraints.push_back({"dc-scale", "TP-1", "TP-2", 2.40});
+        std::string scale_sum;
+        const bool scaled_ok = apply_control_point_metric_scale(ptp, "g1", &scale_sum);
+        const ControlPoint* cpa = ptp.find_control_point("TP-1");
+        const ControlPoint* cpb = ptp.find_control_point("TP-2");
+        const double new_dist = (cpa && cpb && cpa->world_position && cpb->world_position)
+            ? glm::length(*cpa->world_position - *cpb->world_position) : 0.0;
+        check(scaled_ok && std::abs(new_dist - 2.40) < 1e-3,
+              "apply_control_point_metric_scale rescales scene to exact meters (dist=" + std::to_string(new_dist) + "m)");
+
+        // 12C: Garland-Heckbert QEM Mesh Decimation preserving UVs & boundary
+        MeshPreview qem_mesh;
+        const int gN = 31; // 30x30 quads = 1800 tris
+        for (int iy = 0; iy < gN; ++iy) {
+            for (int ix = 0; ix < gN; ++ix) {
+                const float u = static_cast<float>(ix) / static_cast<float>(gN - 1);
+                const float v = static_cast<float>(iy) / static_cast<float>(gN - 1);
+                const float x = (u - 0.5f) * 2.0f;
+                const float z = (v - 0.5f) * 2.0f;
+                const float y = 0.25f * std::sin(x * 2.5f) * std::cos(z * 2.5f);
+                qem_mesh.vertices.push_back({x, y, z});
+                qem_mesh.normals.push_back({0.0f, 1.0f, 0.0f});
+                qem_mesh.colors.push_back({u, 0.6f, v});
+                qem_mesh.uvs.push_back({u, v});
+            }
+        }
+        for (int iy = 0; iy < gN - 1; ++iy) {
+            for (int ix = 0; ix < gN - 1; ++ix) {
+                const auto i0 = static_cast<std::uint32_t>(iy * gN + ix);
+                const auto i1 = static_cast<std::uint32_t>(iy * gN + ix + 1);
+                const auto i2 = static_cast<std::uint32_t>((iy + 1) * gN + ix + 1);
+                const auto i3 = static_cast<std::uint32_t>((iy + 1) * gN + ix);
+                qem_mesh.indices.insert(qem_mesh.indices.end(), {i0, i1, i2, i0, i2, i3});
+            }
+        }
+        const std::size_t qem_after = decimate_mesh_qem(qem_mesh, 450);
+        bool qem_valid = (qem_after > 100 && qem_after <= 520 &&
+                          qem_mesh.uvs.size() == qem_mesh.vertices.size() &&
+                          qem_mesh.colors.size() == qem_mesh.vertices.size() &&
+                          qem_mesh.normals.size() == qem_mesh.vertices.size());
+        for (std::uint32_t idx : qem_mesh.indices) {
+            if (idx >= qem_mesh.vertices.size()) { qem_valid = false; break; }
+        }
+        check(qem_valid, "decimate_mesh_qem simplifies 1800 tris -> " + std::to_string(qem_after) + " tris preserving UVs/RGB/normals");
+
+        // 12D: Large 24-edge Smooth Hole Filling (2-ring harmonic patch)
+        MeshPreview hole_mesh;
+        const int hN = 13; // 12x12 grid, punch out center 6x6 quads -> 24-edge hole loop!
+        for (int iy = 0; iy < hN; ++iy) {
+            for (int ix = 0; ix < hN; ++ix) {
+                hole_mesh.vertices.push_back({static_cast<float>(ix) * 0.1f, 0.0f, static_cast<float>(iy) * 0.1f});
+                hole_mesh.normals.push_back({0.0f, 1.0f, 0.0f});
+                hole_mesh.colors.push_back({0.7f, 0.7f, 0.7f});
+            }
+        }
+        for (int iy = 0; iy < hN - 1; ++iy) {
+            for (int ix = 0; ix < hN - 1; ++ix) {
+                if (ix >= 3 && ix < 9 && iy >= 3 && iy < 9) continue; // 24-edge interior hole!
+                const auto i0 = static_cast<std::uint32_t>(iy * hN + ix);
+                const auto i1 = static_cast<std::uint32_t>(iy * hN + ix + 1);
+                const auto i2 = static_cast<std::uint32_t>((iy + 1) * hN + ix + 1);
+                const auto i3 = static_cast<std::uint32_t>((iy + 1) * hN + ix);
+                hole_mesh.indices.insert(hole_mesh.indices.end(), {i0, i1, i2, i0, i2, i3});
+            }
+        }
+        const std::size_t added_hole_tris = close_mesh_holes(hole_mesh, 48);
+        check(added_hole_tris >= 24 && hole_mesh.indices.size() / 3 > 216,
+              "close_mesh_holes closes 24-edge hole smoothly with 2-ring patch (added_tris=" + std::to_string(added_hole_tris) + ")");
+
+        // 12E: Tangent-Space Normal Map Baking + GLB embedded normalTexture
+        Project pnm;
+        pnm.id = "nm-glb-test";
+        Group gnm; gnm.id = "g1"; gnm.name = "NM"; gnm.kind = GroupKind::Atomic;
+        Photo phnm;
+        phnm.id = "p0"; phnm.name = "p0.png";
+        phnm.width = 64; phnm.height = 64;
+        phnm.intrinsics.focal_length_px = 64.0; phnm.intrinsics.cx = 32.0; phnm.intrinsics.cy = 32.0;
+        phnm.computed_pose = CameraPose::look_at({0.0, 0.0, 2.0}, {0.0, 0.0, 0.0}, Provenance::Computed);
+
+        // Write a tiny high-contrast procedural BMP/PNG? Even simpler: bake albedo+normal directly via MeshTextureBaker?
+        // Reuse our synthetic rendered view on disk via stbi or write a 64x64 PPM? Wait: stbi loads PNG/BMP/TGA/JPG/PPM!
+        // Write a tiny valid 64x64 binary PPM (P6) which stb_image decodes natively!
+        std::error_code tec;
+        const auto tmp_dir = std::filesystem::temp_directory_path(tec) / "observe_test_v11_nm";
+        std::filesystem::create_directories(tmp_dir, tec);
+        const auto ppm_path = tmp_dir / "tex_src.ppm";
+        {
+            std::ofstream ofs(ppm_path, std::ios::binary | std::ios::trunc);
+            ofs << "P6\n64 64\n255\n";
+            for (int y = 0; y < 64; ++y) {
+                for (int x = 0; x < 64; ++x) {
+                    const unsigned char v = (((x / 8) + (y / 8)) & 1) ? 220u : 60u;
+                    const char rgb[3] = {static_cast<char>(v), static_cast<char>(v), static_cast<char>(128)};
+                    ofs.write(rgb, 3);
+                }
+            }
+        }
+        phnm.file_path = observe::core::path_to_utf8(ppm_path);
+        pnm.photos.push_back(phnm);
+        gnm.photo_ids = {"p0"};
+
+        ModelAsset mnm;
+        mnm.id = "mesh-0"; mnm.name = "Quad";
+        mnm.preview.vertices = {{-0.5f, -0.5f, 0.0f}, {0.5f, -0.5f, 0.0f}, {0.5f, 0.5f, 0.0f}, {-0.5f, 0.5f, 0.0f}};
+        mnm.preview.normals = {{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}};
+        mnm.preview.indices = {0, 1, 2, 0, 2, 3};
+        gnm.models.push_back(mnm);
+        pnm.groups.push_back(gnm);
+
+        TextureBakeOptions nm_opts;
+        nm_opts.atlas_size = 256;
+        nm_opts.bake_normal_map = true;
+        const auto out_alb = tmp_dir / "nm_albedo.png";
+        const auto nm_res = MeshTextureBaker::bake_group_mesh_texture(pnm, "g1", tmp_dir, out_alb, nm_opts);
+        bool glb_has_normal_tex = false;
+        if (nm_res.success && !nm_res.normal_png_path.empty() && std::filesystem::exists(nm_res.normal_png_path, tec)) {
+            apply_texture_bake_to_project(pnm, "g1", nm_res);
+            const auto out_glb = tmp_dir / "nm_mesh.glb";
+            std::string gerr;
+            if (export_mesh_glb(pnm.groups[0].models[0].preview, out_glb, &gerr, tmp_dir)) {
+                std::ifstream gifs(out_glb, std::ios::binary);
+                std::string raw((std::istreambuf_iterator<char>(gifs)), std::istreambuf_iterator<char>());
+                glb_has_normal_tex = (raw.find("\"normalTexture\"") != std::string::npos);
+            }
+        }
+        check(nm_res.success && !nm_res.normal_png_path.empty() && glb_has_normal_tex,
+              "MeshTextureBaker bakes *_normal.png and export_mesh_glb embeds glTF 2.0 normalTexture");
+
+        // 12F: SemanticBitmapMask::paint_pixel_indices (SmartBrush) + protect_assigned + single-step undo
+        SemanticBitmapMask sbm(16, 16);
+        const std::uint8_t l_stat = encode_semantic_label(SemanticClass::Static);
+        const std::uint8_t l_gnd = encode_semantic_label(SemanticClass::Ground);
+        sbm.paint_rect(0, 0, 3, 3, l_gnd, 0, false);
+        std::vector<std::size_t> px_list = {0, 1, 4, 5, 64, 20}; // 0,1 are already Ground; 4,5,64,20 are Unassigned
+        const std::size_t spainted = sbm.paint_pixel_indices(px_list, l_stat, 0, true);
+        const bool sbm_ok = (spainted == 4) && (sbm.label_at(0, 0) == l_gnd) && (sbm.label_at(4, 0) == l_stat) &&
+                            sbm.undo() && (sbm.label_at(4, 0) == kUnassignedLabel) && (sbm.label_at(0, 0) == l_gnd);
+        check(sbm_ok, "SemanticBitmapMask::paint_pixel_indices respects protect_assigned and single-step undo");
+    }
 }
 
 } // namespace

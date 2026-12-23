@@ -5,6 +5,7 @@
 #include "patask_bridge_controller.hpp"
 #include "photo_layer_editor.hpp"
 #include "sfm_job_runner.hpp"
+#include "video_importer.hpp"
 
 #include "observe/core/demo_project.hpp"
 #include "observe/core/path_utf8.hpp"
@@ -110,6 +111,7 @@ struct AppState {
     bool show_camera_thumbnails = true;
     bool show_guides = true;
     bool show_island_boxes = true;
+    bool show_tie_points_3d = true;
     float camera_frustum_scale = 0.28f;
     bool show_point_cloud = true;
     bool show_models_solid = true;
@@ -121,11 +123,25 @@ struct AppState {
 
     // Mesh, MVS & UV Texture quality controls (Inspector -> Modelos)
     int mvs_quality_preset = 1; // 0 = Rápido (400px/140k), 1 = Alto (540px/240k), 2 = Ultra (720px/350k)
+    bool mvs_coarse_to_fine = true;
     int mesh_grid_resolution = 176;
     int mesh_taubin_iterations = 8;
+    int mesh_max_hole_edges = 48;
+    int mesh_qem_target_tris = 40000;
     bool mesh_clean_normals_and_shards = true;
     int texture_atlas_preset = 1; // 0 = 1024px, 1 = 2048px, 2 = 4096px
     bool texture_equalize_exposure = true;
+    bool texture_bake_normal_map = true;
+
+    // Tie Points & Video Import UI state (Observe 1.1)
+    bool focus_tie_points_tab = false;
+    int dist_cp_a = 0;
+    int dist_cp_b = 1;
+    float dist_meters = 1.0f;
+    bool open_video_import_modal = false;
+    std::filesystem::path pending_video_path;
+    int video_target_frames = 60;
+    float video_min_sharpness = 15.0f;
 
     // Interactive 3D Crop Box & #InstanceId Sub-Mesh extraction (v1.0)
     bool crop_box_enabled = false;
@@ -475,6 +491,7 @@ std::uint64_t compute_project_state_hash(const Project& project) {
         for (const auto& m : g.models) {
             mix_str(m.id); mix_str(m.name); mix_str(m.instance_id);
             mix_str(m.preview.texture_path);
+            mix_str(m.preview.normal_texture_path);
             mix_u64(m.preview.vertices.size());
             mix_u64(m.preview.indices.size());
             mix_u64(m.preview.uvs.size());
@@ -486,6 +503,23 @@ std::uint64_t compute_project_state_hash(const Project& project) {
             mix_dbl(ch.transform.rotation.w); mix_dbl(ch.transform.rotation.y);
             mix_dbl(ch.transform.scale.x);
         }
+    }
+    mix_u64(project.control_points.size());
+    for (const auto& cp : project.control_points) {
+        mix_str(cp.id); mix_str(cp.name);
+        mix_u64(cp.observations.size());
+        for (const auto& obs : cp.observations) {
+            mix_str(obs.photo_id);
+            mix_dbl(obs.uv.x); mix_dbl(obs.uv.y);
+        }
+        mix_u64(cp.world_position.has_value() ? 1ULL : 0ULL);
+        if (cp.world_position.has_value()) {
+            mix_dbl(cp.world_position->x); mix_dbl(cp.world_position->y); mix_dbl(cp.world_position->z);
+        }
+    }
+    mix_u64(project.distance_constraints.size());
+    for (const auto& dc : project.distance_constraints) {
+        mix_str(dc.cp_a_id); mix_str(dc.cp_b_id); mix_dbl(dc.distance_m);
     }
     return h;
 }
@@ -999,6 +1033,54 @@ void action_add_photo_folder(AppState& state) {
     import_photo_files_into_group(state, target_group, files);
 }
 
+void action_open_video_import(AppState& state) {
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Crea un grupo antes de importar un vídeo.");
+        return;
+    }
+    auto video = open_video_file_dialog();
+    if (!video) return;
+    state.pending_video_path = *video;
+    state.open_video_import_modal = true;
+}
+
+bool action_decimate_active_mesh(AppState& state, int target_tris) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Espera a que termine el cálculo en curso antes de simplificar la malla.");
+        return false;
+    }
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group || target_group->models.empty()) {
+        state.log("No hay ninguna malla 3D en el grupo activo para simplificar.");
+        return false;
+    }
+    ModelAsset* target_model = nullptr;
+    for (auto it = target_group->models.rbegin(); it != target_group->models.rend(); ++it) {
+        if (!it->preview.vertices.empty() && it->preview.indices.size() >= 6) {
+            target_model = &(*it);
+            break;
+        }
+    }
+    if (!target_model) {
+        state.log("La malla del grupo activo no contiene triángulos suficientes.");
+        return false;
+    }
+    const std::size_t before_tris = target_model->preview.indices.size() / 3;
+    const std::size_t budget = static_cast<std::size_t>(std::max(100, target_tris));
+    if (before_tris <= budget) {
+        state.log("La malla ya tiene " + std::to_string(before_tris) + " triángulos (<= objetivo " + std::to_string(budget) + ").");
+        return true;
+    }
+    push_project_undo(state, "Simplificar Malla QEM");
+    // Re-acquire pointer after undo snapshot (copy didn't move state.project, still safe)
+    const std::size_t after_tris = observe::sfm::decimate_mesh_qem(target_model->preview, budget);
+    state.project.mark_dependents_dirty(target_group->id);
+    state.log("[QEM] Malla simplificada: " + std::to_string(before_tris) + " -> " +
+              std::to_string(after_tris) + " triángulos (UVs y bordes preservados).");
+    return true;
+}
+
 void action_import_model(AppState& state) {
     Group* target_group = resolve_editable_atomic_group(state);
     if (!target_group) {
@@ -1139,6 +1221,7 @@ bool action_start_dense_mvs(AppState& state) {
     }
 
     observe::sfm::MvsDenseOptions opts;
+    opts.enable_coarse_to_fine = state.mvs_coarse_to_fine;
     if (state.mvs_quality_preset == 0) {
         opts.max_image_dim = 400;
         opts.max_output_points = 140000;
@@ -1183,6 +1266,7 @@ bool action_start_mesh_reconstruct(AppState& state) {
     observe::sfm::MeshReconstructOptions opts;
     opts.grid_resolution = std::clamp(state.mesh_grid_resolution, 64, 384);
     opts.taubin_iterations = std::clamp(state.mesh_taubin_iterations, 0, 20);
+    opts.max_hole_edges = std::clamp(state.mesh_max_hole_edges, 0, 96);
     opts.reestimate_coherent_normals = state.mesh_clean_normals_and_shards;
     opts.filter_outliers = state.mesh_clean_normals_and_shards;
     opts.remove_small_components = state.mesh_clean_normals_and_shards;
@@ -1235,6 +1319,7 @@ bool action_start_texture_bake(AppState& state) {
                     : (state.texture_atlas_preset == 2) ? 4096 : 2048;
     opts.max_photo_dim = (opts.atlas_size >= 4096) ? 2048 : 1600;
     opts.equalize_exposure = state.texture_equalize_exposure;
+    opts.bake_normal_map = state.texture_bake_normal_map;
 
     std::filesystem::path out_dir;
     if (!state.current_project_path.empty()) {
@@ -1767,6 +1852,10 @@ int main(int argc, char* argv[]) {
             state.texture_atlas_preset = (atlas_size <= 1024) ? 0 : (atlas_size >= 4096 ? 2 : 1);
             return action_start_texture_bake(state);
         };
+        cbs.decimate_mesh = [&](int target_triangles) -> bool {
+            state.mesh_qem_target_tris = std::clamp(target_triangles, 500, 250000);
+            return action_decimate_active_mesh(state, state.mesh_qem_target_tris);
+        };
         cbs.extract_instance = [&](const std::string& instance_id) -> bool {
             return action_start_extract_instance(state, instance_id);
         };
@@ -1808,7 +1897,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 1.0 — Fotogrametría Studio (RootSIFT + MVS + TSDF 8x8x8 + Textura UV + GLB + PaTask)",
+        "Observe 1.1 — Fotogrametría Studio (Tie Points + MVS Piramidal + QEM + Normal Map + GLB + Vídeo)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -2491,6 +2580,9 @@ int main(int argc, char* argv[]) {
                 if (ImGui::MenuItem("Importar carpeta completa de fotos...")) {
                     action_add_photo_folder(state);
                 }
+                if (ImGui::MenuItem("Importar desde vídeo (.mp4 / .mov)...")) {
+                    action_open_video_import(state);
+                }
                 if (ImGui::MenuItem("Importar modelo 3D (.obj/.ply/.gltf/.fbx)...")) {
                     action_import_model(state);
                 }
@@ -2711,7 +2803,7 @@ int main(int argc, char* argv[]) {
             ImGui::Separator();
             ImGui::TextDisabled("%s", state.project.name.c_str());
 
-            const float quick_w = 505.0f;
+            const float quick_w = 572.0f;
             if (ImGui::GetContentRegionAvail().x > quick_w) {
                 ImGui::SetCursorPosX(ImGui::GetWindowWidth() - quick_w);
                 if (ImGui::SmallButton("+ Nuevo")) state.open_new_project_modal = true;
@@ -2719,6 +2811,8 @@ int main(int argc, char* argv[]) {
                 if (ImGui::SmallButton("+ Carpeta")) action_add_photo_folder(state);
                 ImGui::SameLine();
                 if (ImGui::SmallButton("+ Fotos")) action_add_photos(state);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+ Vídeo")) action_open_video_import(state);
                 ImGui::SameLine();
                 if (ImGui::SmallButton("+ Guía 3D")) state.open_new_guide_modal = true;
                 ImGui::SameLine();
@@ -3037,6 +3131,7 @@ int main(int argc, char* argv[]) {
                 ImGui::Checkbox("Miniaturas", &state.show_camera_thumbnails); ImGui::SameLine();
                 ImGui::Checkbox("Guías 3D", &state.show_guides); ImGui::SameLine();
                 ImGui::Checkbox("Islas", &state.show_island_boxes); ImGui::SameLine();
+                ImGui::Checkbox("Puntos TP", &state.show_tie_points_3d); ImGui::SameLine();
                 ImGui::Checkbox("Ocultar [X]", &state.hide_excluded_in_3d); ImGui::SameLine();
                 ImGui::Checkbox("Puntos", &state.show_point_cloud); ImGui::SameLine();
                 ImGui::Checkbox("Sólido", &state.show_models_solid); ImGui::SameLine();
@@ -3805,6 +3900,210 @@ int main(int argc, char* argv[]) {
                     ImGui::EndTabItem();
                 }
 
+                // ---- Tab 3b: Manual Tie Points / Control Points (Observe 1.1) ----
+                const ImGuiTabItemFlags tp_tab_flags = state.focus_tie_points_tab ? ImGuiTabItemFlags_SetSelected : 0;
+                state.focus_tie_points_tab = false;
+                if (ImGui::BeginTabItem("Puntos TP", nullptr, tp_tab_flags)) {
+                    Group* active_grp_tp = resolve_editable_atomic_group(state);
+                    ImGui::TextWrapped(
+                        "Pincha el mismo punto exacto (esquina, enchufe, etiqueta) en 2 o más fotos para unir islas, rescatar fotos sueltas (PnP) o fijar medidas exactas en metros.");
+                    ImGui::Spacing();
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.24f, 0.62f, 1.0f));
+                    if (ImGui::Button("Abrir Vista Doble (2 fotos) + Punto TP", ImVec2(-1.0f, 0.0f))) {
+                        state.center_mode = CenterViewMode::PhotoLayers2D;
+                        state.layer_editor.split_view = true;
+                        state.layer_editor.tool = BitmapPaintTool::TiePoint;
+                        state.layer_editor.show_tie_points = true;
+                        if (state.project.control_points.empty()) {
+                            ControlPoint cp;
+                            cp.id = "TP-1";
+                            cp.name = "TP-1";
+                            state.project.control_points.push_back(std::move(cp));
+                            state.layer_editor.active_tie_point_id = "TP-1";
+                        } else if (state.layer_editor.active_tie_point_id.empty()) {
+                            state.layer_editor.active_tie_point_id = state.project.control_points.front().id;
+                        }
+                    }
+                    ImGui::PopStyleColor();
+
+                    if (ImGui::SmallButton("+ Nuevo TP")) {
+                        push_project_undo(state, "Crear Tie Point");
+                        int max_idx = 0;
+                        for (const auto& cp : state.project.control_points) {
+                            if (cp.id.rfind("TP-", 0) == 0) {
+                                try { max_idx = std::max(max_idx, std::stoi(cp.id.substr(3))); } catch (...) {}
+                            }
+                        }
+                        const std::string nid = "TP-" + std::to_string(max_idx + 1);
+                        ControlPoint cp;
+                        cp.id = nid;
+                        cp.name = nid;
+                        state.project.control_points.push_back(std::move(cp));
+                        state.layer_editor.active_tie_point_id = nid;
+                        state.log("[TP] Creado punto de control " + nid);
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("Total: %zu", state.project.control_points.size());
+                    ImGui::Separator();
+
+                    if (state.project.control_points.empty()) {
+                        ImGui::TextDisabled("Sin puntos TP aún. Pulsa el botón de arriba para marcar puntos en 2 fotos.");
+                    } else {
+                        std::string delete_tp_id;
+                        for (const auto& cp : state.project.control_points) {
+                            ImGui::PushID(cp.id.c_str());
+                            const bool is_act = (state.layer_editor.active_tie_point_id == cp.id);
+                            const std::string lbl = cp.id + " (" + std::to_string(cp.observations.size()) + " fotos)" +
+                                                    (cp.world_position.has_value() ? " [3D]" : "");
+                            if (ImGui::Selectable(lbl.c_str(), is_act, 0, ImVec2(ImGui::GetContentRegionAvail().x - 28.0f, 0.0f))) {
+                                state.layer_editor.active_tie_point_id = cp.id;
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("X")) {
+                                delete_tp_id = cp.id;
+                            }
+                            ImGui::PopID();
+                        }
+                        if (!delete_tp_id.empty()) {
+                            push_project_undo(state, "Eliminar Tie Point");
+                            auto& vec = state.project.control_points;
+                            vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                [&](const ControlPoint& c) { return c.id == delete_tp_id; }), vec.end());
+                            auto& dvec = state.project.distance_constraints;
+                            dvec.erase(std::remove_if(dvec.begin(), dvec.end(),
+                                [&](const TiePointDistanceConstraint& dc) {
+                                    return dc.cp_a_id == delete_tp_id || dc.cp_b_id == delete_tp_id;
+                                }), dvec.end());
+                            if (state.layer_editor.active_tie_point_id == delete_tp_id) {
+                                state.layer_editor.active_tie_point_id = vec.empty() ? std::string("TP-1") : vec.front().id;
+                            }
+                        }
+                    }
+
+                    ImGui::Separator();
+                    if (active_grp_tp) {
+                        const bool busy_tp = state.sfm_runner.is_running();
+                        ImGui::BeginDisabled(busy_tp);
+                        if (ImGui::Button("Triangular Puntos TP en 3D", ImVec2(-1.0f, 0.0f))) {
+                            const std::size_t n_tri = observe::sfm::triangulate_project_control_points(state.project, active_grp_tp->id);
+                            state.show_tie_points_3d = true;
+                            state.log("[TP] Triangulados " + std::to_string(n_tri) + " puntos de control en 3D.");
+                        }
+
+                        if (selected_photo) {
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.72f, 1.0f));
+                            const std::string rescue_lbl = "Colocar '" + selected_photo->name + "' por PnP (4+ TP)";
+                            if (ImGui::Button(rescue_lbl.c_str(), ImVec2(-1.0f, 0.0f))) {
+                                push_project_undo(state, "Rescatar foto por Tie Points");
+                                const auto rres = observe::sfm::rescue_photo_by_control_points(
+                                    state.project, active_grp_tp->id, selected_photo->id);
+                                if (rres.success) {
+                                    state.log("[TP PnP] " + rres.summary);
+                                    state.center_mode = CenterViewMode::Model3D;
+                                } else {
+                                    state.log("[TP PnP ERROR] " + rres.error);
+                                }
+                            }
+                            ImGui::PopStyleColor();
+                        }
+
+                        if (active_grp_tp->environment.islands.size() >= 2) {
+                            if (state.stitch_island_a_id.empty()) state.stitch_island_a_id = active_grp_tp->environment.islands[0].id;
+                            if (state.stitch_island_b_id.empty() || state.stitch_island_b_id == state.stitch_island_a_id) {
+                                state.stitch_island_b_id = active_grp_tp->environment.islands[1].id;
+                            }
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.64f, 0.36f, 1.0f));
+                            const std::string st_lbl = "Unir Islas (" + state.stitch_island_b_id + " -> " + state.stitch_island_a_id + ") por TP";
+                            if (ImGui::Button(st_lbl.c_str(), ImVec2(-1.0f, 0.0f))) {
+                                push_project_undo(state, "Unir islas por Tie Points");
+                                const auto sres = observe::sfm::stitch_sfm_islands_by_control_points(
+                                    state.project, active_grp_tp->id,
+                                    state.stitch_island_a_id, state.stitch_island_b_id, true);
+                                if (sres.success) {
+                                    state.selected_island_id = state.stitch_island_a_id;
+                                    state.log("[TP Islas] " + sres.summary);
+                                    state.center_mode = CenterViewMode::Model3D;
+                                } else {
+                                    state.log("[TP Islas ERROR] " + sres.error);
+                                }
+                            }
+                            ImGui::PopStyleColor();
+                        }
+
+                        ImGui::Separator();
+                        ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.24f, 1.0f), "Escala Métrica Exacta (metros)");
+                        if (state.project.control_points.size() >= 2) {
+                            const int n_cp = static_cast<int>(state.project.control_points.size());
+                            state.dist_cp_a = std::clamp(state.dist_cp_a, 0, n_cp - 1);
+                            state.dist_cp_b = std::clamp(state.dist_cp_b, 0, n_cp - 1);
+                            if (state.dist_cp_a == state.dist_cp_b) state.dist_cp_b = (state.dist_cp_a + 1) % n_cp;
+
+                            ImGui::SetNextItemWidth(90.0f);
+                            if (ImGui::BeginCombo("##dc_a", state.project.control_points[static_cast<std::size_t>(state.dist_cp_a)].id.c_str())) {
+                                for (int i = 0; i < n_cp; ++i) {
+                                    if (ImGui::Selectable(state.project.control_points[static_cast<std::size_t>(i)].id.c_str(), i == state.dist_cp_a)) {
+                                        state.dist_cp_a = i;
+                                    }
+                                }
+                                ImGui::EndCombo();
+                            }
+                            ImGui::SameLine();
+                            ImGui::TextUnformatted("<->");
+                            ImGui::SameLine();
+                            ImGui::SetNextItemWidth(90.0f);
+                            if (ImGui::BeginCombo("##dc_b", state.project.control_points[static_cast<std::size_t>(state.dist_cp_b)].id.c_str())) {
+                                for (int i = 0; i < n_cp; ++i) {
+                                    if (ImGui::Selectable(state.project.control_points[static_cast<std::size_t>(i)].id.c_str(), i == state.dist_cp_b)) {
+                                        state.dist_cp_b = i;
+                                    }
+                                }
+                                ImGui::EndCombo();
+                            }
+                            ImGui::DragFloat("Distancia real (m)", &state.dist_meters, 0.01f, 0.01f, 1000.0f, "%.3f m");
+                            if (ImGui::SmallButton("+ Fijar medida")) {
+                                const std::string id_a = state.project.control_points[static_cast<std::size_t>(state.dist_cp_a)].id;
+                                const std::string id_b = state.project.control_points[static_cast<std::size_t>(state.dist_cp_b)].id;
+                                if (id_a != id_b && state.dist_meters > 0.001f) {
+                                    push_project_undo(state, "Añadir medida métrica TP");
+                                    const std::string dcid = "dc-" + std::to_string(state.project.distance_constraints.size() + 1);
+                                    state.project.distance_constraints.push_back({dcid, id_a, id_b, static_cast<double>(state.dist_meters)});
+                                    state.log("[TP Escala] Medida fijada: " + id_a + " <-> " + id_b + " = " + std::to_string(state.dist_meters) + " m");
+                                }
+                            }
+                            int remove_dc_idx = -1;
+                            for (std::size_t di = 0; di < state.project.distance_constraints.size(); ++di) {
+                                const auto& dc = state.project.distance_constraints[di];
+                                ImGui::PushID(static_cast<int>(di));
+                                ImGui::BulletText("%s <-> %s : %.3f m", dc.cp_a_id.c_str(), dc.cp_b_id.c_str(), dc.distance_m);
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("X")) remove_dc_idx = static_cast<int>(di);
+                                ImGui::PopID();
+                            }
+                            if (remove_dc_idx >= 0) {
+                                push_project_undo(state, "Quitar medida TP");
+                                state.project.distance_constraints.erase(state.project.distance_constraints.begin() + remove_dc_idx);
+                            }
+                            if (!state.project.distance_constraints.empty()) {
+                                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.56f, 0.14f, 1.0f));
+                                if (ImGui::Button("Aplicar Escala Métrica a la Escena", ImVec2(-1.0f, 0.0f))) {
+                                    push_project_undo(state, "Aplicar escala métrica TP");
+                                    std::string sum;
+                                    if (observe::sfm::apply_control_point_metric_scale(state.project, active_grp_tp->id, &sum)) {
+                                        state.log("[TP Escala] " + sum);
+                                    } else {
+                                        state.log("[TP Escala ERROR] " + sum);
+                                    }
+                                }
+                                ImGui::PopStyleColor();
+                            }
+                        } else {
+                            ImGui::TextDisabled("Crea al menos 2 Puntos TP triangulados para fijar una distancia real en metros.");
+                        }
+                        ImGui::EndDisabled();
+                    }
+                    ImGui::EndTabItem();
+                }
+
                 // ---- Tab 4: Models & Textures ----
                 if (ImGui::BeginTabItem("Modelos")) {
                     const bool busy_mod = state.sfm_runner.is_running();
@@ -3814,12 +4113,15 @@ int main(int argc, char* argv[]) {
                         "Ultra (720px, máx 350k pts)"
                     };
                     ImGui::Combo("Calidad MVS", &state.mvs_quality_preset, mvs_presets, 3);
+                    ImGui::Checkbox("MVS Piramidal 0.5x->1.0x (superficies lisas)", &state.mvs_coarse_to_fine);
                     ImGui::SliderInt("Resolución TSDF", &state.mesh_grid_resolution, 96, 384, "%d vox");
                     ImGui::SliderInt("Suavizado Taubin", &state.mesh_taubin_iterations, 0, 16);
+                    ImGui::SliderInt("Cierre huecos (aristas)", &state.mesh_max_hole_edges, 0, 80);
                     ImGui::Checkbox("Limpiar ruido, normales PCA y fragmentos", &state.mesh_clean_normals_and_shards);
                     const char* atlas_presets[] = {"1024 x 1024 px (Rápido)", "2048 x 2048 px (Alto)", "4096 x 4096 px (Ultra)"};
                     ImGui::Combo("Atlas UV", &state.texture_atlas_preset, atlas_presets, 3);
                     ImGui::Checkbox("Ecualizar exposición entre cámaras (sin costuras)", &state.texture_equalize_exposure);
+                    ImGui::Checkbox("Hornear Normal Map (*_normal.png en .GLB)", &state.texture_bake_normal_map);
                     ImGui::BeginDisabled(busy_mod);
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.58f, 0.72f, 1.0f));
                     if (ImGui::Button("Reconstruir Nube Densa (MVS)", ImVec2(-1.0f, 0.0f))) {
@@ -3832,10 +4134,17 @@ int main(int argc, char* argv[]) {
                     }
                     ImGui::PopStyleColor();
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.48f, 0.14f, 1.0f));
-                    if (ImGui::Button("Texturizar Malla (Atlas UV)", ImVec2(-1.0f, 0.0f))) {
+                    if (ImGui::Button("Texturizar Malla (Atlas UV + Normal Map)", ImVec2(-1.0f, 0.0f))) {
                         action_start_texture_bake(state);
                     }
                     ImGui::PopStyleColor();
+
+                    ImGui::Separator();
+                    ImGui::TextColored(ImVec4(0.54f, 0.86f, 0.96f, 1.0f), "Simplificación de Malla (QEM)");
+                    ImGui::DragInt("Triángulos objetivo", &state.mesh_qem_target_tris, 500.0f, 1000, 200000, "%d tris");
+                    if (ImGui::Button("Simplificar Malla (QEM preservando UVs)", ImVec2(-1.0f, 0.0f))) {
+                        action_decimate_active_mesh(state, state.mesh_qem_target_tris);
+                    }
                     ImGui::EndDisabled();
 
                     ImGui::Separator();
@@ -3906,12 +4215,14 @@ int main(int argc, char* argv[]) {
                             const bool mdl_uv = (!m.asset.preview.uvs.empty() &&
                                                  m.asset.preview.uvs.size() == m.asset.preview.vertices.size() &&
                                                  !m.asset.preview.texture_path.empty());
-                            ImGui::TextDisabled("   Capa: %s | %zu verts, %zu tris%s%s",
+                            const bool mdl_nrm = !m.asset.preview.normal_texture_path.empty();
+                            ImGui::TextDisabled("   Capa: %s | %zu verts, %zu tris%s%s%s",
                                                 std::string(to_string(m.asset.layer)).c_str(),
                                                 m.asset.preview.vertices.size(),
                                                 m.asset.preview.indices.size() / 3,
                                                 mdl_rgb ? " [RGB]" : "",
-                                                mdl_uv ? " [UV]" : "");
+                                                mdl_uv ? " [UV]" : "",
+                                                mdl_nrm ? " [NRM]" : "");
                             if (!m.asset.instance_id.empty()) {
                                 ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.22f, 1.0f), "   InstanceId: %s",
                                                    m.asset.instance_id.c_str());
@@ -4475,6 +4786,53 @@ int main(int argc, char* argv[]) {
             ImGui::EndPopup();
         }
 
+        if (state.open_video_import_modal) {
+            ImGui::OpenPopup("Importar Vídeo (Fotogramas más nítidos)");
+            state.open_video_import_modal = false;
+        }
+        if (ImGui::BeginPopupModal("Importar Vídeo (Fotogramas más nítidos)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::Text("Vídeo: %s", path_to_utf8(state.pending_video_path.filename()).c_str());
+            ImGui::TextDisabled("Extrae el fotograma más nítido (sin desenfoque de movimiento) de cada ventana temporal.");
+            ImGui::Separator();
+            ImGui::SliderInt("Fotogramas objetivo", &state.video_target_frames, 8, 180);
+            ImGui::DragFloat("Nitidez mínima", &state.video_min_sharpness, 1.0f, 0.0f, 150.0f, "%.0f");
+            ImGui::Separator();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.62f, 0.34f, 1.0f));
+            if (ImGui::Button("Extraer e Importar", ImVec2(150.0f, 0.0f))) {
+                if (Group* tg = resolve_editable_atomic_group(state)) {
+                    std::filesystem::path base_dir = !state.current_project_path.empty()
+                        ? state.current_project_path.parent_path()
+                        : (!state.project.root_directory.empty()
+                            ? path_from_utf8(state.project.root_directory)
+                            : state.pending_video_path.parent_path());
+                    const std::filesystem::path out_dir = base_dir /
+                        ("video_frames_" + sanitize_filename_component(path_to_utf8(state.pending_video_path.stem())));
+                    VideoImportOptions vopts;
+                    vopts.target_frames = state.video_target_frames;
+                    vopts.min_sharpness = static_cast<double>(state.video_min_sharpness);
+                    const auto vres = extract_sharp_frames_from_video(state.pending_video_path, out_dir, vopts);
+                    if (vres.ok && !vres.extracted_files.empty()) {
+                        tg->folder_path = path_to_utf8(out_dir);
+                        import_photo_files_into_group(state, tg, vres.extracted_files);
+                        state.log("[Vídeo] Extraídos " + std::to_string(vres.extracted_files.size()) +
+                                  " fotogramas nítidos (" + std::to_string(vres.video_width) + "x" +
+                                  std::to_string(vres.video_height) + ", nitidez media " +
+                                  std::to_string(static_cast<int>(vres.avg_sharpness)) + ") de " +
+                                  std::to_string(vres.total_frames_scanned) + " analizados.");
+                    } else {
+                        state.log("[Vídeo ERROR] " + vres.error);
+                    }
+                }
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            if (ImGui::Button("Cancelar", ImVec2(100.0f, 0.0f))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
         if (state.open_confirm_exit_modal) {
             ImGui::OpenPopup("¿Guardar cambios antes de salir?");
             state.open_confirm_exit_modal = false;
@@ -4744,6 +5102,35 @@ int main(int argc, char* argv[]) {
                         const glm::vec3 lc = is_sel ? glm::vec3(1.0f, 0.84f, 0.25f) : glm::vec3(0.60f, 0.63f, 0.70f);
                         links.push_back({glm::vec3(cam.world_prior_pose->position), lc});
                         links.push_back({glm::vec3(cam.world_computed_pose->position), lc});
+                    }
+                }
+
+                // Draw 3D Tie Point / Control Point markers & exact metric scale bars (Observe 1.1)
+                if (state.show_tie_points_3d && !state.project.control_points.empty()) {
+                    static const MeshPreview tp_marker_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
+                    const double marker_sz = std::clamp(static_cast<double>(state.camera.distance) * 0.016, 0.025, 0.32);
+                    const glm::dquat diamond_rot = glm::angleAxis(glm::radians(45.0), glm::dvec3(0.0, 1.0, 0.0)) *
+                                                   glm::angleAxis(glm::radians(35.264), glm::dvec3(1.0, 0.0, 0.0));
+                    for (const auto& cp : state.project.control_points) {
+                        if (!cp.world_position.has_value()) continue;
+                        Transform3D mtf;
+                        mtf.position = *cp.world_position;
+                        mtf.rotation = diamond_rot;
+                        mtf.scale = glm::dvec3(marker_sz);
+                        const bool is_active_tp = (state.layer_editor.active_tie_point_id == cp.id);
+                        const glm::vec3 col = is_active_tp ? glm::vec3(1.0f, 0.90f, 0.16f) : glm::vec3(0.98f, 0.24f, 0.76f);
+                        const glm::mat4 wm = glm::mat4(mtf.to_matrix());
+                        renderer.draw_mesh_shaded(tp_marker_mesh.vertices, tp_marker_mesh.indices, wm, col, 0.85f);
+                        renderer.draw_mesh_wireframe(tp_marker_mesh.vertices, tp_marker_mesh.indices, wm, glm::vec3(1.0f));
+                    }
+                    for (const auto& dc : state.project.distance_constraints) {
+                        const ControlPoint* a = state.project.find_control_point(dc.cp_a_id);
+                        const ControlPoint* b = state.project.find_control_point(dc.cp_b_id);
+                        if (a && b && a->world_position.has_value() && b->world_position.has_value()) {
+                            const glm::vec3 bar_col(1.0f, 0.86f, 0.18f);
+                            links.push_back({glm::vec3(*a->world_position), bar_col});
+                            links.push_back({glm::vec3(*b->world_position), bar_col});
+                        }
                     }
                 }
                 renderer.draw_lines(links, 1.3f);

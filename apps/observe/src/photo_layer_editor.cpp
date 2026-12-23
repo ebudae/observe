@@ -348,6 +348,144 @@ AutoSegmentStats run_auto_segment_photo_mask(observe::core::SemanticBitmapMask& 
     return stats;
 }
 
+// Fast 1-click Edge-Aware SmartBrush region growing (color similarity + neighbor step + gradient edge barrier)
+std::vector<std::size_t> grow_smart_edge_region(const unsigned char* rgba,
+                                                int w,
+                                                int h,
+                                                int seed_x,
+                                                int seed_y,
+                                                float tolerance) {
+    std::vector<std::size_t> region;
+    if (!rgba || w < 4 || h < 4 || seed_x < 0 || seed_y < 0 || seed_x >= w || seed_y >= h) return region;
+
+    const std::size_t N = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    const std::size_t sidx = static_cast<std::size_t>(seed_y) * w + static_cast<std::size_t>(seed_x);
+    // Average 3x3 patch around seed for noise-resilient reference color
+    float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+    int scnt = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        const int yy = std::clamp(seed_y + dy, 0, h - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int xx = std::clamp(seed_x + dx, 0, w - 1);
+            const std::size_t oi = (static_cast<std::size_t>(yy) * w + xx) * 4u;
+            sr += static_cast<float>(rgba[oi + 0]);
+            sg += static_cast<float>(rgba[oi + 1]);
+            sb += static_cast<float>(rgba[oi + 2]);
+            ++scnt;
+        }
+    }
+    sr /= static_cast<float>(scnt);
+    sg /= static_cast<float>(scnt);
+    sb /= static_cast<float>(scnt);
+
+    const float tol = std::clamp(tolerance, 4.0f, 90.0f);
+    const float seed_thresh2 = (tol * 1.45f) * (tol * 1.45f) * 3.0f;
+    const float step_thresh2 = (tol * 0.85f) * (tol * 0.85f) * 3.0f;
+    const float edge_stop = tol * 1.75f;
+
+    auto grad_at = [&](int x, int y) noexcept -> float {
+        const int xm = std::max(0, x - 1);
+        const int xp = std::min(w - 1, x + 1);
+        const int ym = std::max(0, y - 1);
+        const int yp = std::min(h - 1, y + 1);
+        auto lum_xy = [&](int ix, int iy) noexcept -> float {
+            const std::size_t o = (static_cast<std::size_t>(iy) * w + ix) * 4u;
+            return 0.299f * rgba[o] + 0.587f * rgba[o + 1] + 0.114f * rgba[o + 2];
+        };
+        return 0.5f * (std::abs(lum_xy(xp, y) - lum_xy(xm, y)) + std::abs(lum_xy(x, yp) - lum_xy(x, ym)));
+    };
+
+    std::vector<std::uint8_t> vis(N, 0);
+    std::queue<int> q;
+    vis[sidx] = 1;
+    q.push(static_cast<int>(sidx));
+    region.reserve(4096);
+
+    static constexpr int kDx[4] = {-1, 1, 0, 0};
+    static constexpr int kDy[4] = {0, 0, -1, 1};
+    while (!q.empty()) {
+        const int cur = q.front();
+        q.pop();
+        region.push_back(static_cast<std::size_t>(cur));
+        const int cx = cur % w;
+        const int cy = cur / w;
+        const std::size_t co = static_cast<std::size_t>(cur) * 4u;
+        const float cr = static_cast<float>(rgba[co + 0]);
+        const float cg = static_cast<float>(rgba[co + 1]);
+        const float cb = static_cast<float>(rgba[co + 2]);
+
+        for (int k = 0; k < 4; ++k) {
+            const int nx = cx + kDx[k];
+            const int ny = cy + kDy[k];
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            const std::size_t nidx = static_cast<std::size_t>(ny) * w + nx;
+            if (vis[nidx]) continue;
+
+            const std::size_t no = nidx * 4u;
+            const float nr = static_cast<float>(rgba[no + 0]);
+            const float ng = static_cast<float>(rgba[no + 1]);
+            const float nb = static_cast<float>(rgba[no + 2]);
+
+            const float dsr = nr - sr, dsg = ng - sg, dsb = nb - sb;
+            if (dsr * dsr + dsg * dsg + dsb * dsb > seed_thresh2) continue;
+            const float dcr = nr - cr, dcg = ng - cg, dcb = nb - cb;
+            if (dcr * dcr + dcg * dcg + dcb * dcb > step_thresh2) continue;
+            if (grad_at(nx, ny) > edge_stop) continue;
+
+            vis[nidx] = 1;
+            q.push(static_cast<int>(nidx));
+        }
+    }
+    return region;
+}
+
+void draw_tie_point_markers(ImDrawList* dl,
+                            const observe::core::Project& project,
+                            const std::string& photo_id,
+                            const std::string& active_tp_id,
+                            const ImVec2& img_min,
+                            float draw_w,
+                            float draw_h) {
+    for (const auto& cp : project.control_points) {
+        for (const auto& ob : cp.observations) {
+            if (ob.photo_id != photo_id) continue;
+            const ImVec2 p(img_min.x + ob.uv.x * draw_w, img_min.y + ob.uv.y * draw_h);
+            const bool is_active = (cp.id == active_tp_id);
+            const bool paired = (cp.observations.size() >= 2);
+            const ImU32 col = paired
+                ? IM_COL32(62, 245, 138, 255)
+                : to_im_col(cp.color, 1.0f);
+            const float r = is_active ? 10.0f : 7.5f;
+            dl->AddCircle(p, r + 1.5f, IM_COL32(10, 12, 16, 220), 20, 3.0f);
+            dl->AddCircle(p, r, col, 20, is_active ? 2.4f : 1.7f);
+            dl->AddLine(ImVec2(p.x - r - 4.0f, p.y), ImVec2(p.x - 3.0f, p.y), col, 1.8f);
+            dl->AddLine(ImVec2(p.x + 3.0f, p.y), ImVec2(p.x + r + 4.0f, p.y), col, 1.8f);
+            dl->AddLine(ImVec2(p.x, p.y - r - 4.0f), ImVec2(p.x, p.y - 3.0f), col, 1.8f);
+            dl->AddLine(ImVec2(p.x, p.y + 3.0f), ImVec2(p.x, p.y + r + 4.0f), col, 1.8f);
+            dl->AddCircleFilled(p, 2.2f, IM_COL32(255, 255, 255, 255));
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "%s (%zu)%s",
+                          cp.id.c_str(), cp.observations.size(),
+                          cp.world_position.has_value() ? " 3D" : "");
+            const ImVec2 lp(p.x + r + 5.0f, p.y - 8.0f);
+            const ImVec2 ts = ImGui::CalcTextSize(lbl);
+            dl->AddRectFilled(ImVec2(lp.x - 3.0f, lp.y - 2.0f),
+                              ImVec2(lp.x + ts.x + 3.0f, lp.y + ts.y + 2.0f),
+                              is_active ? IM_COL32(26, 36, 52, 235) : IM_COL32(14, 16, 20, 215), 3.0f);
+            dl->AddText(lp, col, lbl);
+        }
+    }
+}
+
+std::string make_next_tie_point_id(const observe::core::Project& project) {
+    for (int idx = 1; idx < 9999; ++idx) {
+        const std::string cand = "TP-" + std::to_string(idx);
+        if (!project.find_control_point(cand)) return cand;
+    }
+    return "TP-1";
+}
+
 } // namespace
 
 PhotoLayerEditorState::~PhotoLayerEditorState() {
@@ -413,6 +551,8 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     if (!io.WantTextInput && !io.KeyCtrl && !io.KeyAlt) {
         if (ImGui::IsKeyPressed(ImGuiKey_B)) state.tool = BitmapPaintTool::Brush;
         else if (ImGui::IsKeyPressed(ImGuiKey_E)) state.tool = BitmapPaintTool::Eraser;
+        else if (ImGui::IsKeyPressed(ImGuiKey_W)) state.tool = BitmapPaintTool::SmartBrush;
+        else if (ImGui::IsKeyPressed(ImGuiKey_T)) state.tool = BitmapPaintTool::TiePoint;
         else if (ImGui::IsKeyPressed(ImGuiKey_L)) state.tool = BitmapPaintTool::Line;
         else if (ImGui::IsKeyPressed(ImGuiKey_R)) state.tool = BitmapPaintTool::Rect;
         else if (ImGui::IsKeyPressed(ImGuiKey_P)) state.tool = BitmapPaintTool::Polygon;
@@ -420,6 +560,7 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         else if (ImGui::IsKeyPressed(ImGuiKey_V)) state.tool = BitmapPaintTool::GuideVertical;
         else if (ImGui::IsKeyPressed(ImGuiKey_H)) state.tool = BitmapPaintTool::GuideHorizontal;
         else if (ImGui::IsKeyPressed(ImGuiKey_F)) state.tool = BitmapPaintTool::FlatFace;
+        else if (ImGui::IsKeyPressed(ImGuiKey_Home)) { state.zoom = 1.0f; state.pan_uv = {0.5f, 0.5f}; state.split_zoom = 1.0f; state.split_pan_uv = {0.5f, 0.5f}; }
         else if (ImGui::IsKeyPressed(ImGuiKey_K)) state.protect_assigned = !state.protect_assigned;
         else if (ImGui::IsKeyPressed(ImGuiKey_1)) { state.active_class = static_cast<SemanticClass>(0); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
         else if (ImGui::IsKeyPressed(ImGuiKey_2)) { state.active_class = static_cast<SemanticClass>(1); if (state.tool == BitmapPaintTool::Eraser) state.tool = BitmapPaintTool::Brush; }
@@ -455,11 +596,13 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     };
 
     tool_button("Pincel", BitmapPaintTool::Brush); ImGui::SameLine();
+    tool_button("Pincel IA (W)", BitmapPaintTool::SmartBrush); ImGui::SameLine();
     tool_button("Goma (0)", BitmapPaintTool::Eraser); ImGui::SameLine();
     tool_button("Línea", BitmapPaintTool::Line); ImGui::SameLine();
     tool_button("Rectángulo", BitmapPaintTool::Rect); ImGui::SameLine();
     tool_button("Polígono", BitmapPaintTool::Polygon); ImGui::SameLine();
     tool_button("Rellenar", BitmapPaintTool::Fill); ImGui::SameLine();
+    tool_button("Punto TP (T)", BitmapPaintTool::TiePoint); ImGui::SameLine();
     tool_button("Vertical |", BitmapPaintTool::GuideVertical); ImGui::SameLine();
     tool_button("Horizontal -", BitmapPaintTool::GuideHorizontal); ImGui::SameLine();
     tool_button("Cara Lisa", BitmapPaintTool::FlatFace);
@@ -516,7 +659,11 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     ImGui::SameLine();
     ImGui::Checkbox("Guías", &state.show_structural_guides);
 
-    if (state.tool == BitmapPaintTool::GuideVertical || state.tool == BitmapPaintTool::GuideHorizontal) {
+    if (state.tool == BitmapPaintTool::SmartBrush) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(85.0f);
+        ImGui::SliderFloat("Tol", &state.smart_tolerance, 6.0f, 65.0f, "%.0f");
+    } else if (state.tool == BitmapPaintTool::GuideVertical || state.tool == BitmapPaintTool::GuideHorizontal) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(95.0f);
         ImGui::DragFloat("Medida (m)", &state.guide_known_length_m, 0.05f, 0.0f, 200.0f, "%.2fm");
@@ -692,8 +839,108 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     }
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(88.0f);
+    ImGui::SetNextItemWidth(74.0f);
     ImGui::SliderFloat("Opacidad", &state.overlay_opacity, 0.05f, 0.85f, "%.2f");
+
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, state.split_view ? ImVec4(0.84f, 0.34f, 0.64f, 1.0f) : ImVec4(0.22f, 0.26f, 0.34f, 1.0f));
+    if (ImGui::SmallButton(state.split_view ? "Vista Doble [ON]" : "Vista Doble (2 fotos)")) {
+        state.split_view = !state.split_view;
+        if (state.split_view && (state.split_photo_id.empty() || state.split_photo_id == photo->id)) {
+            for (const auto& cand : project.photos) {
+                if (cand.id != photo->id) {
+                    state.split_photo_id = cand.id;
+                    break;
+                }
+            }
+        }
+        if (state.split_view) state.tool = BitmapPaintTool::TiePoint;
+    }
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Abre 2 fotos lado a lado para pinchar Tie Points (TP) exactos entre fotos o islas.");
+    }
+
+    ImGui::SameLine();
+    char zbuf[32];
+    std::snprintf(zbuf, sizeof(zbuf), "Zoom %.0f%%", state.zoom * 100.0f);
+    if (ImGui::SmallButton(zbuf)) {
+        state.zoom = 1.0f;
+        state.pan_uv = {0.5f, 0.5f};
+        state.split_zoom = 1.0f;
+        state.split_pan_uv = {0.5f, 0.5f};
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Rueda = Zoom | Botón medio o Espacio+Arrastrar = Mover | Clic aquí o Inicio = 100%%.");
+    }
+
+    // Active Tie Point quick bar (shown when TiePoint tool or Split View is active)
+    if (state.tool == BitmapPaintTool::TiePoint || state.split_view) {
+        if (state.active_tie_point_id.empty()) state.active_tie_point_id = make_next_tie_point_id(project);
+        ImGui::TextColored(ImVec4(0.96f, 0.42f, 0.78f, 1.0f), "Tie Point activo:");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100.0f);
+        if (ImGui::BeginCombo("##active_tp_combo", state.active_tie_point_id.c_str())) {
+            for (const auto& cp : project.control_points) {
+                char item[96];
+                std::snprintf(item, sizeof(item), "%s (%zu fotos)", cp.id.c_str(), cp.observations.size());
+                if (ImGui::Selectable(item, cp.id == state.active_tie_point_id)) {
+                    state.active_tie_point_id = cp.id;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("+ Nuevo TP")) {
+            state.active_tie_point_id = make_next_tie_point_id(project);
+            status_out = "Tie Point listo: " + state.active_tie_point_id + " (haz clic en el mismo punto exacto en 2+ fotos).";
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Quitar en Foto A")) {
+            if (project.remove_control_point_observation(state.active_tie_point_id, photo->id)) {
+                modified = true;
+                status_out = "Observación eliminada de " + state.active_tie_point_id + " en " + photo->name;
+            }
+        }
+        if (state.split_view) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("| Foto B:");
+            ImGui::SameLine();
+            const Photo* cur_b = project.find_photo(state.split_photo_id);
+            ImGui::SetNextItemWidth(175.0f);
+            if (ImGui::BeginCombo("##split_photo_b", cur_b ? cur_b->name.c_str() : "(elegir Foto B)")) {
+                for (const auto& cand : project.photos) {
+                    const std::string tag = cand.computed_pose.has_value() ? "[SfM] " : "[Sin pose] ";
+                    const std::string lbl = tag + cand.name;
+                    if (ImGui::Selectable(lbl.c_str(), cand.id == state.split_photo_id)) {
+                        state.split_photo_id = cand.id;
+                        state.split_zoom = 1.0f;
+                        state.split_pan_uv = {0.5f, 0.5f};
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+        // Live pairing feedback
+        const ControlPoint* acp = project.find_control_point(state.active_tie_point_id);
+        bool has_a = false, has_b = false;
+        if (acp) {
+            for (const auto& ob : acp->observations) {
+                if (ob.photo_id == photo->id) has_a = true;
+                if (ob.photo_id == state.split_photo_id) has_b = true;
+            }
+        }
+        ImGui::SameLine();
+        if (has_a && (!state.split_view || has_b)) {
+            ImGui::TextColored(ImVec4(0.32f, 0.94f, 0.52f, 1.0f),
+                               "[%s: %zu foto(s) - OK]", state.active_tie_point_id.c_str(),
+                               acp ? acp->observations.size() : 0);
+        } else {
+            ImGui::TextColored(ImVec4(0.98f, 0.72f, 0.24f, 1.0f),
+                               "[Pincha %s en %s]", state.active_tie_point_id.c_str(),
+                               !has_a ? "Foto A" : "Foto B");
+        }
+    }
 
     ImGui::PopStyleVar();
 
@@ -730,28 +977,39 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     if (ImGui::BeginChild("##photo_canvas_host", ImVec2(0.0f, -24.0f), false,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         const ImVec2 avail = ImGui::GetContentRegionAvail();
-        const float canvas_w = std::max(64.0f, avail.x);
+        Photo* split_photo = state.split_view ? project.find_photo(state.split_photo_id) : nullptr;
+        const bool dual = (state.split_view && split_photo != nullptr);
+        const float gap_w = dual ? 6.0f : 0.0f;
+        const float canvas_w = std::max(64.0f, dual ? ((avail.x - gap_w) * 0.5f) : avail.x);
         const float canvas_h = std::max(64.0f, avail.y);
 
         const float img_aspect = (photo_tex.height > 0)
             ? (static_cast<float>(photo_tex.width) / static_cast<float>(photo_tex.height))
             : static_cast<float>(photo->aspect_ratio());
 
-        float draw_w = canvas_w;
-        float draw_h = draw_w / std::max(0.05f, img_aspect);
-        if (draw_h > canvas_h) {
-            draw_h = canvas_h;
-            draw_w = draw_h * img_aspect;
+        float fit_w = canvas_w;
+        float fit_h = fit_w / std::max(0.05f, img_aspect);
+        if (fit_h > canvas_h) {
+            fit_h = canvas_h;
+            fit_w = fit_h * img_aspect;
         }
-        draw_w = std::max(16.0f, draw_w);
-        draw_h = std::max(16.0f, draw_h);
+        fit_w = std::max(16.0f, fit_w);
+        fit_h = std::max(16.0f, fit_h);
+
+        state.zoom = std::clamp(state.zoom, 1.0f, 12.0f);
+        if (state.zoom <= 1.01f) state.pan_uv = {0.5f, 0.5f};
+        float draw_w = fit_w * state.zoom;
+        float draw_h = fit_h * state.zoom;
 
         const ImVec2 cursor = ImGui::GetCursorScreenPos();
-        const ImVec2 img_min(cursor.x + (canvas_w - draw_w) * 0.5f, cursor.y + (canvas_h - draw_h) * 0.5f);
-        const ImVec2 img_max(img_min.x + draw_w, img_min.y + draw_h);
+        const ImVec2 host_max(cursor.x + canvas_w, cursor.y + canvas_h);
+        const ImVec2 host_cen(cursor.x + canvas_w * 0.5f, cursor.y + canvas_h * 0.5f);
+        ImVec2 img_min(host_cen.x - state.pan_uv.x * draw_w, host_cen.y - state.pan_uv.y * draw_h);
+        ImVec2 img_max(img_min.x + draw_w, img_min.y + draw_h);
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(cursor, ImVec2(cursor.x + canvas_w, cursor.y + canvas_h), IM_COL32(18, 20, 24, 255));
+        dl->PushClipRect(cursor, host_max, true);
+        dl->AddRectFilled(cursor, host_max, IM_COL32(18, 20, 24, 255));
 
         if (photo_tex.gl_id != 0) {
             dl->AddImage(static_cast<ImTextureID>(static_cast<uintptr_t>(photo_tex.gl_id)), img_min, img_max);
@@ -763,7 +1021,38 @@ bool draw_photo_layer_editor(observe::core::Project& project,
 
         ImGui::InvisibleButton("##photo_canvas", ImVec2(canvas_w, canvas_h));
         const ImVec2 mp = ImGui::GetMousePos();
-        const bool in_image = ImGui::IsItemHovered() &&
+        const bool hovered_a = ImGui::IsItemHovered();
+        const bool panning_a = hovered_a && (ImGui::IsMouseDragging(ImGuiMouseButton_Middle) ||
+                                             (ImGui::IsKeyDown(ImGuiKey_Space) && ImGui::IsMouseDragging(ImGuiMouseButton_Left)));
+        if (panning_a && draw_w > 1.0f && draw_h > 1.0f) {
+            state.pan_uv.x = std::clamp(state.pan_uv.x - io.MouseDelta.x / draw_w, 0.0f, 1.0f);
+            state.pan_uv.y = std::clamp(state.pan_uv.y - io.MouseDelta.y / draw_h, 0.0f, 1.0f);
+            img_min = ImVec2(host_cen.x - state.pan_uv.x * draw_w, host_cen.y - state.pan_uv.y * draw_h);
+            img_max = ImVec2(img_min.x + draw_w, img_min.y + draw_h);
+        }
+        if (hovered_a && std::abs(io.MouseWheel) > 0.01f) {
+            if (io.KeyShift) {
+                const float factor = (io.MouseWheel > 0.0f) ? 1.15f : (1.0f / 1.15f);
+                state.brush_radius_px = std::clamp(state.brush_radius_px * factor, 2.0f, 120.0f);
+            } else {
+                const glm::vec2 uv_under((mp.x - img_min.x) / std::max(1.0f, draw_w),
+                                         (mp.y - img_min.y) / std::max(1.0f, draw_h));
+                const float zf = (io.MouseWheel > 0.0f) ? 1.22f : (1.0f / 1.22f);
+                state.zoom = std::clamp(state.zoom * zf, 1.0f, 12.0f);
+                draw_w = fit_w * state.zoom;
+                draw_h = fit_h * state.zoom;
+                if (state.zoom <= 1.01f) {
+                    state.pan_uv = {0.5f, 0.5f};
+                } else {
+                    state.pan_uv.x = std::clamp(uv_under.x - (mp.x - host_cen.x) / draw_w, 0.0f, 1.0f);
+                    state.pan_uv.y = std::clamp(uv_under.y - (mp.y - host_cen.y) / draw_h, 0.0f, 1.0f);
+                }
+                img_min = ImVec2(host_cen.x - state.pan_uv.x * draw_w, host_cen.y - state.pan_uv.y * draw_h);
+                img_max = ImVec2(img_min.x + draw_w, img_min.y + draw_h);
+            }
+        }
+
+        const bool in_image = hovered_a && !panning_a && !ImGui::IsKeyDown(ImGuiKey_Space) &&
                               mp.x >= img_min.x && mp.x <= img_max.x &&
                               mp.y >= img_min.y && mp.y <= img_max.y;
 
@@ -788,12 +1077,6 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             const glm::vec2 mpos = screen_to_mask(mp);
             hover_mx = std::clamp(static_cast<int>(std::floor(mpos.x)), 0, mask.width() - 1);
             hover_my = std::clamp(static_cast<int>(std::floor(mpos.y)), 0, mask.height() - 1);
-
-            // Mouse wheel smoothly adjusts brush radius
-            if (std::abs(io.MouseWheel) > 0.01f) {
-                const float factor = (io.MouseWheel > 0.0f) ? 1.15f : (1.0f / 1.15f);
-                state.brush_radius_px = std::clamp(state.brush_radius_px * factor, 2.0f, 120.0f);
-            }
 
             // Alt+LeftClick eyedropper: pick semantic class + InstanceId under cursor
             if (io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -1034,6 +1317,61 @@ bool draw_photo_layer_editor(observe::core::Project& project,
                 }
             }
         }
+        // ---- Tool 10: Smart Edge-Aware 1-Click Object Brush (Observe 1.1) ----
+        else if (state.tool == BitmapPaintTool::SmartBrush) {
+            if (in_image && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                if (state.cached_rgba_photo_id != photo->id ||
+                    state.cached_rgba_w != mask.width() || state.cached_rgba_h != mask.height() ||
+                    state.cached_rgba_pixels.empty()) {
+                    if (decode_photo_rgba_for_mask(*photo, project_root, mask.width(), mask.height(), state.cached_rgba_pixels)) {
+                        state.cached_rgba_photo_id = photo->id;
+                        state.cached_rgba_w = mask.width();
+                        state.cached_rgba_h = mask.height();
+                    }
+                }
+                if (!state.cached_rgba_pixels.empty() && state.cached_rgba_w == mask.width() && state.cached_rgba_h == mask.height()) {
+                    const auto pix = grow_smart_edge_region(state.cached_rgba_pixels.data(),
+                                                            mask.width(), mask.height(),
+                                                            hover_mx, hover_my, state.smart_tolerance);
+                    const std::uint16_t inst = resolve_active_instance();
+                    const std::size_t painted = mask.paint_pixel_indices(pix, active_label, inst, state.protect_assigned);
+                    if (painted > 0) {
+                        modified = true;
+                        status_out = "Pincel IA: pintados " + std::to_string(painted) + " píxeles hasta bordes (Tol=" +
+                                     std::to_string(static_cast<int>(state.smart_tolerance)) + ").";
+                    }
+                } else {
+                    status_out = "Pincel IA: no se pudo leer la imagen original para analizar bordes.";
+                }
+            }
+            if (in_image) {
+                dl->AddCircle(mp, 8.0f, to_im_col(tool_col, 0.95f), 20, 2.0f);
+                dl->AddLine(ImVec2(mp.x - 12.0f, mp.y), ImVec2(mp.x + 12.0f, mp.y), to_im_col(tool_col, 0.85f), 1.4f);
+                dl->AddLine(ImVec2(mp.x, mp.y - 12.0f), ImVec2(mp.x, mp.y + 12.0f), to_im_col(tool_col, 0.85f), 1.4f);
+            }
+        }
+        // ---- Tool 11: Exact Manual Tie Point / Control Point Pin (Observe 1.1) ----
+        else if (state.tool == BitmapPaintTool::TiePoint) {
+            if (state.active_tie_point_id.empty()) state.active_tie_point_id = make_next_tie_point_id(project);
+            if (in_image && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                const glm::vec2 uv = screen_to_uv(mp);
+                const auto& cp = project.upsert_control_point_observation(state.active_tie_point_id, photo->id, uv);
+                modified = true;
+                status_out = "Tie Point " + cp.id + " marcado en " + photo->name +
+                             " (" + std::to_string(cp.observations.size()) + " foto(s)).";
+            }
+            if (in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                if (project.remove_control_point_observation(state.active_tie_point_id, photo->id)) {
+                    modified = true;
+                    status_out = "Tie Point " + state.active_tie_point_id + " quitado de " + photo->name + ".";
+                }
+            }
+            if (in_image) {
+                dl->AddLine(ImVec2(mp.x - 16.0f, mp.y), ImVec2(mp.x + 16.0f, mp.y), IM_COL32(255, 110, 215, 220), 1.4f);
+                dl->AddLine(ImVec2(mp.x, mp.y - 16.0f), ImVec2(mp.x, mp.y + 16.0f), IM_COL32(255, 110, 215, 220), 1.4f);
+                dl->AddCircle(mp, 6.0f, IM_COL32(255, 110, 215, 220), 16, 1.4f);
+            }
+        }
 
         // Draw existing Structural Constraints (Vertical/Horizontal lines & Flat/Smooth faces)
         if (state.show_structural_guides) {
@@ -1088,10 +1426,110 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             }
         }
 
+        if (state.show_tie_points && !project.control_points.empty()) {
+            draw_tie_point_markers(dl, project, photo->id, state.active_tie_point_id, img_min, draw_w, draw_h);
+        }
+        if (dual) {
+            dl->AddRectFilled(ImVec2(cursor.x + 6.0f, cursor.y + 6.0f), ImVec2(cursor.x + 175.0f, cursor.y + 26.0f), IM_COL32(14, 16, 22, 220), 3.0f);
+            dl->AddText(ImVec2(cursor.x + 12.0f, cursor.y + 9.0f), IM_COL32(95, 215, 255, 255), ("Foto A: " + photo->name).c_str());
+        }
+        dl->PopClipRect();
+
+        // ==================== Right Split Pane (Foto B) for Side-by-Side Tie Point Matching ====================
+        if (dual && split_photo != nullptr) {
+            const LoadedTexture& tex_b = tex_cache.get_or_load_secondary(*split_photo, project_root);
+            const ImVec2 cur_b(cursor.x + canvas_w + gap_w, cursor.y);
+            const ImVec2 max_b(cur_b.x + canvas_w, cur_b.y + canvas_h);
+            const ImVec2 cen_b(cur_b.x + canvas_w * 0.5f, cur_b.y + canvas_h * 0.5f);
+
+            const float asp_b = (tex_b.height > 0)
+                ? (static_cast<float>(tex_b.width) / static_cast<float>(tex_b.height))
+                : static_cast<float>(split_photo->aspect_ratio());
+            float fit_bw = canvas_w;
+            float fit_bh = fit_bw / std::max(0.05f, asp_b);
+            if (fit_bh > canvas_h) {
+                fit_bh = canvas_h;
+                fit_bw = fit_bh * asp_b;
+            }
+            fit_bw = std::max(16.0f, fit_bw);
+            fit_bh = std::max(16.0f, fit_bh);
+
+            state.split_zoom = std::clamp(state.split_zoom, 1.0f, 12.0f);
+            if (state.split_zoom <= 1.01f) state.split_pan_uv = {0.5f, 0.5f};
+            float draw_bw = fit_bw * state.split_zoom;
+            float draw_bh = fit_bh * state.split_zoom;
+            ImVec2 b_min(cen_b.x - state.split_pan_uv.x * draw_bw, cen_b.y - state.split_pan_uv.y * draw_bh);
+            ImVec2 b_max(b_min.x + draw_bw, b_min.y + draw_bh);
+
+            ImGui::SetCursorScreenPos(cur_b);
+            dl->PushClipRect(cur_b, max_b, true);
+            dl->AddRectFilled(cur_b, max_b, IM_COL32(18, 20, 24, 255));
+            if (tex_b.gl_id != 0) {
+                dl->AddImage(static_cast<ImTextureID>(static_cast<uintptr_t>(tex_b.gl_id)), b_min, b_max);
+            }
+            dl->AddRect(b_min, b_max, IM_COL32(180, 96, 152, 220), 0.0f, 0, 1.5f);
+
+            ImGui::InvisibleButton("##photo_canvas_b", ImVec2(canvas_w, canvas_h));
+            const bool hov_b = ImGui::IsItemHovered();
+            const bool pan_b = hov_b && (ImGui::IsMouseDragging(ImGuiMouseButton_Middle) ||
+                                         (ImGui::IsKeyDown(ImGuiKey_Space) && ImGui::IsMouseDragging(ImGuiMouseButton_Left)));
+            if (pan_b && draw_bw > 1.0f && draw_bh > 1.0f) {
+                state.split_pan_uv.x = std::clamp(state.split_pan_uv.x - io.MouseDelta.x / draw_bw, 0.0f, 1.0f);
+                state.split_pan_uv.y = std::clamp(state.split_pan_uv.y - io.MouseDelta.y / draw_bh, 0.0f, 1.0f);
+                b_min = ImVec2(cen_b.x - state.split_pan_uv.x * draw_bw, cen_b.y - state.split_pan_uv.y * draw_bh);
+                b_max = ImVec2(b_min.x + draw_bw, b_min.y + draw_bh);
+            }
+            if (hov_b && std::abs(io.MouseWheel) > 0.01f) {
+                const glm::vec2 uvb((mp.x - b_min.x) / std::max(1.0f, draw_bw),
+                                    (mp.y - b_min.y) / std::max(1.0f, draw_bh));
+                const float zf = (io.MouseWheel > 0.0f) ? 1.22f : (1.0f / 1.22f);
+                state.split_zoom = std::clamp(state.split_zoom * zf, 1.0f, 12.0f);
+                draw_bw = fit_bw * state.split_zoom;
+                draw_bh = fit_bh * state.split_zoom;
+                if (state.split_zoom <= 1.01f) {
+                    state.split_pan_uv = {0.5f, 0.5f};
+                } else {
+                    state.split_pan_uv.x = std::clamp(uvb.x - (mp.x - cen_b.x) / draw_bw, 0.0f, 1.0f);
+                    state.split_pan_uv.y = std::clamp(uvb.y - (mp.y - cen_b.y) / draw_bh, 0.0f, 1.0f);
+                }
+                b_min = ImVec2(cen_b.x - state.split_pan_uv.x * draw_bw, cen_b.y - state.split_pan_uv.y * draw_bh);
+                b_max = ImVec2(b_min.x + draw_bw, b_min.y + draw_bh);
+            }
+            const bool in_b = hov_b && !pan_b && !ImGui::IsKeyDown(ImGuiKey_Space) &&
+                              mp.x >= b_min.x && mp.x <= b_max.x && mp.y >= b_min.y && mp.y <= b_max.y;
+            if (in_b) {
+                if (state.active_tie_point_id.empty()) state.active_tie_point_id = make_next_tie_point_id(project);
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    const glm::vec2 uv_b(std::clamp((mp.x - b_min.x) / draw_bw, 0.0f, 1.0f),
+                                         std::clamp((mp.y - b_min.y) / draw_bh, 0.0f, 1.0f));
+                    const auto& cp = project.upsert_control_point_observation(state.active_tie_point_id, split_photo->id, uv_b);
+                    modified = true;
+                    status_out = "Tie Point " + cp.id + " emparejado en Foto B (" + split_photo->name + ", " +
+                                 std::to_string(cp.observations.size()) + " foto(s)).";
+                } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                    if (project.remove_control_point_observation(state.active_tie_point_id, split_photo->id)) {
+                        modified = true;
+                        status_out = "Tie Point " + state.active_tie_point_id + " quitado de Foto B.";
+                    }
+                }
+                dl->AddLine(ImVec2(mp.x - 16.0f, mp.y), ImVec2(mp.x + 16.0f, mp.y), IM_COL32(255, 110, 215, 220), 1.4f);
+                dl->AddLine(ImVec2(mp.x, mp.y - 16.0f), ImVec2(mp.x, mp.y + 16.0f), IM_COL32(255, 110, 215, 220), 1.4f);
+                dl->AddCircle(mp, 6.0f, IM_COL32(255, 110, 215, 220), 16, 1.4f);
+            }
+            if (state.show_tie_points && !project.control_points.empty()) {
+                draw_tie_point_markers(dl, project, split_photo->id, state.active_tie_point_id, b_min, draw_bw, draw_bh);
+            }
+            dl->AddRectFilled(ImVec2(cur_b.x + 6.0f, cur_b.y + 6.0f), ImVec2(cur_b.x + 195.0f, cur_b.y + 26.0f), IM_COL32(14, 16, 22, 220), 3.0f);
+            dl->AddText(ImVec2(cur_b.x + 12.0f, cur_b.y + 9.0f), IM_COL32(252, 130, 210, 255), ("Foto B: " + split_photo->name).c_str());
+            dl->PopClipRect();
+        }
+
         // Refresh overlay texture & lightweight mask summary immediately if we painted on this frame
         if (modified) {
-            photo->mask_dirty = true;
-            if (photo->mask_review_state == MaskReviewState::Untouched) {
+            if (state.tool != BitmapPaintTool::TiePoint) {
+                photo->mask_dirty = true;
+            }
+            if (photo->mask_review_state == MaskReviewState::Untouched && state.tool != BitmapPaintTool::TiePoint) {
                 photo->mask_review_state = MaskReviewState::InProgress;
             }
             photo->sync_mask_summary();
@@ -1112,11 +1550,11 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         if (!inst_sv.empty()) {
             cls_desc += " #" + std::string(inst_sv);
         }
-        ImGui::TextDisabled("Mapa %dx%d | Píxel (%d,%d) -> [%s] | Rueda: tam, Clic der: goma, Alt+Clic: cuentagotas, Enter: OK",
-                            mask.width(), mask.height(), hover_mx, hover_my, cls_desc.c_str());
+        ImGui::TextDisabled("Mapa %dx%d | (%d,%d) -> [%s] | Zoom %.0f%% (Rueda: zoom, Shift+Rueda: tam, Espacio/Medio: mover)",
+                            mask.width(), mask.height(), hover_mx, hover_my, cls_desc.c_str(), state.zoom * 100.0f);
     } else {
-        ImGui::TextDisabled("%s (%dx%d) | Base (0)=%s | Teclas: B/E/L/R/P/G/V/H/F, 1..0 clases, Enter=OK",
-                            photo->name.c_str(), photo->width, photo->height, base_name.c_str());
+        ImGui::TextDisabled("%s (%dx%d) | Zoom %.0f%% | Teclas: B/W(IA)/E/T(TP)/L/R/P/G/V/H/F, Inicio=100%%, Enter=OK",
+                            photo->name.c_str(), photo->width, photo->height, state.zoom * 100.0f);
     }
 
     return modified;

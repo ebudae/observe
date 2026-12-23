@@ -828,10 +828,218 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         }
     }
 
-    // 3. Parallel PatchMatch Stereo depth + normal estimation per view
-    report_prog(progress, 0.12f, "MVS PatchMatch", "Estimando mapas de profundidad (" + std::to_string(views.size()) + " vistas)");
+    // 3. Parallel PatchMatch Stereo depth + normal estimation per view (Observe 1.1: 2-level Coarse-to-Fine Pyramid!)
     const int patch_rad = std::clamp(opts.patch_radius, 1, 3);
     const int pm_iters = std::clamp(opts.iterations, 1, 5);
+
+    // 3A. Build 0.5x coarse pyramid for wide-support depth propagation across low-texture walls & tabletops
+    std::vector<MvsView> coarse_views;
+    const bool use_pyramid = opts.enable_coarse_to_fine && views.size() >= 2;
+    if (use_pyramid) {
+        report_prog(progress, 0.08f, "MVS Piramidal (0.5x)",
+                    "Propagando planos en baja resolución para superficies lisas...");
+        coarse_views.resize(views.size());
+        for (std::size_t vi = 0; vi < views.size(); ++vi) {
+            const MvsView& fv = views[vi];
+            MvsView& cv = coarse_views[vi];
+            cv.photo_id = fv.photo_id;
+            cv.island_id = fv.island_id;
+            cv.w = std::max(16, fv.w / 2);
+            cv.h = std::max(16, fv.h / 2);
+            cv.ext = fv.ext;
+            cv.center = fv.center;
+            cv.forward = fv.forward;
+            const double sx = static_cast<double>(cv.w) / static_cast<double>(std::max(1, fv.w));
+            const double sy = static_cast<double>(cv.h) / static_cast<double>(std::max(1, fv.h));
+            cv.K = fv.K;
+            cv.K.fx *= sx; cv.K.fy *= sy;
+            cv.K.cx *= sx; cv.K.cy *= sy;
+            cv.d_min = fv.d_min; cv.d_max = fv.d_max; cv.d_med = fv.d_med;
+            cv.src_views = fv.src_views;
+
+            const std::size_t cnp = static_cast<std::size_t>(cv.w) * cv.h;
+            cv.gray.assign(cnp, 0.0f);
+            cv.valid_mask.assign(cnp, 0);
+            for (int y = 0; y < cv.h; ++y) {
+                const int fy0 = std::min(fv.h - 1, y * 2);
+                const int fy1 = std::min(fv.h - 1, fy0 + 1);
+                for (int x = 0; x < cv.w; ++x) {
+                    const int fx0 = std::min(fv.w - 1, x * 2);
+                    const int fx1 = std::min(fv.w - 1, fx0 + 1);
+                    const std::size_t i00 = static_cast<std::size_t>(fy0) * fv.w + fx0;
+                    const std::size_t i10 = static_cast<std::size_t>(fy0) * fv.w + fx1;
+                    const std::size_t i01 = static_cast<std::size_t>(fy1) * fv.w + fx0;
+                    const std::size_t i11 = static_cast<std::size_t>(fy1) * fv.w + fx1;
+                    const std::size_t ci = static_cast<std::size_t>(y) * cv.w + x;
+                    cv.gray[ci] = 0.25f * (fv.gray[i00] + fv.gray[i10] + fv.gray[i01] + fv.gray[i11]);
+                    cv.valid_mask[ci] = (fv.valid_mask[i00] && fv.valid_mask[i10] &&
+                                         fv.valid_mask[i01] && fv.valid_mask[i11]) ? 1u : 0u;
+                }
+            }
+        }
+
+        // Fast 2-sweep coarse PatchMatch + edge-preserving planar infill on smooth regions
+        parallel_for_mvs(coarse_views.size(), opts.max_threads, cancel_flag, [&](std::size_t vi) {
+            MvsView& ref = coarse_views[vi];
+            const std::size_t npix = static_cast<std::size_t>(ref.w) * ref.h;
+            ref.depth.assign(npix, 0.0f);
+            ref.normal.assign(npix, glm::vec3(0.0f, 0.0f, 1.0f));
+            ref.score.assign(npix, -1.0f);
+            if (ref.src_views.empty() || ref.w < 24 || ref.h < 24) return;
+
+            const int c_rad = std::clamp(patch_rad, 1, 2);
+            const int c_stride = (std::max(ref.w, ref.h) >= 200) ? 2 : 1;
+            const int c_border = c_rad * c_stride + 1;
+
+            std::vector<const MvsView*> srcs;
+            std::vector<RelCamTransform> rels;
+            srcs.reserve(ref.src_views.size());
+            rels.reserve(ref.src_views.size());
+            const glm::dmat3 R_ref_T = glm::transpose(ref.ext.R);
+            for (std::size_t si : ref.src_views) {
+                const MvsView& sv = coarse_views[si];
+                srcs.push_back(&sv);
+                RelCamTransform rt;
+                const glm::dmat3 R_rel = sv.ext.R * R_ref_T;
+                const glm::dvec3 t_rel = sv.ext.t - R_rel * ref.ext.t;
+                rt.R_rel = glm::mat3(R_rel); rt.t_rel = glm::vec3(t_rel);
+                rt.fx = static_cast<float>(sv.K.fx); rt.fy = static_cast<float>(sv.K.fy);
+                rt.cx = static_cast<float>(sv.K.cx); rt.cy = static_cast<float>(sv.K.cy);
+                rt.w = sv.w; rt.h = sv.h;
+                rels.push_back(rt);
+            }
+
+            // Seed from sparse SfM projections
+            for (const auto& [pidx, sd] : sparse_seed_zbuf[vi]) {
+                const int sx = (pidx % views[vi].w) / 2;
+                const int sy = (pidx / views[vi].w) / 2;
+                if (sx >= c_border && sx < ref.w - c_border && sy >= c_border && sy < ref.h - c_border) {
+                    const std::size_t ci = static_cast<std::size_t>(sy) * ref.w + sx;
+                    if (ref.valid_mask[ci] && (ref.depth[ci] <= 0.0f || sd < ref.depth[ci])) ref.depth[ci] = sd;
+                }
+            }
+
+            std::vector<std::uint8_t> has_tex(npix, 0);
+            MvsRng rng{0xC0A5E11Fu ^ static_cast<std::uint32_t>(vi * 2246822519u)};
+            const float inv_d_max = 1.0f / ref.d_max;
+            const float inv_d_min = 1.0f / ref.d_min;
+            auto sample_inv_d = [&]() noexcept -> float {
+                return std::clamp(1.0f / std::max(rng.range(inv_d_max, inv_d_min), 1e-5f), ref.d_min, ref.d_max);
+            };
+
+            RefPatch rp;
+            for (int y = c_border; y < ref.h - c_border; ++y) {
+                for (int x = c_border; x < ref.w - c_border; ++x) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
+                    if (!ref.valid_mask[idx]) continue;
+                    build_ref_patch(ref, x, y, c_rad, c_stride, rp);
+                    if (!rp.valid) continue;
+                    has_tex[idx] = 1;
+
+                    float best_d = ref.depth[idx] > 0.0f ? ref.depth[idx] : sample_inv_d();
+                    glm::vec3 best_n(0.0f, 0.0f, 1.0f);
+                    float best_s = eval_plane_zncc(ref, rp, srcs, rels, x, y, best_d, best_n);
+                    for (int t = 0; t < 2; ++t) {
+                        const float cd = sample_inv_d();
+                        const glm::vec3 cn = perturb_normal({0.0f, 0.0f, 1.0f}, 0.45f, rng);
+                        const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, cd, cn);
+                        if (cs > best_s) { best_s = cs; best_d = cd; best_n = cn; }
+                    }
+                    ref.depth[idx] = best_d; ref.normal[idx] = best_n; ref.score[idx] = best_s;
+                }
+            }
+
+            for (int iter = 0; iter < 2; ++iter) {
+                if (is_cancelled(cancel_flag)) return;
+                const bool fwd = (iter % 2 == 0);
+                const int y_beg = fwd ? c_border : (ref.h - c_border - 1);
+                const int y_end = fwd ? (ref.h - c_border) : (c_border - 1);
+                const int y_step = fwd ? 1 : -1;
+                const int x_beg = fwd ? c_border : (ref.w - c_border - 1);
+                const int x_end = fwd ? (ref.w - c_border) : (c_border - 1);
+                const int x_step = fwd ? 1 : -1;
+                const float rel_d = (iter == 0) ? 0.14f : 0.05f;
+                const float ref_n = (iter == 0) ? 0.30f : 0.14f;
+
+                for (int y = y_beg; y != y_end; y += y_step) {
+                    for (int x = x_beg; x != x_end; x += x_step) {
+                        const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
+                        if (!has_tex[idx]) continue;
+                        build_ref_patch(ref, x, y, c_rad, c_stride, rp);
+                        if (!rp.valid) continue;
+
+                        float best_d = ref.depth[idx];
+                        glm::vec3 best_n = ref.normal[idx];
+                        float best_s = ref.score[idx];
+
+                        auto try_nb = [&](int nx, int ny) {
+                            if (nx < c_border || nx >= ref.w - c_border || ny < c_border || ny >= ref.h - c_border) return;
+                            const std::size_t nidx = static_cast<std::size_t>(ny) * ref.w + nx;
+                            if (ref.score[nidx] <= -0.5f) return;
+                            const float cd = propagate_depth_along_plane(ref, nx, ny, ref.depth[nidx], ref.normal[nidx], x, y);
+                            const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, cd, ref.normal[nidx]);
+                            if (cs > best_s) { best_s = cs; best_d = cd; best_n = ref.normal[nidx]; }
+                        };
+                        try_nb(x - x_step, y);
+                        try_nb(x, y - y_step);
+                        try_nb(x - 3 * x_step, y);
+                        try_nb(x, y - 3 * y_step);
+
+                        const float cd = std::clamp(best_d * (1.0f + rng.range(-rel_d, rel_d)), ref.d_min, ref.d_max);
+                        const glm::vec3 cn = perturb_normal(best_n, ref_n, rng);
+                        const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, cd, cn);
+                        if (cs > best_s) { best_s = cs; best_d = cd; best_n = cn; }
+
+                        ref.depth[idx] = best_d; ref.normal[idx] = best_n; ref.score[idx] = best_s;
+                    }
+                }
+            }
+
+            // Color-consistent planar diffusion into flat/textureless interiors (2 passes; multi-view geometric fusion still verifies!)
+            const float min_prop_sc = static_cast<float>(opts.min_zncc * 0.90);
+            for (int pass = 0; pass < 2; ++pass) {
+                std::vector<float> nd = ref.depth;
+                std::vector<glm::vec3> nn = ref.normal;
+                std::vector<float> ns = ref.score;
+                for (int y = c_border + 1; y < ref.h - c_border - 1; ++y) {
+                    for (int x = c_border + 1; x < ref.w - c_border - 1; ++x) {
+                        const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
+                        if (!ref.valid_mask[idx] || ref.score[idx] >= min_prop_sc) continue;
+                        const float g0 = ref.gray[idx];
+                        float d_sum = 0.0f, s_sum = 0.0f;
+                        glm::vec3 n_sum(0.0f);
+                        int cnt = 0;
+                        for (int dy = -2; dy <= 2; ++dy) {
+                            for (int dx = -2; dx <= 2; ++dx) {
+                                if (dx == 0 && dy == 0) continue;
+                                const int nx = x + dx, ny = y + dy;
+                                const std::size_t ni = static_cast<std::size_t>(ny) * ref.w + nx;
+                                if (!ref.valid_mask[ni] || ref.score[ni] < min_prop_sc) continue;
+                                if (std::abs(ref.gray[ni] - g0) > 14.0f) continue;
+                                d_sum += propagate_depth_along_plane(ref, nx, ny, ref.depth[ni], ref.normal[ni], x, y);
+                                n_sum += ref.normal[ni];
+                                s_sum += ref.score[ni];
+                                ++cnt;
+                            }
+                        }
+                        if (cnt >= 5) {
+                            const float nl = glm::length(n_sum);
+                            if (nl > 1e-5f) {
+                                nd[idx] = std::clamp(d_sum / static_cast<float>(cnt), ref.d_min, ref.d_max);
+                                nn[idx] = n_sum / nl;
+                                ns[idx] = (s_sum / static_cast<float>(cnt)) * 0.96f;
+                            }
+                        }
+                    }
+                }
+                ref.depth.swap(nd);
+                ref.normal.swap(nn);
+                ref.score.swap(ns);
+            }
+        });
+    }
+
+    report_prog(progress, 0.22f, "MVS PatchMatch", "Estimando mapas de profundidad (" + std::to_string(views.size()) + " vistas)");
     std::atomic<std::size_t> views_done{0};
     std::mutex prog_mtx;
 
@@ -897,22 +1105,54 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             return std::clamp(1.0f / std::max(inv_d, 1e-5f), ref.d_min, ref.d_max);
         };
 
-        // Random initialization in uniform inverse depth 1/d (gives crisp foreground disparity sampling!)
+        // Random initialization in uniform inverse depth 1/d (seeded from 0.5x Coarse Pyramid when available!)
+        const MvsView* coarse_ref = (use_pyramid && vi < coarse_views.size()) ? &coarse_views[vi] : nullptr;
+        const float smooth_keep_sc = static_cast<float>(opts.min_zncc * 0.92);
         RefPatch rp;
         for (int y = border; y < ref.h - border; ++y) {
             for (int x = border; x < ref.w - border; ++x) {
                 const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
                 if (!ref.valid_mask[idx]) continue;
 
+                // Query coarse 0.5x pyramid prior (great for smooth walls & low-texture furniture!)
+                float coarse_d = 0.0f;
+                glm::vec3 coarse_n(0.0f, 0.0f, 1.0f);
+                float coarse_s = -1.0f;
+                if (coarse_ref && coarse_ref->w > 0 && coarse_ref->h > 0 && !coarse_ref->score.empty()) {
+                    const int cx_i = std::clamp(x / 2, 0, coarse_ref->w - 1);
+                    const int cy_i = std::clamp(y / 2, 0, coarse_ref->h - 1);
+                    const std::size_t cidx = static_cast<std::size_t>(cy_i) * coarse_ref->w + cx_i;
+                    if (coarse_ref->score[cidx] >= static_cast<float>(opts.min_zncc * 0.72) &&
+                        std::abs(coarse_ref->gray[cidx] - ref.gray[idx]) <= 16.0f) {
+                        coarse_d = coarse_ref->depth[cidx];
+                        coarse_n = coarse_ref->normal[cidx];
+                        coarse_s = coarse_ref->score[cidx];
+                    }
+                }
+
                 build_ref_patch(ref, x, y, patch_rad, p_stride, rp);
-                if (!rp.valid) continue;
+                if (!rp.valid) {
+                    // Low-texture fine pixel: inherit validated coarse plane so multi-view geometric fusion keeps smooth walls solid!
+                    if (coarse_d > 0.0f && coarse_s >= smooth_keep_sc) {
+                        ref.depth[idx] = coarse_d;
+                        ref.normal[idx] = coarse_n;
+                        ref.score[idx] = coarse_s * 0.96f;
+                    }
+                    continue;
+                }
                 has_tex[idx] = 1;
 
-                float best_d = ref.depth[idx] > 0.0f ? ref.depth[idx] : sample_inv_depth();
-                glm::vec3 best_n(0.0f, 0.0f, 1.0f);
+                float best_d = (coarse_d > 0.0f) ? coarse_d : (ref.depth[idx] > 0.0f ? ref.depth[idx] : sample_inv_depth());
+                glm::vec3 best_n = (coarse_d > 0.0f) ? coarse_n : glm::vec3(0.0f, 0.0f, 1.0f);
                 float best_s = eval_plane_zncc(ref, rp, srcs, rels, x, y, best_d, best_n);
 
-                for (int t = 0; t < 3; ++t) {
+                if (ref.depth[idx] > 0.0f && coarse_d > 0.0f) {
+                    const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, ref.depth[idx], {0.0f, 0.0f, 1.0f});
+                    if (cs > best_s) { best_s = cs; best_d = ref.depth[idx]; best_n = {0.0f, 0.0f, 1.0f}; }
+                }
+
+                const int rand_trials = (coarse_d > 0.0f && best_s >= opts.min_zncc) ? 1 : 3;
+                for (int t = 0; t < rand_trials; ++t) {
                     const float cd = sample_inv_depth();
                     const glm::vec3 cn = perturb_normal({0.0f, 0.0f, 1.0f}, 0.45f, rng);
                     const float cs = eval_plane_zncc(ref, rp, srcs, rels, x, y, cd, cn);

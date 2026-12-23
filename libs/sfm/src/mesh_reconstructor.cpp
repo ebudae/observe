@@ -614,12 +614,56 @@ void fill_small_mesh_holes(MeshPreview& mesh, std::vector<float>& vert_ground_ra
         if (has_col) mesh.colors.push_back(glm::clamp(c_col, glm::vec3(0.0f), glm::vec3(1.0f)));
         if (has_gnd) vert_ground_ratio.push_back(c_gnd);
 
-        for (std::size_t k = 0; k < loop.size(); ++k) {
-            const std::uint32_t va = loop[k];
-            const std::uint32_t vb = loop[(k + 1) % loop.size()];
-            mesh.indices.push_back(va);
-            mesh.indices.push_back(vb);
-            mesh.indices.push_back(cid);
+        if (loop.size() <= 8) {
+            for (std::size_t k = 0; k < loop.size(); ++k) {
+                const std::uint32_t va = loop[k];
+                const std::uint32_t vb = loop[(k + 1) % loop.size()];
+                mesh.indices.push_back(va);
+                mesh.indices.push_back(vb);
+                mesh.indices.push_back(cid);
+            }
+        } else {
+            // Smooth 2-ring faired patch for larger holes (9..max_loop_edges) avoids flat tent peaks!
+            std::vector<std::uint32_t> mid_ring(loop.size(), 0);
+            for (std::size_t k = 0; k < loop.size(); ++k) {
+                const std::uint32_t vid = loop[k];
+                const std::uint32_t mid_v = static_cast<std::uint32_t>(mesh.vertices.size());
+                mesh.vertices.push_back(0.55f * mesh.vertices[vid] + 0.45f * c_pos);
+                if (has_col) {
+                    mesh.colors.push_back(glm::clamp(0.55f * mesh.colors[vid] + 0.45f * c_col,
+                                                     glm::vec3(0.0f), glm::vec3(1.0f)));
+                }
+                if (has_gnd) vert_ground_ratio.push_back(0.55f * vert_ground_ratio[vid] + 0.45f * c_gnd);
+                mid_ring[k] = mid_v;
+            }
+            // 3 passes of harmonic Laplacian fairing on interior ring + center (rim stays pinned)
+            for (int fpass = 0; fpass < 3; ++fpass) {
+                glm::vec3 new_c(0.0f);
+                std::vector<glm::vec3> new_mid(loop.size());
+                for (std::size_t k = 0; k < loop.size(); ++k) {
+                    const std::uint32_t prev_m = mid_ring[(k + loop.size() - 1) % loop.size()];
+                    const std::uint32_t next_m = mid_ring[(k + 1) % loop.size()];
+                    new_mid[k] = 0.25f * (mesh.vertices[loop[k]] + mesh.vertices[cid] +
+                                          mesh.vertices[prev_m] + mesh.vertices[next_m]);
+                    new_c += new_mid[k];
+                }
+                for (std::size_t k = 0; k < loop.size(); ++k) mesh.vertices[mid_ring[k]] = new_mid[k];
+                mesh.vertices[cid] = new_c * inv_l;
+            }
+            for (std::size_t k = 0; k < loop.size(); ++k) {
+                const std::size_t kn = (k + 1) % loop.size();
+                mesh.indices.push_back(loop[k]);
+                mesh.indices.push_back(loop[kn]);
+                mesh.indices.push_back(mid_ring[kn]);
+
+                mesh.indices.push_back(loop[k]);
+                mesh.indices.push_back(mid_ring[kn]);
+                mesh.indices.push_back(mid_ring[k]);
+
+                mesh.indices.push_back(mid_ring[k]);
+                mesh.indices.push_back(mid_ring[kn]);
+                mesh.indices.push_back(cid);
+            }
         }
     }
 }
@@ -1644,13 +1688,21 @@ MeshReconstructResult MeshReconstructor::reconstruct_from_points(
         prune_small_mesh_components(mesh, vert_ground_ratio);
     }
 
-    // Step 5.5: Close small manifold interior holes (<= 16 edges) before smoothing!
-    fill_small_mesh_holes(mesh, vert_ground_ratio, 16);
+    // Step 5.5: Close manifold interior holes (up to max_hole_edges) with smooth faired patches before smoothing!
+    if (opts.max_hole_edges >= 3) {
+        fill_small_mesh_holes(mesh, vert_ground_ratio, static_cast<std::size_t>(std::clamp(opts.max_hole_edges, 3, 96)));
+    }
 
     // Step 6: Boundary-pinned edge-preserving Taubin smoothing + flat-face / ground de-roughening
     report_prog(progress, 0.86f, "Malla 3D (Suavizado)",
                 "Aplicando suavizado Taubin preservando aristas (" + std::to_string(mesh.indices.size() / 3) + " tris)...");
     smooth_mesh_edge_preserving_taubin(mesh, vert_ground_ratio, opts.taubin_iterations, opts.flatten_ground_planes);
+
+    if (opts.target_triangles >= 16 && mesh.indices.size() / 3 > opts.target_triangles) {
+        report_prog(progress, 0.94f, "Malla 3D (Simplificación QEM)",
+                    "Reduciendo a ~" + std::to_string(opts.target_triangles) + " triángulos...");
+        (void)decimate_mesh_qem(mesh, opts.target_triangles);
+    }
 
     out.model.id = "mesh-reconstructed";
     out.model.name = "Malla 3D Reconstruida (TSDF)";
@@ -2057,6 +2109,328 @@ CropBoxResult crop_mesh_and_points_to_aabb(MeshPreview* mesh,
     return res;
 }
 
+std::size_t close_mesh_holes(MeshPreview& mesh, int max_hole_edges) {
+    if (max_hole_edges < 3 || mesh.vertices.empty() || mesh.indices.size() < 3) return 0;
+    const std::size_t before_tris = mesh.indices.size() / 3;
+    std::vector<float> dummy_ground(mesh.vertices.size(), 0.0f);
+    fill_small_mesh_holes(mesh, dummy_ground, static_cast<std::size_t>(std::clamp(max_hole_edges, 3, 96)));
+    const std::size_t after_tris = mesh.indices.size() / 3;
+    return (after_tris > before_tris) ? (after_tris - before_tris) : 0;
+}
+
+std::size_t decimate_mesh_qem(MeshPreview& mesh, std::size_t target_triangles) {
+    const std::size_t nv = mesh.vertices.size();
+    const std::size_t nf = mesh.indices.size() / 3;
+    if (nv < 4 || nf <= target_triangles || target_triangles < 4) {
+        return nf;
+    }
+
+    struct SymMat4 {
+        double m[10] = {0.0}; // [00, 01, 02, 03, 11, 12, 13, 22, 23, 33]
+        void add_plane(double a, double b, double c, double d, double w = 1.0) noexcept {
+            m[0] += w * a * a; m[1] += w * a * b; m[2] += w * a * c; m[3] += w * a * d;
+            m[4] += w * b * b; m[5] += w * b * c; m[6] += w * b * d;
+            m[7] += w * c * c; m[8] += w * c * d;
+            m[9] += w * d * d;
+        }
+        SymMat4 operator+(const SymMat4& o) const noexcept {
+            SymMat4 r;
+            for (int i = 0; i < 10; ++i) r.m[i] = m[i] + o.m[i];
+            return r;
+        }
+        double eval(const glm::dvec3& p) const noexcept {
+            const double x = p.x, y = p.y, z = p.z;
+            return m[0] * x * x + 2.0 * m[1] * x * y + 2.0 * m[2] * x * z + 2.0 * m[3] * x +
+                   m[4] * y * y + 2.0 * m[5] * y * z + 2.0 * m[6] * y +
+                   m[7] * z * z + 2.0 * m[8] * z + m[9];
+        }
+        bool solve_optimal(glm::dvec3& out) const noexcept {
+            const double a00 = m[0], a01 = m[1], a02 = m[2];
+            const double a11 = m[4], a12 = m[5], a22 = m[7];
+            const double det = a00 * (a11 * a22 - a12 * a12) -
+                               a01 * (a01 * a22 - a12 * a02) +
+                               a02 * (a01 * a12 - a11 * a02);
+            if (std::abs(det) < 1e-10) return false;
+            const double inv = 1.0 / det;
+            const double b0 = -m[3], b1 = -m[6], b2 = -m[8];
+            const double c00 = (a11 * a22 - a12 * a12);
+            const double c01 = -(a01 * a22 - a02 * a12);
+            const double c02 = (a01 * a12 - a02 * a11);
+            const double c11 = (a00 * a22 - a02 * a02);
+            const double c12 = -(a00 * a12 - a01 * a02);
+            const double c22 = (a00 * a11 - a01 * a01);
+            out.x = (c00 * b0 + c01 * b1 + c02 * b2) * inv;
+            out.y = (c01 * b0 + c11 * b1 + c12 * b2) * inv;
+            out.z = (c02 * b0 + c12 * b1 + c22 * b2) * inv;
+            return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
+        }
+    };
+
+    const bool has_col = (mesh.colors.size() == nv);
+    const bool has_uv = (mesh.uvs.size() == nv);
+
+    std::vector<glm::dvec3> pos(nv);
+    for (std::size_t i = 0; i < nv; ++i) pos[i] = glm::dvec3(mesh.vertices[i]);
+    std::vector<glm::vec3> col = has_col ? mesh.colors : std::vector<glm::vec3>{};
+    std::vector<glm::vec2> uvs = has_uv ? mesh.uvs : std::vector<glm::vec2>{};
+
+    std::vector<std::array<std::uint32_t, 3>> tris(nf);
+    std::vector<std::uint8_t> tri_alive(nf, 1);
+    std::vector<std::vector<std::uint32_t>> v_tris(nv);
+    std::vector<SymMat4> Q(nv);
+
+    auto pack_edge = [](std::uint32_t a, std::uint32_t b) noexcept -> std::uint64_t {
+        if (a > b) std::swap(a, b);
+        return (static_cast<std::uint64_t>(a) << 32) | static_cast<std::uint64_t>(b);
+    };
+    std::unordered_map<std::uint64_t, std::uint32_t> edge_tri_cnt;
+    edge_tri_cnt.reserve(nf * 2);
+
+    for (std::size_t f = 0; f < nf; ++f) {
+        const std::uint32_t a = mesh.indices[f * 3 + 0];
+        const std::uint32_t b = mesh.indices[f * 3 + 1];
+        const std::uint32_t c = mesh.indices[f * 3 + 2];
+        if (a >= nv || b >= nv || c >= nv || a == b || b == c || a == c) {
+            tri_alive[f] = 0;
+            continue;
+        }
+        tris[f] = {a, b, c};
+        v_tris[a].push_back(static_cast<std::uint32_t>(f));
+        v_tris[b].push_back(static_cast<std::uint32_t>(f));
+        v_tris[c].push_back(static_cast<std::uint32_t>(f));
+        edge_tri_cnt[pack_edge(a, b)] += 1;
+        edge_tri_cnt[pack_edge(b, c)] += 1;
+        edge_tri_cnt[pack_edge(c, a)] += 1;
+
+        const glm::dvec3 cr = glm::cross(pos[b] - pos[a], pos[c] - pos[a]);
+        const double area2 = glm::length(cr);
+        if (area2 > 1e-12) {
+            const glm::dvec3 n = cr / area2;
+            const double d = -glm::dot(n, pos[a]);
+            Q[a].add_plane(n.x, n.y, n.z, d, area2);
+            Q[b].add_plane(n.x, n.y, n.z, d, area2);
+            Q[c].add_plane(n.x, n.y, n.z, d, area2);
+        }
+    }
+
+    // Add strong perpendicular boundary-preservation planes on open rims & UV chart borders
+    std::vector<std::uint8_t> is_boundary(nv, 0);
+    for (std::size_t f = 0; f < nf; ++f) {
+        if (!tri_alive[f]) continue;
+        const auto& t = tris[f];
+        const glm::dvec3 fn_raw = glm::cross(pos[t[1]] - pos[t[0]], pos[t[2]] - pos[t[0]]);
+        const double fl = glm::length(fn_raw);
+        if (fl <= 1e-12) continue;
+        const glm::dvec3 fn = fn_raw / fl;
+        for (int e = 0; e < 3; ++e) {
+            const std::uint32_t u = t[static_cast<std::size_t>(e)];
+            const std::uint32_t v = t[static_cast<std::size_t>((e + 1) % 3)];
+            if (edge_tri_cnt[pack_edge(u, v)] == 1) {
+                is_boundary[u] = 1;
+                is_boundary[v] = 1;
+                const glm::dvec3 ed = pos[v] - pos[u];
+                const double el = glm::length(ed);
+                const glm::dvec3 bn = glm::cross(ed, fn);
+                const double bl = glm::length(bn);
+                if (bl > 1e-12) {
+                    const glm::dvec3 bn_u = bn / bl;
+                    const double bd = -glm::dot(bn_u, pos[u]);
+                    Q[u].add_plane(bn_u.x, bn_u.y, bn_u.z, bd, 40.0 * el * el);
+                    Q[v].add_plane(bn_u.x, bn_u.y, bn_u.z, bd, 40.0 * el * el);
+                }
+            }
+        }
+    }
+
+    struct EdgeCand {
+        double cost = 0.0;
+        std::uint32_t u = 0;
+        std::uint32_t v = 0;
+        std::uint32_t ver_u = 0;
+        std::uint32_t ver_v = 0;
+        glm::dvec3 opt_p{0.0};
+        float alpha = 0.5f; // Interpolation weight toward v
+        bool operator>(const EdgeCand& o) const noexcept { return cost > o.cost; }
+    };
+
+    std::vector<std::uint32_t> v_ver(nv, 0);
+    std::vector<std::uint8_t> v_alive(nv, 1);
+
+    auto make_edge_cand = [&](std::uint32_t u, std::uint32_t v) -> EdgeCand {
+        EdgeCand ec;
+        ec.u = u; ec.v = v;
+        ec.ver_u = v_ver[u]; ec.ver_v = v_ver[v];
+        const SymMat4 Qsum = Q[u] + Q[v];
+        const glm::dvec3 pu = pos[u];
+        const glm::dvec3 pv = pos[v];
+        const glm::dvec3 pm = 0.5 * (pu + pv);
+
+        glm::dvec3 best_p = pm;
+        double best_c = std::max(0.0, Qsum.eval(pm));
+        ec.alpha = 0.5f;
+
+        const double cu = std::max(0.0, Qsum.eval(pu));
+        if (cu < best_c) { best_c = cu; best_p = pu; ec.alpha = 0.0f; }
+        const double cv = std::max(0.0, Qsum.eval(pv));
+        if (cv < best_c) { best_c = cv; best_p = pv; ec.alpha = 1.0f; }
+
+        glm::dvec3 solved(0.0);
+        const double elen = glm::length(pv - pu);
+        if (Qsum.solve_optimal(solved) && glm::length(solved - pm) <= std::max(elen * 1.25, 1e-4)) {
+            const double cs = std::max(0.0, Qsum.eval(solved));
+            if (cs < best_c) {
+                best_c = cs;
+                best_p = solved;
+                const double denom = std::max(1e-12, glm::dot(pv - pu, pv - pu));
+                ec.alpha = static_cast<float>(std::clamp(glm::dot(solved - pu, pv - pu) / denom, 0.0, 1.0));
+            }
+        }
+        // Penalize collapsing boundary into interior so open rims stay crisp
+        if (is_boundary[u] != is_boundary[v]) best_c = best_c * 4.0 + elen * elen * 0.25;
+        ec.cost = best_c;
+        ec.opt_p = best_p;
+        return ec;
+    };
+
+    std::priority_queue<EdgeCand, std::vector<EdgeCand>, std::greater<EdgeCand>> pq;
+    for (const auto& [ek, _] : edge_tri_cnt) {
+        const std::uint32_t u = static_cast<std::uint32_t>(ek >> 32);
+        const std::uint32_t v = static_cast<std::uint32_t>(ek & 0xFFFFFFFFULL);
+        pq.push(make_edge_cand(u, v));
+    }
+
+    std::size_t alive_tris = 0;
+    for (std::uint8_t a : tri_alive) alive_tris += a;
+
+    std::vector<std::uint32_t> merged_tris;
+    merged_tris.reserve(64);
+    std::vector<std::uint32_t> nbrs;
+    nbrs.reserve(32);
+
+    while (!pq.empty() && alive_tris > target_triangles) {
+        const EdgeCand ec = pq.top();
+        pq.pop();
+        const std::uint32_t u = ec.u;
+        const std::uint32_t v = ec.v;
+        if (!v_alive[u] || !v_alive[v] || u == v) continue;
+        if (v_ver[u] != ec.ver_u || v_ver[v] != ec.ver_v) continue;
+
+        // Fold-over check: reject collapses that flip any adjacent triangle normal
+        bool flips = false;
+        auto check_side = [&](std::uint32_t moving) {
+            for (std::uint32_t fi : v_tris[moving]) {
+                if (!tri_alive[fi]) continue;
+                const auto& t = tris[fi];
+                if ((t[0] == u || t[1] == u || t[2] == u) && (t[0] == v || t[1] == v || t[2] == v)) continue;
+                const glm::dvec3 p0 = pos[t[0]], p1 = pos[t[1]], p2 = pos[t[2]];
+                const glm::dvec3 n_old = glm::cross(p1 - p0, p2 - p0);
+                const double ol = glm::length(n_old);
+                if (ol <= 1e-12) continue;
+                const glm::dvec3 q0 = (t[0] == moving) ? ec.opt_p : p0;
+                const glm::dvec3 q1 = (t[1] == moving) ? ec.opt_p : p1;
+                const glm::dvec3 q2 = (t[2] == moving) ? ec.opt_p : p2;
+                const glm::dvec3 n_new = glm::cross(q1 - q0, q2 - q0);
+                const double nl = glm::length(n_new);
+                if (nl <= 1e-12 || glm::dot(n_old, n_new) < 0.25 * ol * nl) {
+                    flips = true;
+                    return;
+                }
+            }
+        };
+        check_side(u);
+        if (!flips) check_side(v);
+        if (flips) continue;
+
+        // Collapse v -> u
+        pos[u] = ec.opt_p;
+        Q[u] = Q[u] + Q[v];
+        if (has_col) col[u] = glm::mix(col[u], col[v], ec.alpha);
+        if (has_uv) uvs[u] = glm::mix(uvs[u], uvs[v], ec.alpha);
+        is_boundary[u] = (is_boundary[u] || is_boundary[v]) ? 1u : 0u;
+        v_alive[v] = 0;
+        ++v_ver[u];
+
+        merged_tris.clear();
+        for (std::uint32_t fi : v_tris[u]) {
+            if (!tri_alive[fi]) continue;
+            auto& t = tris[fi];
+            if (t[0] == v || t[1] == v || t[2] == v) {
+                tri_alive[fi] = 0;
+                --alive_tris;
+            } else {
+                merged_tris.push_back(fi);
+            }
+        }
+        for (std::uint32_t fi : v_tris[v]) {
+            if (!tri_alive[fi]) continue;
+            auto& t = tris[fi];
+            if (t[0] == u || t[1] == u || t[2] == u) {
+                tri_alive[fi] = 0;
+                --alive_tris;
+                continue;
+            }
+            for (int k = 0; k < 3; ++k) {
+                if (t[static_cast<std::size_t>(k)] == v) t[static_cast<std::size_t>(k)] = u;
+            }
+            if (t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) {
+                tri_alive[fi] = 0;
+                --alive_tris;
+                continue;
+            }
+            merged_tris.push_back(fi);
+        }
+        v_tris[u] = merged_tris;
+        v_tris[v].clear();
+
+        // Re-enqueue updated incident edges around u
+        nbrs.clear();
+        for (std::uint32_t fi : v_tris[u]) {
+            if (!tri_alive[fi]) continue;
+            for (std::uint32_t vid : tris[fi]) {
+                if (vid != u && v_alive[vid]) nbrs.push_back(vid);
+            }
+        }
+        std::sort(nbrs.begin(), nbrs.end());
+        nbrs.erase(std::unique(nbrs.begin(), nbrs.end()), nbrs.end());
+        for (std::uint32_t nb : nbrs) {
+            pq.push(make_edge_cand(u, nb));
+        }
+    }
+
+    // Compact surviving vertices & triangles
+    constexpr std::uint32_t kUnused = 0xFFFFFFFFu;
+    std::vector<std::uint32_t> remap(nv, kUnused);
+    MeshPreview out_m;
+    out_m.texture_path = mesh.texture_path;
+    out_m.normal_texture_path = mesh.normal_texture_path;
+    out_m.vertices.reserve(nv);
+    if (has_col) out_m.colors.reserve(nv);
+    if (has_uv) out_m.uvs.reserve(nv);
+    out_m.indices.reserve(alive_tris * 3);
+
+    auto map_v = [&](std::uint32_t old_v) -> std::uint32_t {
+        if (remap[old_v] == kUnused) {
+            remap[old_v] = static_cast<std::uint32_t>(out_m.vertices.size());
+            out_m.vertices.emplace_back(pos[old_v]);
+            if (has_col) out_m.colors.push_back(col[old_v]);
+            if (has_uv) out_m.uvs.push_back(uvs[old_v]);
+        }
+        return remap[old_v];
+    };
+
+    for (std::size_t f = 0; f < nf; ++f) {
+        if (!tri_alive[f]) continue;
+        const auto& t = tris[f];
+        if (t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) continue;
+        out_m.indices.push_back(map_v(t[0]));
+        out_m.indices.push_back(map_v(t[1]));
+        out_m.indices.push_back(map_v(t[2]));
+    }
+    recompute_vertex_normals(out_m);
+    mesh = std::move(out_m);
+    return mesh.indices.size() / 3;
+}
+
 void apply_mesh_result_to_project(Project& project,
                                   std::string_view group_id,
                                   const MeshReconstructResult& result) {
@@ -2269,6 +2643,32 @@ bool export_mesh_obj(const MeshPreview& mesh,
                 std::filesystem::copy_file(src_tex, dst_tex, std::filesystem::copy_options::overwrite_existing, copy_ec);
             }
         }
+        std::filesystem::path dst_norm_name;
+        if (!mesh.normal_texture_path.empty()) {
+            std::filesystem::path src_norm = path_from_utf8(mesh.normal_texture_path);
+            copy_ec.clear();
+            if (src_norm.is_relative() && !std::filesystem::exists(src_norm, copy_ec)) {
+                copy_ec.clear();
+                if (!texture_search_root.empty() && std::filesystem::exists(texture_search_root / src_norm, copy_ec) && !copy_ec) {
+                    src_norm = texture_search_root / src_norm;
+                } else {
+                    copy_ec.clear();
+                    if (out_path.has_parent_path() && std::filesystem::exists(out_path.parent_path() / src_norm, copy_ec) && !copy_ec) {
+                        src_norm = out_path.parent_path() / src_norm;
+                    }
+                }
+            }
+            copy_ec.clear();
+            if (std::filesystem::exists(src_norm, copy_ec) && !copy_ec) {
+                dst_norm_name = src_norm.filename();
+                const std::filesystem::path dst_norm = out_path.parent_path() / dst_norm_name;
+                const auto c_sn = std::filesystem::weakly_canonical(src_norm, copy_ec);
+                const auto c_dn = std::filesystem::weakly_canonical(dst_norm, copy_ec);
+                if (c_sn != c_dn) {
+                    std::filesystem::copy_file(src_norm, dst_norm, std::filesystem::copy_options::overwrite_existing, copy_ec);
+                }
+            }
+        }
         std::filesystem::path mtl_path = out_path;
         mtl_path.replace_extension(".mtl");
         mtl_filename = path_to_utf8(mtl_path.filename());
@@ -2283,6 +2683,9 @@ bool export_mesh_obj(const MeshPreview& mesh,
             mofs << "d 1.0\n";
             mofs << "illum 1\n";
             mofs << "map_Kd " << path_to_utf8(dst_tex_name) << "\n";
+            if (!dst_norm_name.empty()) {
+                mofs << "map_Bump " << path_to_utf8(dst_norm_name) << "\n";
+            }
         }
     }
 
@@ -2445,6 +2848,42 @@ bool export_mesh_glb(const MeshPreview& mesh,
     }
 
     const bool embed_texture = has_uvs && !tex_bytes.empty();
+    // Optional embedded Tangent-Space Normal Map (.png/.jpg) for PBR detail shading (Observe 1.1)
+    std::vector<std::uint8_t> norm_bytes;
+    std::string norm_mime = "image/png";
+    if (embed_texture && !mesh.normal_texture_path.empty()) {
+        std::filesystem::path src_norm = path_from_utf8(mesh.normal_texture_path);
+        std::error_code ec;
+        if (src_norm.is_relative() && !std::filesystem::exists(src_norm, ec)) {
+            ec.clear();
+            if (!texture_search_root.empty() && std::filesystem::exists(texture_search_root / src_norm, ec) && !ec) {
+                src_norm = texture_search_root / src_norm;
+            } else {
+                ec.clear();
+                if (out_path.has_parent_path() && std::filesystem::exists(out_path.parent_path() / src_norm, ec) && !ec) {
+                    src_norm = out_path.parent_path() / src_norm;
+                }
+            }
+        }
+        ec.clear();
+        if (std::filesystem::exists(src_norm, ec) && !ec) {
+            std::ifstream nifs(src_norm, std::ios::in | std::ios::binary | std::ios::ate);
+            if (nifs) {
+                const std::streamsize nsz = nifs.tellg();
+                if (nsz > 8 && nsz < 256LL * 1024 * 1024) {
+                    norm_bytes.resize(static_cast<std::size_t>(nsz));
+                    nifs.seekg(0, std::ios::beg);
+                    nifs.read(reinterpret_cast<char*>(norm_bytes.data()), nsz);
+                    if (!nifs.good()) {
+                        norm_bytes.clear();
+                    } else if (norm_bytes.size() >= 3 && norm_bytes[0] == 0xFF && norm_bytes[1] == 0xD8 && norm_bytes[2] == 0xFF) {
+                        norm_mime = "image/jpeg";
+                    }
+                }
+            }
+        }
+    }
+    const bool embed_normal = embed_texture && !norm_bytes.empty();
     // Only emit COLOR_0 when untextured; in glTF 2.0 COLOR_0 multiplies baseColorTexture!
     const bool emit_colors = !embed_texture && (mesh.colors.size() == nv);
 
@@ -2540,6 +2979,13 @@ bool export_mesh_glb(const MeshPreview& mesh,
         img_bv = static_cast<int>(bvs.size());
         bvs.push_back({off, tex_bytes.size(), 0});
     }
+    int norm_img_bv = -1;
+    if (embed_normal) {
+        std::size_t off = 0;
+        append_aligned(norm_bytes.data(), norm_bytes.size(), off);
+        norm_img_bv = static_cast<int>(bvs.size());
+        bvs.push_back({off, norm_bytes.size(), 0});
+    }
 
     while ((bin.size() & 3u) != 0u) bin.push_back(0u);
 
@@ -2547,7 +2993,7 @@ bool export_mesh_glb(const MeshPreview& mesh,
     std::string j;
     j.reserve(2048);
     char num[256];
-    j += "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Observe Photogrammetry 1.0\"},";
+    j += "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Observe Photogrammetry 1.1\"},";
     j += "\"scene\":0,\"scenes\":[{\"name\":\"ObserveScene\",\"nodes\":[0]}],";
     j += "\"nodes\":[{\"name\":\"ObserveMesh\",\"mesh\":0}],";
     j += "\"meshes\":[{\"name\":\"ObserveMesh\",\"primitives\":[{\"attributes\":{";
@@ -2558,10 +3004,19 @@ bool export_mesh_glb(const MeshPreview& mesh,
 
     if (embed_texture) {
         j += "\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":33071,\"wrapT\":33071}],";
-        j += "\"images\":[{\"bufferView\":" + std::to_string(img_bv) + ",\"mimeType\":\"" + tex_mime + "\"}],";
-        j += "\"textures\":[{\"sampler\":0,\"source\":0}],";
-        j += "\"materials\":[{\"name\":\"ObservePhotogrammetryMat\",\"doubleSided\":true,";
-        j += "\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.0,\"roughnessFactor\":0.9}}],";
+        if (embed_normal) {
+            j += "\"images\":[{\"bufferView\":" + std::to_string(img_bv) + ",\"mimeType\":\"" + tex_mime +
+                 "\"},{\"bufferView\":" + std::to_string(norm_img_bv) + ",\"mimeType\":\"" + norm_mime + "\"}],";
+            j += "\"textures\":[{\"sampler\":0,\"source\":0},{\"sampler\":0,\"source\":1}],";
+            j += "\"materials\":[{\"name\":\"ObservePhotogrammetryMat\",\"doubleSided\":true,";
+            j += "\"normalTexture\":{\"index\":1,\"scale\":1.0},";
+            j += "\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.0,\"roughnessFactor\":0.9}}],";
+        } else {
+            j += "\"images\":[{\"bufferView\":" + std::to_string(img_bv) + ",\"mimeType\":\"" + tex_mime + "\"}],";
+            j += "\"textures\":[{\"sampler\":0,\"source\":0}],";
+            j += "\"materials\":[{\"name\":\"ObservePhotogrammetryMat\",\"doubleSided\":true,";
+            j += "\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.0,\"roughnessFactor\":0.9}}],";
+        }
     } else {
         j += "\"materials\":[{\"name\":\"ObserveVertexColorMat\",\"doubleSided\":true,";
         j += "\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,1.0,1.0,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.9}}],";

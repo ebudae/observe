@@ -989,6 +989,39 @@ const LoadedTexture& PhotoTextureCache::get_or_load(const observe::core::Photo& 
     return active_full_tex_;
 }
 
+const LoadedTexture& PhotoTextureCache::get_or_load_secondary(const observe::core::Photo& photo,
+                                                              const std::filesystem::path& project_root) {
+    const std::string key = photo.id + "|" + photo.file_path;
+    if (secondary_full_key_ == key && secondary_full_tex_.gl_id != 0) {
+        return secondary_full_tex_;
+    }
+    if (active_full_key_ == key && active_full_tex_.gl_id != 0) {
+        return active_full_tex_;
+    }
+
+    if (secondary_full_tex_.gl_id != 0) {
+        const GLuint old_id = static_cast<GLuint>(secondary_full_tex_.gl_id);
+        glDeleteTextures(1, &old_id);
+        secondary_full_tex_ = LoadedTexture{};
+    }
+
+    DecodedPixels px = decode_photo_pixels_with_cap(photo.file_path, project_root, 1400, false);
+    if (px.rgba.empty()) {
+        px = make_demo_placeholder_pixels(photo.id, extract_demo_cam_x(photo), 640, 480);
+    }
+
+    LoadedTexture loaded;
+    loaded.gl_id = upload_rgba_texture(px.rgba.data(), px.width, px.height);
+    loaded.width = px.width;
+    loaded.height = px.height;
+    loaded.is_placeholder = px.is_placeholder;
+    loaded.sharpness_score = px.sharpness_score;
+
+    secondary_full_key_ = key;
+    secondary_full_tex_ = loaded;
+    return secondary_full_tex_;
+}
+
 const LoadedTexture* PhotoTextureCache::get_mesh_texture(const std::string& texture_path,
                                                          const std::filesystem::path& project_root) {
     if (texture_path.empty()) return nullptr;
@@ -1086,6 +1119,12 @@ void PhotoTextureCache::clear() {
         active_full_tex_ = LoadedTexture{};
     }
     active_full_key_.clear();
+    if (secondary_full_tex_.gl_id != 0) {
+        const GLuint id = static_cast<GLuint>(secondary_full_tex_.gl_id);
+        glDeleteTextures(1, &id);
+        secondary_full_tex_ = LoadedTexture{};
+    }
+    secondary_full_key_.clear();
 }
 
 void PhotoTextureCache::shutdown() {

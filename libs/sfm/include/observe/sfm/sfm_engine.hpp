@@ -66,6 +66,9 @@ struct SfmResult {
     // Reconstructed connected-component islands laid out cleanly side-by-side in 3D
     std::vector<observe::core::SfmIsland> islands;
 
+    // Triangulated 3D positions of manual ControlPoints / Tie Points (Observe 1.1)
+    std::map<std::string, glm::dvec3> triangulated_control_points;
+
     std::size_t total_active_photos = 0;
     std::size_t registered_photos = 0;
     std::size_t candidate_pairs = 0;
@@ -213,5 +216,42 @@ struct IslandIcpOptions {
     observe::core::Project& project,
     std::string_view group_id,
     const IslandIcpOptions& opts);
+
+// ==================== Manual Tie Points / Control Points API (Observe 1.1) ====================
+
+struct PhotoRescueResult {
+    bool success = false;
+    std::string summary;
+    std::string error;
+    double mean_reproj_error_px = 0.0;
+    std::size_t used_tie_points = 0;
+};
+
+// Triangulates all Project::control_points observed by >= 2 registered cameras in group_id (or a specific island).
+std::size_t triangulate_project_control_points(observe::core::Project& project,
+                                               std::string_view group_id,
+                                               std::string_view island_id = {});
+
+// Aligns & stitches island_b onto island_a using shared manual ControlPoints (3+ -> exact Sim(3), 2 -> upright Sim, 1 -> snap,
+// or 4+ Tie Points observed on a single Island-B photo via direct PnP!).
+[[nodiscard]] IslandStitchResult stitch_sfm_islands_by_control_points(
+    observe::core::Project& project,
+    std::string_view group_id,
+    std::string_view island_a_id,
+    std::string_view island_b_id,
+    bool merge_after = true);
+
+// Registers an unregistered ("orphan") photo immediately via PnP using >= 4 triangulated ControlPoints.
+[[nodiscard]] PhotoRescueResult rescue_photo_by_control_points(
+    observe::core::Project& project,
+    std::string_view group_id,
+    std::string_view photo_id);
+
+// Rescales the reconstructed group (cameras, points, islands, meshes, control points) to exact metric meters
+// using Project::distance_constraints between triangulated ControlPoints.
+[[nodiscard]] bool apply_control_point_metric_scale(
+    observe::core::Project& project,
+    std::string_view group_id,
+    std::string* summary_out = nullptr);
 
 } // namespace observe::sfm

@@ -263,7 +263,7 @@ struct ObservePataskBridge::Impl {
     void rebuild_client_locked() {
         patask::core::Config cfg;
         cfg.toolName = "Observe";
-        cfg.toolVersion = "1.0.0";
+        cfg.toolVersion = "1.1.0";
         cfg.toolKind = "3d";
         cfg.hostName = "Observe Desktop";
         cfg.deviceName = get_computer_name_utf8();
@@ -770,6 +770,30 @@ struct ObservePataskBridge::Impl {
                 }
                 return patask::core::CommandResult::success(
                     "{\"started\":true,\"instance_id\":\"" + patask::core::detail::jsonEscape(iid) + "\"}");
+            });
+
+        // 16. pipeline.decimate_mesh (mutating: Garland-Heckbert QEM mesh simplification preserving UVs/borders)
+        client->registerCommand(
+            {"pipeline.decimate_mesh", "Simplificar Malla 3D (QEM)",
+             "Reduce la malla reconstruida al presupuesto de triángulos indicado preservando bordes y UVs.",
+             true,
+             {{"target_triangles", "number", "Número objetivo de triángulos (1000..250000, por defecto 40000)", false}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!action_cbs.decimate_mesh) {
+                    return patask::core::CommandResult::failure("pipeline.decimate_mesh callback not wired.");
+                }
+                int target_tris = 40000;
+                rapidjson::Document pd;
+                if (!pd.Parse(params_json.c_str()).HasParseError() && pd.IsObject() &&
+                    pd.HasMember("target_triangles") && pd["target_triangles"].IsInt()) {
+                    target_tris = std::clamp(pd["target_triangles"].GetInt(), 500, 250000);
+                }
+                if (!action_cbs.decimate_mesh(target_tris)) {
+                    return patask::core::CommandResult::failure("No se pudo simplificar la malla (cálculo en curso o sin malla).");
+                }
+                if (active_mutated_flag) *active_mutated_flag = true;
+                return patask::core::CommandResult::success(
+                    "{\"decimated\":true,\"target_triangles\":" + std::to_string(target_tris) + "}");
             });
     }
 

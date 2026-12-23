@@ -7,6 +7,7 @@ add_executable(observe_app
     src/photo_layer_editor.cpp
     src/patask_bridge_controller.cpp
     src/sfm_job_runner.cpp
+    src/video_importer.cpp
 )
 
 target_include_directories(observe_app
@@ -33,5 +34,5 @@ if(TARGET patask::bridge_core)
 endif()
 
 if(WIN32)
-    target_link_libraries(observe_app PRIVATE comdlg32 ole32 shell32)
+    target_link_libraries(observe_app PRIVATE comdlg32 ole32 shell32 mfplat mfreadwrite mfuuid)
 endif()

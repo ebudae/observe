@@ -98,6 +98,31 @@ struct StructuralConstraint {
     double confidence = 1.0;
 };
 
+// Exact manual 2D pixel correspondence ("Tie Point" / Control Point) marked across 2+ photos (Observe 1.1).
+// Used for sub-pixel island stitching, orphan photo PnP rescue, high-weight BA anchoring & metric scale.
+struct TiePointObservation {
+    std::string photo_id;
+    glm::vec2 uv{0.5f, 0.5f}; // Normalized [0..1] x [0..1] image coordinates
+    double weight = 4.0;      // Relative Bundle Adjustment weight vs automatic SIFT features
+};
+
+struct ControlPoint {
+    std::string id;   // e.g. "TP-1"
+    std::string name; // e.g. "Esquina monitor izq"
+    glm::vec3 color{0.96f, 0.28f, 0.78f};
+    std::vector<TiePointObservation> observations;
+    std::optional<glm::dvec3> world_position; // Populated once triangulated in 3D
+    Provenance provenance = Provenance::Manual;
+};
+
+// Exact real-world metric distance constraint between two ControlPoints (Observe 1.1).
+struct TiePointDistanceConstraint {
+    std::string id;
+    std::string cp_a_id;
+    std::string cp_b_id;
+    double distance_m = 1.0;
+};
+
 struct CameraPose {
     glm::dvec3 position{0.0, 0.0, 0.0};        // Camera center in meters (right-handed Y-up)
     glm::dquat orientation{1.0, 0.0, 0.0, 0.0}; // Camera-to-world unit quaternion (-Z forward, +Y up)

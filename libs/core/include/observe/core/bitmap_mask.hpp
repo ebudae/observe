@@ -107,6 +107,12 @@ public:
     // Rule R-03 safe batch AI suggestion painter: pushes undo snapshot and paints ONLY kUnassignedLabel (0) pixels!
     std::size_t apply_ai_class_suggestions(const std::uint8_t* suggested_labels, std::size_t count);
 
+    // Batch pixel-index painter (for 1-click SmartBrush region growing): pushes 1 undo snapshot and honors protect_assigned.
+    std::size_t paint_pixel_indices(const std::vector<std::size_t>& pixel_indices,
+                                    std::uint8_t label,
+                                    std::uint16_t instance_idx,
+                                    bool protect_assigned);
+
     // Returns counts for labels 0..10 (index 0 = Unassigned, 1..10 = classes)
     [[nodiscard]] std::array<std::size_t, kSemanticClassCount + 1> count_pixels_by_label() const noexcept;
     // Returns unique active InstanceIds currently present in instance_map_

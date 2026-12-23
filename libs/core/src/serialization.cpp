@@ -255,6 +255,49 @@ std::string serialize_project_to_json(const Project& project) {
     }
     w.EndArray();
 
+    // Manual 2D-2D / 3D Control Points (Tie Points, Observe 1.1)
+    if (!project.control_points.empty()) {
+        w.Key("control_points");
+        w.StartArray();
+        for (const auto& cp : project.control_points) {
+            w.StartObject();
+            w.Key("id"); write_str(w, cp.id);
+            w.Key("name"); write_str(w, cp.name);
+            w.Key("color"); write_vec3f(w, cp.color);
+            w.Key("provenance"); write_str(w, to_string(cp.provenance));
+            if (cp.world_position.has_value()) {
+                w.Key("world_position"); write_vec3(w, *cp.world_position);
+            }
+            w.Key("observations");
+            w.StartArray();
+            for (const auto& obs : cp.observations) {
+                w.StartObject();
+                w.Key("photo_id"); write_str(w, obs.photo_id);
+                w.Key("uv");
+                w.StartArray(); w.Double(obs.uv.x); w.Double(obs.uv.y); w.EndArray();
+                w.Key("weight"); w.Double(obs.weight);
+                w.EndObject();
+            }
+            w.EndArray();
+            w.EndObject();
+        }
+        w.EndArray();
+    }
+
+    if (!project.distance_constraints.empty()) {
+        w.Key("distance_constraints");
+        w.StartArray();
+        for (const auto& dc : project.distance_constraints) {
+            w.StartObject();
+            w.Key("id"); write_str(w, dc.id);
+            w.Key("cp_a_id"); write_str(w, dc.cp_a_id);
+            w.Key("cp_b_id"); write_str(w, dc.cp_b_id);
+            w.Key("distance_m"); w.Double(dc.distance_m);
+            w.EndObject();
+        }
+        w.EndArray();
+    }
+
     // Photos
     w.Key("photos");
     w.StartArray();
@@ -522,6 +565,10 @@ std::string serialize_project_to_json(const Project& project) {
                 w.Key("preview_texture_path");
                 write_str(w, m.preview.texture_path);
             }
+            if (!m.preview.normal_texture_path.empty()) {
+                w.Key("preview_normal_texture_path");
+                write_str(w, m.preview.normal_texture_path);
+            }
             w.Key("preview_indices");
             w.StartArray();
             for (const auto idx : m.preview.indices) {
@@ -658,6 +705,54 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
             inst.color = read_vec3f(iv, "color", default_color_for(inst.semantic_class));
             inst.notes = read_str(iv, "notes");
             proj.instances.push_back(std::move(inst));
+        }
+    }
+
+    if (doc.HasMember("control_points") && doc["control_points"].IsArray()) {
+        for (const auto& cpv : doc["control_points"].GetArray()) {
+            if (!cpv.IsObject()) continue;
+            ControlPoint cp;
+            cp.id = read_str(cpv, "id");
+            cp.name = read_str(cpv, "name", cp.id);
+            cp.color = read_vec3f(cpv, "color", {0.96f, 0.28f, 0.78f});
+            if (auto prov = provenance_from_string(read_str(cpv, "provenance", "Manual"))) {
+                cp.provenance = *prov;
+            }
+            if (cpv.HasMember("world_position") && cpv["world_position"].IsArray() && cpv["world_position"].Size() == 3) {
+                cp.world_position = read_vec3(cpv, "world_position", {0.0, 0.0, 0.0});
+            }
+            if (cpv.HasMember("observations") && cpv["observations"].IsArray()) {
+                for (const auto& ov : cpv["observations"].GetArray()) {
+                    if (!ov.IsObject()) continue;
+                    TiePointObservation obs;
+                    obs.photo_id = read_str(ov, "photo_id");
+                    obs.weight = read_double(ov, "weight", 4.0);
+                    if (ov.HasMember("uv") && ov["uv"].IsArray() && ov["uv"].Size() == 2 &&
+                        ov["uv"][0].IsNumber() && ov["uv"][1].IsNumber()) {
+                        const float ux = static_cast<float>(ov["uv"][0].GetDouble());
+                        const float uy = static_cast<float>(ov["uv"][1].GetDouble());
+                        if (std::isfinite(ux) && std::isfinite(uy)) {
+                            obs.uv = {ux, uy};
+                        }
+                    }
+                    if (!obs.photo_id.empty()) cp.observations.push_back(std::move(obs));
+                }
+            }
+            if (!cp.id.empty()) proj.control_points.push_back(std::move(cp));
+        }
+    }
+
+    if (doc.HasMember("distance_constraints") && doc["distance_constraints"].IsArray()) {
+        for (const auto& dcv : doc["distance_constraints"].GetArray()) {
+            if (!dcv.IsObject()) continue;
+            TiePointDistanceConstraint dc;
+            dc.id = read_str(dcv, "id");
+            dc.cp_a_id = read_str(dcv, "cp_a_id");
+            dc.cp_b_id = read_str(dcv, "cp_b_id");
+            dc.distance_m = read_double(dcv, "distance_m", 1.0);
+            if (!dc.cp_a_id.empty() && !dc.cp_b_id.empty() && dc.distance_m > 0.0) {
+                proj.distance_constraints.push_back(std::move(dc));
+            }
         }
     }
 
@@ -960,6 +1055,7 @@ std::optional<Project> deserialize_project_from_json(const std::string& json_tex
                         }
                     }
                     m.preview.texture_path = read_str(mv, "preview_texture_path");
+                    m.preview.normal_texture_path = read_str(mv, "preview_normal_texture_path");
                     if (mv.HasMember("preview_indices") && mv["preview_indices"].IsArray()) {
                         for (const auto& iv : mv["preview_indices"].GetArray()) {
                             if (iv.IsUint()) {

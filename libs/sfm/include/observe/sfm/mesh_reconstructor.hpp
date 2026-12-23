@@ -18,6 +18,8 @@ struct MeshReconstructOptions {
     float trunc_voxels = 2.4f;            // TSDF truncation band in voxels
     float tangential_voxels = 1.65f;      // Tangential splat radius in voxels (auto-widened for sparse clouds)
     int taubin_iterations = 8;            // Edge-preserving non-shrinking Taubin smoothing passes
+    int max_hole_edges = 48;              // Max boundary loop edges to close with smooth faired patch (0 = off)
+    std::size_t target_triangles = 0;     // Optional QEM decimation target (0 = keep full TSDF resolution)
     bool flatten_ground_planes = true;    // Gently levels Ground-labeled / near-horizontal surfaces
     bool apply_structural_flat_planes = true; // Enforces FlatHorizontal/Vertical/ArbitraryPlane constraints from 2D guides
     bool estimate_missing_normals = true; // Estimates & camera-orients normals when input points lack normals
@@ -84,6 +86,14 @@ CropBoxResult crop_mesh_and_points_to_aabb(observe::core::MeshPreview* mesh,
                                            std::vector<observe::core::EnvironmentPoint>* points,
                                            const glm::vec3& bmin,
                                            const glm::vec3& bmax);
+
+// Garland-Heckbert Quadric Error Metric (QEM) mesh decimation preserving boundaries, colors & UVs (Observe 1.1).
+// Returns final triangle count after decimation.
+std::size_t decimate_mesh_qem(observe::core::MeshPreview& mesh, std::size_t target_triangles);
+
+// Closes open boundary loops up to `max_hole_edges` edges with smooth 2-ring harmonic patches (Observe 1.1).
+// Returns the number of triangles added.
+std::size_t close_mesh_holes(observe::core::MeshPreview& mesh, int max_hole_edges = 48);
 
 // Attaches or replaces the group's reconstructed ModelAsset without overwriting manually imported models.
 void apply_mesh_result_to_project(observe::core::Project& project,

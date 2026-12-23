@@ -20,7 +20,9 @@ enum class BitmapPaintTool {
     Fill = 5,
     GuideVertical = 6,
     GuideHorizontal = 7,
-    FlatFace = 8
+    FlatFace = 8,
+    SmartBrush = 9,
+    TiePoint = 10
 };
 
 struct PhotoLayerEditorState {
@@ -32,10 +34,27 @@ struct PhotoLayerEditorState {
     observe::core::SemanticClass active_class = observe::core::SemanticClass::Static;
     char active_instance_id[64] = "";
     float brush_radius_px = 18.0f;
+    float smart_tolerance = 24.0f; // Color/edge tolerance for 1-click SmartBrush (Observe 1.1)
     bool protect_assigned = false;
     bool show_structural_guides = true;
+    bool show_tie_points = true;
     observe::core::StructuralConstraintKind flat_face_kind = observe::core::StructuralConstraintKind::FlatHorizontalPlane;
     float guide_known_length_m = 0.0f;
+
+    // Smooth Zoom & Pan + Side-by-Side Split 2-Photo View + Manual Tie Points (Observe 1.1)
+    float zoom = 1.0f;
+    glm::vec2 pan_uv{0.5f, 0.5f};
+    bool split_view = false;
+    std::string split_photo_id;
+    float split_zoom = 1.0f;
+    glm::vec2 split_pan_uv{0.5f, 0.5f};
+    std::string active_tie_point_id = "TP-1";
+
+    // Cached CPU RGBA at mask resolution for instant <5ms SmartBrush clicks
+    std::string cached_rgba_photo_id;
+    int cached_rgba_w = 0;
+    int cached_rgba_h = 0;
+    std::vector<unsigned char> cached_rgba_pixels;
 
     // Interactive stroke/shape state
     bool stroke_active = false;

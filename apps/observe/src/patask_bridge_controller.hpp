@@ -71,6 +71,7 @@ public:
         std::function<bool(int quality_preset)> run_mvs; // 0=fast, 1=high, 2=ultra
         std::function<bool(int grid_resolution, int taubin_iterations)> run_mesh;
         std::function<bool(int atlas_size)> run_texture; // 1024 | 2048 | 4096
+        std::function<bool(int target_triangles)> decimate_mesh;
         std::function<bool(const std::string& instance_id)> extract_instance;
         std::function<bool(const std::string& out_path)> export_mesh;
     };

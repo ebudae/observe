@@ -422,4 +422,26 @@ std::size_t SemanticBitmapMask::apply_ai_class_suggestions(const std::uint8_t* s
     return will_paint;
 }
 
+std::size_t SemanticBitmapMask::paint_pixel_indices(const std::vector<std::size_t>& pixel_indices,
+                                                    std::uint8_t label,
+                                                    std::uint16_t instance_idx,
+                                                    bool protect_assigned) {
+    if (empty() || pixel_indices.empty()) return 0;
+    const std::uint8_t clamped_lbl = (label <= static_cast<std::uint8_t>(kSemanticClassCount)) ? label : kUnassignedLabel;
+    const std::uint16_t final_inst = (clamped_lbl == kUnassignedLabel || instance_idx >= instance_palette_.size()) ? 0 : instance_idx;
+
+    push_undo_snapshot();
+    std::size_t painted = 0;
+    const std::size_t total = class_map_.size();
+    for (std::size_t idx : pixel_indices) {
+        if (idx >= total) continue;
+        if (protect_assigned && clamped_lbl != kUnassignedLabel && class_map_[idx] != kUnassignedLabel) continue;
+        class_map_[idx] = clamped_lbl;
+        instance_map_[idx] = final_inst;
+        ++painted;
+    }
+    if (painted > 0) ++revision_;
+    return painted;
+}
+
 } // namespace observe::core

@@ -1363,6 +1363,26 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
             }
         }
 
+        // Observe 1.1: Force-pair photos that share manual ControlPoints (Tie Points)
+        if (!project.control_points.empty()) {
+            std::unordered_map<std::string, int> pid_to_idx;
+            pid_to_idx.reserve(N);
+            for (std::size_t i = 0; i < N; ++i) pid_to_idx[photos[i]->id] = static_cast<int>(i);
+            for (const auto& cp : project.control_points) {
+                std::vector<int> obs_idxs;
+                for (const auto& ob : cp.observations) {
+                    if (auto it = pid_to_idx.find(ob.photo_id); it != pid_to_idx.end()) {
+                        obs_idxs.push_back(it->second);
+                    }
+                }
+                for (std::size_t a = 0; a < obs_idxs.size(); ++a) {
+                    for (std::size_t b = a + 1; b < obs_idxs.size(); ++b) {
+                        add_pair(obs_idxs[a], obs_idxs[b]);
+                    }
+                }
+            }
+        }
+
         for (std::size_t i = 0; i < N; ++i) {
             if (!photos[i]->prior_pose.has_value()) continue;
             const auto& pi = *photos[i]->prior_pose;
@@ -2216,11 +2236,159 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
 
         if (registered_count < 2) continue;
 
+        // ==================== Observe 1.1: Manual ControlPoint Triangulation, PnP Rescue & BA Anchor ====================
+        std::unordered_map<std::string, int> active_pid_to_i;
+        if (!project.control_points.empty()) {
+            active_pid_to_i.reserve(N);
+            for (std::size_t i = 0; i < N; ++i) active_pid_to_i[photos[i]->id] = static_cast<int>(i);
+        }
+        auto triangulate_island_cps = [&]() -> std::map<std::string, glm::dvec3> {
+            std::map<std::string, glm::dvec3> out_cps;
+            for (const auto& cp : project.control_points) {
+                std::vector<Extrinsics> vcams;
+                std::vector<glm::dvec2> vnorms;
+                std::vector<std::pair<int, glm::dvec2>> vobs;
+                for (const auto& ob : cp.observations) {
+                    auto it = active_pid_to_i.find(ob.photo_id);
+                    if (it == active_pid_to_i.end()) continue;
+                    const std::size_t pi = static_cast<std::size_t>(it->second);
+                    if (!registered[pi]) continue;
+                    const glm::dvec2 px(static_cast<double>(ob.uv.x) * static_cast<double>(std::max(1, features[pi].orig_width)),
+                                        static_cast<double>(ob.uv.y) * static_cast<double>(std::max(1, features[pi].orig_height)));
+                    vcams.push_back(cams[pi]);
+                    vnorms.push_back(Ks[pi].pixel_to_norm(px));
+                    vobs.emplace_back(it->second, px);
+                }
+                if (vcams.size() < 2) continue;
+                glm::dvec3 Xw(0.0);
+                if (!triangulate_point_multi_view(vcams, vnorms, Xw) || !is_finite_vec3(Xw)) continue;
+                int inl = 0;
+                for (const auto& [pi_i, px] : vobs) {
+                    const std::size_t pi = static_cast<std::size_t>(pi_i);
+                    const glm::dvec3 Xc = cams[pi].world_to_cam(Xw);
+                    if (Xc.z < -1e-4 && reprojection_error_px(cams[pi], Ks[pi], Xw, px) <= eff_reproj_thresh * 4.0) {
+                        ++inl;
+                    }
+                }
+                if (inl >= 2) {
+                    out_cps[cp.id] = Xw;
+                }
+            }
+            return out_cps;
+        };
+
+        std::map<std::string, glm::dvec3> island_cps;
+        if (!project.control_points.empty() && !is_cancelled(cancel_flag)) {
+            std::size_t cp_rescued_cams = 0;
+            for (int round = 0; round < 3; ++round) {
+                island_cps = triangulate_island_cps();
+                if (island_cps.size() < 4) break;
+                std::size_t added_r = 0;
+                for (std::size_t u = 0; u < N; ++u) {
+                    if (registered[u] || global_assigned[u]) continue;
+                    std::vector<glm::dvec3> wpts;
+                    std::vector<glm::dvec2> opx;
+                    std::vector<double> owts;
+                    for (const auto& cp : project.control_points) {
+                        auto cit = island_cps.find(cp.id);
+                        if (cit == island_cps.end()) continue;
+                        for (const auto& ob : cp.observations) {
+                            if (ob.photo_id == photos[u]->id) {
+                                wpts.push_back(cit->second);
+                                opx.emplace_back(static_cast<double>(ob.uv.x) * static_cast<double>(std::max(1, features[u].orig_width)),
+                                                 static_cast<double>(ob.uv.y) * static_cast<double>(std::max(1, features[u].orig_height)));
+                                owts.push_back(std::clamp(ob.weight, 1.0, 10.0));
+                                break;
+                            }
+                        }
+                    }
+                    if (wpts.size() < 4) continue;
+                    PosePriorTerm pterm;
+                    const RansacPnpResult pr = estimate_pnp_ransac(
+                        wpts, opx, owts, Ks[u], pterm, eff_reproj_thresh * 3.0, 400,
+                        static_cast<std::uint32_t>(7717u + u), 4);
+                    if (pr.ok && pr.inliers.size() >= 4 && pr.mean_error_px <= eff_reproj_thresh * 3.5) {
+                        cams[u] = pr.pose;
+                        registered[u] = true;
+                        ++registered_count;
+                        ++added_r;
+                        ++cp_rescued_cams;
+                    }
+                }
+                if (added_r == 0) break;
+            }
+            island_cps = triangulate_island_cps();
+            if (!island_cps.empty()) {
+                // Inject manual Tie Points as anchor tracks for a quick final refinement pass
+                std::size_t injected = 0;
+                for (const auto& cp : project.control_points) {
+                    auto cit = island_cps.find(cp.id);
+                    if (cit == island_cps.end()) continue;
+                    Track3D tr;
+                    tr.xyz = cit->second;
+                    tr.valid = true;
+                    for (const auto& ob : cp.observations) {
+                        auto it = active_pid_to_i.find(ob.photo_id);
+                        if (it == active_pid_to_i.end()) continue;
+                        const std::size_t pi = static_cast<std::size_t>(it->second);
+                        if (!registered[pi]) continue;
+                        FeatureKeypoint syn;
+                        syn.px = {static_cast<double>(ob.uv.x) * static_cast<double>(std::max(1, features[pi].orig_width)),
+                                  static_cast<double>(ob.uv.y) * static_cast<double>(std::max(1, features[pi].orig_height))};
+                        syn.color_rgb = cp.color;
+                        syn.semantic_class = SemanticClass::Static;
+                        syn.response = 100.0f;
+                        const std::uint32_t kpi = static_cast<std::uint32_t>(features[pi].keypoints.size());
+                        features[pi].keypoints.push_back(syn);
+                        kp_to_track[pi].push_back(static_cast<int>(tracks.size()));
+                        tr.obs.emplace_back(static_cast<int>(pi), kpi);
+                    }
+                    if (tr.obs.size() >= 2) {
+                        tracks.push_back(std::move(tr));
+                        ++injected;
+                    }
+                }
+                if (injected > 0 || cp_rescued_cams > 0) {
+                    run_bundle_adjustment(cams, Ks, init_focals, calib_groups, tracks, kp_to_track,
+                                          features, registered, locked_cams, gauge_cam,
+                                          !used_additive_seed, opts.enable_focal_refinement,
+                                          opts.enable_distortion_refinement && registered_count >= 5,
+                                          eff_reproj_thresh * 1.15, opts.min_triangulation_angle_deg * 0.5, 8,
+                                          opts.max_threads, cancel_flag);
+                    island_cps = triangulate_island_cps();
+                    result.logs.push_back("Tie Points manuales integrados en BA (" + std::to_string(injected) +
+                                          " puntos, +" + std::to_string(cp_rescued_cams) + " foto(s) rescatada(s) por PnP).");
+                }
+            }
+        }
+
         // ==================== Alignment, Auto-Merge & Side-by-Side Layout for This Island ====================
         bool merged_into_primary = false;
         if (!used_additive_seed) {
+            // Observe 1.1 Priority Merge: If Island 2+ shares >= 3 triangulated manual ControlPoints with Island 1, exact Sim(3) merge!
+            if (island_num > 1 && !result.triangulated_control_points.empty() && !island_cps.empty() && !result.islands.empty()) {
+                std::vector<glm::dvec3> cp_b, cp_a;
+                for (const auto& [cpid, pos_b] : island_cps) {
+                    auto ait = result.triangulated_control_points.find(cpid);
+                    if (ait != result.triangulated_control_points.end()) {
+                        cp_b.push_back(pos_b);
+                        cp_a.push_back(ait->second);
+                    }
+                }
+                if (cp_b.size() >= 3) {
+                    const Sim3Alignment cp_sim = estimate_sim3_umeyama(cp_b, cp_a);
+                    if (cp_sim.ok && std::isfinite(cp_sim.scale) && cp_sim.scale > 1e-4 && cp_sim.scale < 1e4) {
+                        apply_sim3_to_reconstruction(cams, tracks, registered, cp_sim.scale, cp_sim.R, cp_sim.t);
+                        merged_into_primary = true;
+                        result.logs.push_back("Isla secundaria fusionada con Isla 1 por " +
+                                              std::to_string(cp_b.size()) + " Tie Points manuales (Sim(3) exacto, escala " +
+                                              std::to_string(cp_sim.scale) + ").");
+                    }
+                }
+            }
+
             // Try automatic 3D-to-3D multi-view RootSIFT Sim(3) RANSAC merge against Island 1 before placing side-by-side!
-            if (island_num > 1 && !primary_track_refs.empty() && !result.islands.empty()) {
+            if (!merged_into_primary && island_num > 1 && !primary_track_refs.empty() && !result.islands.empty()) {
                 std::vector<std::pair<glm::dvec3, glm::dvec3>> corrs_b_to_a;
                 std::vector<std::pair<int, std::uint32_t>> corr_obs_b;
                 constexpr int kMaxD2 = 365 * 365;
@@ -2531,6 +2699,26 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 const glm::dmat3 R_up = rotation_align_up_to_y(target_up);
                 apply_sim3_to_reconstruction(cams, tracks, registered, 1.0, R_up, glm::dvec3(0.0));
 
+                // Observe 1.1: Exact metric scale bars between triangulated Tie Points take priority!
+                if (!project.distance_constraints.empty() && !project.control_points.empty()) {
+                    const auto cur_cps = triangulate_island_cps();
+                    std::vector<double> cp_scales;
+                    for (const auto& dc : project.distance_constraints) {
+                        if (dc.distance_m <= 1e-4) continue;
+                        auto ia = cur_cps.find(dc.cp_a_id);
+                        auto ib = cur_cps.find(dc.cp_b_id);
+                        if (ia == cur_cps.end() || ib == cur_cps.end()) continue;
+                        const double d3d = glm::length(ib->second - ia->second);
+                        if (d3d > 1e-5) {
+                            const double sr = dc.distance_m / d3d;
+                            if (std::isfinite(sr) && sr > 1e-4 && sr < 1e4) cp_scales.push_back(sr);
+                        }
+                    }
+                    if (!cp_scales.empty()) {
+                        metric_scales = std::move(cp_scales);
+                    }
+                }
+
                 std::vector<double> xs, ys, zs;
                 for (const auto& tr : tracks) {
                     if (!tr.valid || !is_finite_vec3(tr.xyz)) continue;
@@ -2799,6 +2987,15 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                 result.logs.push_back(ibuf);
             }
         }
+        // Emit final aligned 3D coordinates of triangulated ControlPoints
+        if (!project.control_points.empty()) {
+            const auto final_cps = triangulate_island_cps();
+            for (const auto& [cpid, pos] : final_cps) {
+                if (island_num == 1 || merged_into_primary || result.triangulated_control_points.find(cpid) == result.triangulated_control_points.end()) {
+                    result.triangulated_control_points[cpid] = pos;
+                }
+            }
+        }
         result.registered_photos = result.computed_poses.size();
     }
 
@@ -2889,6 +3086,11 @@ void apply_sfm_result_to_project(Project& project,
         grp->environment.points = result.points;
     }
     grp->environment.islands = result.islands;
+    for (const auto& [cpid, pos] : result.triangulated_control_points) {
+        if (ControlPoint* cp = project.find_control_point(cpid)) {
+            cp->world_position = pos;
+        }
+    }
     project.mark_dependents_dirty(group_id);
 }
 
@@ -3807,6 +4009,390 @@ IslandStitchResult align_sfm_islands_icp(Project& project,
     res.summary = sbuf;
     res.logs.push_back(res.summary);
     return res;
+}
+
+namespace {
+
+// Helper: triangulates a single ControlPoint using only photos belonging to `allowed_photos` (or all group photos if empty).
+std::optional<glm::dvec3> triangulate_cp_in_photo_set(
+    const Project& project,
+    const ControlPoint& cp,
+    const std::unordered_set<std::string>& allowed_photos,
+    double max_reproj_px = 18.0) {
+    std::vector<Extrinsics> vcams;
+    std::vector<IntrinsicsMatrix> vKs;
+    std::vector<glm::dvec2> vnorms;
+    std::vector<glm::dvec2> vpxs;
+
+    for (const auto& ob : cp.observations) {
+        if (!allowed_photos.empty() && !allowed_photos.count(ob.photo_id)) continue;
+        const Photo* ph = project.find_photo(ob.photo_id);
+        if (!ph || !ph->computed_pose.has_value() || ph->width <= 0 || ph->height <= 0) continue;
+        const Extrinsics ext = camera_pose_to_extrinsics(*ph->computed_pose);
+        const IntrinsicsMatrix K = resolve_photo_intrinsics(project, *ph, ph->width, ph->height);
+        const glm::dvec2 px(static_cast<double>(ob.uv.x) * static_cast<double>(ph->width),
+                            static_cast<double>(ob.uv.y) * static_cast<double>(ph->height));
+        vcams.push_back(ext);
+        vKs.push_back(K);
+        vnorms.push_back(K.pixel_to_norm(px));
+        vpxs.push_back(px);
+    }
+    if (vcams.size() < 2) return std::nullopt;
+    glm::dvec3 Xw(0.0);
+    if (!triangulate_point_multi_view(vcams, vnorms, Xw) || !is_finite_vec3(Xw)) return std::nullopt;
+
+    int good = 0;
+    for (std::size_t i = 0; i < vcams.size(); ++i) {
+        const glm::dvec3 Xc = vcams[i].world_to_cam(Xw);
+        if (Xc.z < -1e-4 && reprojection_error_px(vcams[i], vKs[i], Xw, vpxs[i]) <= max_reproj_px) {
+            ++good;
+        }
+    }
+    if (good < 2) return std::nullopt;
+    return Xw;
+}
+
+} // namespace
+
+std::size_t triangulate_project_control_points(Project& project,
+                                               std::string_view group_id,
+                                               std::string_view island_id) {
+    const Group* grp = project.find_group(group_id);
+    if (!grp) return 0;
+
+    std::unordered_set<std::string> allowed;
+    if (!island_id.empty()) {
+        for (const auto& isl : grp->environment.islands) {
+            if (isl.id == island_id) {
+                allowed.insert(isl.photo_ids.begin(), isl.photo_ids.end());
+                break;
+            }
+        }
+    } else {
+        allowed.insert(grp->photo_ids.begin(), grp->photo_ids.end());
+    }
+    if (allowed.empty()) return 0;
+
+    std::size_t count = 0;
+    for (auto& cp : project.control_points) {
+        if (auto pos = triangulate_cp_in_photo_set(project, cp, allowed)) {
+            cp.world_position = *pos;
+            ++count;
+        }
+    }
+    return count;
+}
+
+IslandStitchResult stitch_sfm_islands_by_control_points(Project& project,
+                                                        std::string_view group_id,
+                                                        std::string_view island_a_id,
+                                                        std::string_view island_b_id,
+                                                        bool merge_after) {
+    IslandStitchResult res;
+    Group* grp = project.find_group(group_id);
+    if (!grp || island_a_id == island_b_id) {
+        res.error = "Selecciona dos islas distintas para unir por Tie Points.";
+        return res;
+    }
+
+    const SfmIsland* isl_a = nullptr;
+    const SfmIsland* isl_b = nullptr;
+    for (const auto& isl : grp->environment.islands) {
+        if (isl.id == island_a_id) isl_a = &isl;
+        if (isl.id == island_b_id) isl_b = &isl;
+    }
+    if (!isl_a || !isl_b) {
+        res.error = "No se encontraron las islas seleccionadas.";
+        return res;
+    }
+
+    std::unordered_set<std::string> set_a(isl_a->photo_ids.begin(), isl_a->photo_ids.end());
+    std::unordered_set<std::string> set_b(isl_b->photo_ids.begin(), isl_b->photo_ids.end());
+
+    std::map<std::string, glm::dvec3> cps_a, cps_b;
+    std::vector<glm::dvec3> pts_b, pts_a;
+    for (const auto& cp : project.control_points) {
+        auto pa = triangulate_cp_in_photo_set(project, cp, set_a);
+        if (pa) cps_a[cp.id] = *pa;
+        auto pb = triangulate_cp_in_photo_set(project, cp, set_b);
+        if (pb) cps_b[cp.id] = *pb;
+        if (pa && pb) {
+            pts_a.push_back(*pa);
+            pts_b.push_back(*pb);
+            res.used_instance_ids.push_back(cp.id);
+        }
+    }
+    res.shared_id_count = pts_a.size();
+
+    double scale = 1.0;
+    glm::dmat3 R(1.0);
+    glm::dvec3 t(0.0);
+    bool solved = false;
+
+    if (pts_a.size() >= 3) {
+        const Sim3Alignment sim = estimate_sim3_umeyama(pts_b, pts_a);
+        if (sim.ok && std::isfinite(sim.scale) && sim.scale > 1e-4 && sim.scale < 1e4) {
+            scale = sim.scale;
+            R = sim.R;
+            t = sim.t;
+            res.method = "tie_points_sim3";
+            solved = true;
+        }
+    } else if (pts_a.size() == 2) {
+        // Upright 2-point similarity (scale + Y-axis yaw + translation)
+        const glm::dvec3 da = pts_a[1] - pts_a[0];
+        const glm::dvec3 db = pts_b[1] - pts_b[0];
+        const double la = glm::length(da);
+        const double lb = glm::length(db);
+        if (la > 1e-5 && lb > 1e-5) {
+            scale = la / lb;
+            const double ang_a = std::atan2(da.z, da.x);
+            const double ang_b = std::atan2(db.z, db.x);
+            // Rotate around +Y so db aligns horizontally with da (note +Y CCW maps (x,z) -> (x cos + z sin, -x sin + z cos))
+            const double yaw = -(ang_a - ang_b);
+            R = so3_exp(glm::dvec3(0.0, yaw, 0.0));
+            const glm::dvec3 mid_a = 0.5 * (pts_a[0] + pts_a[1]);
+            const glm::dvec3 mid_b = 0.5 * (pts_b[0] + pts_b[1]);
+            t = mid_a - scale * (R * mid_b);
+            res.method = "tie_points_2pts";
+            solved = true;
+        }
+    }
+
+    // Fallback superpower: if Island B has >= 4 observations of Island-A triangulated Tie Points on a single photo,
+    // solve PnP directly for that photo into Island A's frame and align Island B!
+    if (!solved && cps_a.size() >= 4) {
+        struct CamMatch {
+            std::string photo_id;
+            Extrinsics pose_in_a;
+            Extrinsics pose_in_b;
+            std::size_t inliers = 0;
+        };
+        std::vector<CamMatch> pnp_matches;
+        for (const auto& pid : isl_b->photo_ids) {
+            const Photo* ph = project.find_photo(pid);
+            if (!ph || !ph->computed_pose.has_value() || ph->width <= 0 || ph->height <= 0) continue;
+            std::vector<glm::dvec3> wpts;
+            std::vector<glm::dvec2> opx;
+            std::vector<double> owts;
+            for (const auto& cp : project.control_points) {
+                auto ait = cps_a.find(cp.id);
+                if (ait == cps_a.end()) continue;
+                for (const auto& ob : cp.observations) {
+                    if (ob.photo_id == pid) {
+                        wpts.push_back(ait->second);
+                        opx.emplace_back(static_cast<double>(ob.uv.x) * static_cast<double>(ph->width),
+                                         static_cast<double>(ob.uv.y) * static_cast<double>(ph->height));
+                        owts.push_back(std::clamp(ob.weight, 1.0, 10.0));
+                        break;
+                    }
+                }
+            }
+            if (wpts.size() < 4) continue;
+            const IntrinsicsMatrix K = resolve_photo_intrinsics(project, *ph, ph->width, ph->height);
+            const RansacPnpResult pr = estimate_pnp_ransac(wpts, opx, owts, K, {}, 14.0, 400, 9911u, 4);
+            if (pr.ok && pr.inliers.size() >= 4) {
+                pnp_matches.push_back({pid, pr.pose, camera_pose_to_extrinsics(*ph->computed_pose), pr.inliers.size()});
+            }
+        }
+        if (pnp_matches.size() >= 2) {
+            std::vector<glm::dvec3> cb, ca;
+            for (const auto& m : pnp_matches) {
+                cb.push_back(m.pose_in_b.camera_center());
+                ca.push_back(m.pose_in_a.camera_center());
+            }
+            const double lb = glm::length(cb[1] - cb[0]);
+            const double la = glm::length(ca[1] - ca[0]);
+            if (lb > 1e-5 && la > 1e-5) {
+                scale = la / lb;
+                R = glm::transpose(pnp_matches[0].pose_in_a.R) * pnp_matches[0].pose_in_b.R;
+                t = pnp_matches[0].pose_in_a.camera_center() - scale * (R * pnp_matches[0].pose_in_b.camera_center());
+                res.method = "tie_points_pnp_multi";
+                solved = true;
+            }
+        } else if (pnp_matches.size() == 1) {
+            // Single photo in Island B has >= 4 Tie Points in Island A -> exact rotation + depth-ratio scale!
+            const auto& m = pnp_matches[0];
+            R = glm::transpose(m.pose_in_a.R) * m.pose_in_b.R;
+            // Estimate scale ratio from camera-to-point cloud distance if available
+            const double da = glm::length(cps_a.begin()->second - m.pose_in_a.camera_center());
+            double db = da;
+            const glm::dvec3 bc = m.pose_in_b.camera_center();
+            std::vector<double> bds;
+            for (const auto& pt : grp->environment.points) {
+                if (pt.island_id == island_b_id) bds.push_back(glm::length(pt.position - bc));
+            }
+            if (!bds.empty()) {
+                std::nth_element(bds.begin(), bds.begin() + static_cast<std::ptrdiff_t>(bds.size() / 2), bds.end());
+                if (bds[bds.size() / 2] > 1e-4) db = bds[bds.size() / 2];
+            }
+            scale = std::clamp(da / std::max(1e-4, db), 0.1, 10.0);
+            t = m.pose_in_a.camera_center() - scale * (R * bc);
+            res.method = "tie_points_pnp_single";
+            solved = true;
+        }
+    }
+
+    if (!solved && pts_a.size() == 1) {
+        t = pts_a[0] - pts_b[0];
+        res.method = "tie_points_1pt_snap";
+        solved = true;
+    }
+
+    if (!solved) {
+        res.error = "Marca al menos 3 Tie Points (TP) en >=2 fotos de cada isla (o 4 TP en 2 fotos de Isla A y 1 foto de Isla B).";
+        return res;
+    }
+
+    transform_sfm_island(project, group_id, island_b_id, scale, R, t);
+    if (merge_after && res.method != "tie_points_1pt_snap") {
+        (void)merge_sfm_islands_in_place(project, group_id, island_a_id, island_b_id);
+        res.merged = true;
+    }
+    (void)triangulate_project_control_points(project, group_id);
+
+    res.success = true;
+    res.scale = scale;
+    res.R = R;
+    res.t = t;
+    char sbuf[256];
+    std::snprintf(sbuf, sizeof(sbuf),
+                  "Islas alineadas por Tie Points (%s, escala %.2fx)%s.",
+                  res.method.c_str(), scale,
+                  res.merged ? " y fusionadas en Isla A" : " (ajusta giro con Gizmo si hace falta)");
+    res.summary = sbuf;
+    res.logs.push_back(res.summary);
+    return res;
+}
+
+PhotoRescueResult rescue_photo_by_control_points(Project& project,
+                                                 std::string_view group_id,
+                                                 std::string_view photo_id) {
+    PhotoRescueResult res;
+    Group* grp = project.find_group(group_id);
+    Photo* ph = project.find_photo(photo_id);
+    if (!grp || !ph || ph->width <= 0 || ph->height <= 0) {
+        res.error = "Grupo o foto no válidos para rescatar por Tie Points.";
+        return res;
+    }
+
+    (void)triangulate_project_control_points(project, group_id);
+
+    std::vector<glm::dvec3> wpts;
+    std::vector<glm::dvec2> opx;
+    std::vector<double> owts;
+    for (const auto& cp : project.control_points) {
+        if (!cp.world_position.has_value() || !is_finite_vec3(*cp.world_position)) continue;
+        for (const auto& ob : cp.observations) {
+            if (ob.photo_id == photo_id) {
+                wpts.push_back(*cp.world_position);
+                opx.emplace_back(static_cast<double>(ob.uv.x) * static_cast<double>(ph->width),
+                                 static_cast<double>(ob.uv.y) * static_cast<double>(ph->height));
+                owts.push_back(std::clamp(ob.weight, 1.0, 10.0));
+                break;
+            }
+        }
+    }
+    if (wpts.size() < 4) {
+        res.error = "Se necesitan al menos 4 Tie Points triangulados en esta foto (tienes " +
+                    std::to_string(wpts.size()) + "). Márcalos en al menos 2 fotos ya colocadas y en esta foto.";
+        return res;
+    }
+
+    const IntrinsicsMatrix K = resolve_photo_intrinsics(project, *ph, ph->width, ph->height);
+    const RansacPnpResult pr = estimate_pnp_ransac(wpts, opx, owts, K, {}, 18.0, 500, 31415u, 4);
+    if (!pr.ok || pr.inliers.size() < 4) {
+        res.error = "PnP no pudo encajar la foto con los Tie Points marcados (verifica que correspondan al mismo punto exacto).";
+        return res;
+    }
+
+    ph->computed_pose = extrinsics_to_camera_pose(pr.pose, pr.mean_error_px, Provenance::Computed);
+    ph->integrated_in_model = true;
+
+    // Attach rescued photo to primary island if not already listed
+    if (!grp->environment.islands.empty()) {
+        bool listed = false;
+        for (const auto& isl : grp->environment.islands) {
+            if (std::find(isl.photo_ids.begin(), isl.photo_ids.end(), std::string(photo_id)) != isl.photo_ids.end()) {
+                listed = true;
+                break;
+            }
+        }
+        if (!listed) {
+            grp->environment.islands[0].photo_ids.push_back(std::string(photo_id));
+            recompute_island_bounds(project, group_id, grp->environment.islands[0].id);
+        }
+    }
+    project.mark_dependents_dirty(group_id);
+
+    res.success = true;
+    res.mean_reproj_error_px = pr.mean_error_px;
+    res.used_tie_points = pr.inliers.size();
+    char sbuf[256];
+    std::snprintf(sbuf, sizeof(sbuf),
+                  "Foto '%s' colocada por PnP con %zu Tie Points (error %.2f px).",
+                  ph->name.c_str(), res.used_tie_points, res.mean_reproj_error_px);
+    res.summary = sbuf;
+    return res;
+}
+
+bool apply_control_point_metric_scale(Project& project,
+                                      std::string_view group_id,
+                                      std::string* summary_out) {
+    Group* grp = project.find_group(group_id);
+    if (!grp || project.distance_constraints.empty()) {
+        if (summary_out) *summary_out = "Define al menos una distancia métrica entre 2 Tie Points triangulados.";
+        return false;
+    }
+    (void)triangulate_project_control_points(project, group_id);
+
+    std::vector<double> ratios;
+    for (const auto& dc : project.distance_constraints) {
+        if (dc.distance_m <= 1e-4) continue;
+        const ControlPoint* a = project.find_control_point(dc.cp_a_id);
+        const ControlPoint* b = project.find_control_point(dc.cp_b_id);
+        if (!a || !b || !a->world_position.has_value() || !b->world_position.has_value()) continue;
+        const double d3d = glm::length(*b->world_position - *a->world_position);
+        if (d3d > 1e-5) {
+            const double r = dc.distance_m / d3d;
+            if (std::isfinite(r) && r > 1e-4 && r < 1e4) ratios.push_back(r);
+        }
+    }
+    if (ratios.empty()) {
+        if (summary_out) *summary_out = "Ninguna barra de escala tiene ambos Tie Points triangulados en 3D.";
+        return false;
+    }
+    const std::size_t mid = ratios.size() / 2;
+    std::nth_element(ratios.begin(), ratios.begin() + static_cast<std::ptrdiff_t>(mid), ratios.end());
+    const double s = ratios[mid];
+
+    // Rescale cameras, points, meshes, and control points uniformly around origin
+    for (const auto& pid : grp->photo_ids) {
+        if (Photo* ph = project.find_photo(pid)) {
+            if (ph->computed_pose.has_value()) ph->computed_pose->position *= s;
+        }
+    }
+    for (auto& pt : grp->environment.points) {
+        pt.position *= s;
+    }
+    for (auto& m : grp->models) {
+        for (auto& v : m.preview.vertices) v *= static_cast<float>(s);
+    }
+    for (auto& isl : grp->environment.islands) {
+        recompute_island_bounds(project, group_id, isl.id);
+    }
+    for (auto& cp : project.control_points) {
+        if (cp.world_position.has_value()) *cp.world_position *= s;
+    }
+    project.mark_dependents_dirty(group_id);
+
+    if (summary_out) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "Escala métrica exacta aplicada (factor %.4fx desde %zu medida(s)).",
+                      s, ratios.size());
+        *summary_out = buf;
+    }
+    return true;
 }
 
 } // namespace observe::sfm
