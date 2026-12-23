@@ -31,6 +31,11 @@ struct ImportedModelResult {
     std::string* error_out = nullptr);
 
 [[nodiscard]] bool probe_photo_dimensions(const std::filesystem::path& file_path, int& out_w, int& out_h);
+[[nodiscard]] bool decode_photo_rgba_for_mask(const observe::core::Photo& photo,
+                                              const std::filesystem::path& project_root,
+                                              int target_w,
+                                              int target_h,
+                                              std::vector<unsigned char>& out_rgba);
 [[nodiscard]] std::string sanitize_filename_component(std::string_view raw);
 
 // Saves/loads an indexed 8-bit grayscale PNG (0=Base/Unassigned, 1..10=classes) plus optional companion .oinst panoptic instance map.

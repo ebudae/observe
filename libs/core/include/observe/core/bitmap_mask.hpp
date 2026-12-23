@@ -104,6 +104,9 @@ public:
     // Rasterize legacy/vector SemanticRegions into this bitmap mask
     void rasterize_regions(const std::vector<SemanticRegion>& regions);
 
+    // Rule R-03 safe batch AI suggestion painter: pushes undo snapshot and paints ONLY kUnassignedLabel (0) pixels!
+    std::size_t apply_ai_class_suggestions(const std::uint8_t* suggested_labels, std::size_t count);
+
     // Returns counts for labels 0..10 (index 0 = Unassigned, 1..10 = classes)
     [[nodiscard]] std::array<std::size_t, kSemanticClassCount + 1> count_pixels_by_label() const noexcept;
     // Returns unique active InstanceIds currently present in instance_map_

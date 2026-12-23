@@ -1223,6 +1223,332 @@ void test_end_to_end_multiview_sfm_and_additive() {
               "Off-axis negative-k2 ray never folds back inside image (u=" + std::to_string(p_fold.x) +
               ", v=" + std::to_string(p_fold.y) + ")");
     }
+
+    // Test 9 & 10: Seamless Exposure Equalization + Native Binary .GLB (glTF 2.0) Exporter (Observe v1.0)
+    {
+        Project pg;
+        pg.id = "glb-test";
+        pg.name = "GLB & Exposure Test";
+        Group gg;
+        gg.id = "grp-glb";
+        gg.name = "Grupo GLB";
+        gg.kind = GroupKind::Atomic;
+
+        const int tw = 320, th = 240;
+        const IntrinsicsMatrix Kt{300.0, 300.0, 160.0, 120.0};
+        CameraPose c0 = CameraPose::look_at({-0.65, 0.5, 2.0}, {-0.2, 0.5, 0.0}, Provenance::Computed);
+        CameraPose c1 = CameraPose::look_at({+0.65, 0.5, 2.0}, {+0.2, 0.5, 0.0}, Provenance::Computed);
+
+        auto mk_ph = [&](const std::string& pid, const CameraPose& cp) {
+            Photo ph;
+            ph.id = pid; ph.name = pid + ".jpg";
+            ph.width = tw; ph.height = th;
+            ph.intrinsics.focal_length_px = Kt.fx;
+            ph.intrinsics.cx = Kt.cx; ph.intrinsics.cy = Kt.cy;
+            ph.computed_pose = cp;
+            return ph;
+        };
+        pg.photos.push_back(mk_ph("gp0", c0));
+        pg.photos.push_back(mk_ph("gp1", c1));
+        gg.photo_ids = {"gp0", "gp1"};
+
+        // Subdivided quad spanning x in [-0.8, +0.8], y in [0, 1.0]
+        MeshPreview qm;
+        const int gn = 12;
+        for (int iy = 0; iy <= gn; ++iy) {
+            for (int ix = 0; ix <= gn; ++ix) {
+                const float u = static_cast<float>(ix) / static_cast<float>(gn);
+                const float v = static_cast<float>(iy) / static_cast<float>(gn);
+                qm.vertices.emplace_back(-0.8f + 1.6f * u, 1.0f * v, 0.0f);
+                qm.normals.emplace_back(0.0f, 0.0f, 1.0f);
+                qm.colors.emplace_back(0.6f, 0.6f, 0.6f);
+            }
+        }
+        for (int iy = 0; iy < gn; ++iy) {
+            for (int ix = 0; ix < gn; ++ix) {
+                const std::uint32_t a = static_cast<std::uint32_t>(iy * (gn + 1) + ix);
+                const std::uint32_t b = a + 1;
+                const std::uint32_t c = a + static_cast<std::uint32_t>(gn + 1);
+                const std::uint32_t d = c + 1;
+                qm.indices.push_back(a); qm.indices.push_back(b); qm.indices.push_back(d);
+                qm.indices.push_back(a); qm.indices.push_back(d); qm.indices.push_back(c);
+            }
+        }
+        ModelAsset ma; ma.id = "mesh-reconstructed"; ma.name = "Quad"; ma.preview = qm;
+        gg.models.push_back(ma);
+        pg.groups.push_back(gg);
+
+        // Two views with intentional 20% exposure difference (Cam 0 brighter, Cam 1 darker)
+        std::vector<unsigned char> im0(static_cast<std::size_t>(tw) * th * 4, 255);
+        std::vector<unsigned char> im1(static_cast<std::size_t>(tw) * th * 4, 255);
+        for (int i = 0; i < tw * th; ++i) {
+            im0[static_cast<std::size_t>(i) * 4 + 0] = 190;
+            im0[static_cast<std::size_t>(i) * 4 + 1] = 180;
+            im0[static_cast<std::size_t>(i) * 4 + 2] = 170;
+            im1[static_cast<std::size_t>(i) * 4 + 0] = 152;
+            im1[static_cast<std::size_t>(i) * 4 + 1] = 150;
+            im1[static_cast<std::size_t>(i) * 4 + 2] = 148;
+        }
+        std::vector<InMemoryImageView> gviews = {
+            {"gp0", im0.data(), tw, th},
+            {"gp1", im1.data(), tw, th}
+        };
+
+        std::error_code gec;
+        const auto tmp_dir = std::filesystem::temp_directory_path(gec) / "observe_v10_unit_test";
+        std::filesystem::create_directories(tmp_dir, gec);
+        const auto out_png = tmp_dir / "v10_albedo.png";
+        const auto out_glb = tmp_dir / "v10_mesh.glb";
+        const auto out_glb_vc = tmp_dir / "v10_mesh_vc.glb";
+
+        TextureBakeOptions topts;
+        topts.atlas_size = 512;
+        topts.max_photo_dim = 320;
+        topts.equalize_exposure = true;
+        const TextureBakeResult tres = MeshTextureBaker::bake_mesh_texture_from_rgba(
+            pg, "grp-glb", qm, gviews, out_png, topts);
+        check(tres.success && tres.textured_triangles == qm.indices.size() / 3,
+              "Exposure-equalized TextureBaker succeeds cleanly (" + tres.summary + ")");
+
+        // Export textured binary .GLB and validate binary glTF 2.0 header, chunks & embedded PNG
+        std::string gerr;
+        const bool glb_ok = export_mesh_glb(tres.textured_mesh, out_glb, &gerr, tmp_dir);
+        std::vector<std::uint8_t> glb_bytes;
+        if (std::ifstream ifs(out_glb, std::ios::binary | std::ios::ate); ifs.is_open()) {
+            const auto sz = ifs.tellg();
+            if (sz > 28) {
+                glb_bytes.resize(static_cast<std::size_t>(sz));
+                ifs.seekg(0);
+                ifs.read(reinterpret_cast<char*>(glb_bytes.data()), sz);
+            }
+        }
+        bool glb_valid = false;
+        if (glb_ok && glb_bytes.size() >= 28) {
+            auto rd32 = [&](std::size_t off) -> std::uint32_t {
+                std::uint32_t v = 0;
+                std::memcpy(&v, glb_bytes.data() + off, 4);
+                return v;
+            };
+            const std::uint32_t magic = rd32(0);
+            const std::uint32_t ver = rd32(4);
+            const std::uint32_t total_len = rd32(8);
+            const std::uint32_t jlen = rd32(12);
+            const std::uint32_t jtype = rd32(16);
+            if (magic == 0x46546C67u && ver == 2u && total_len == glb_bytes.size() &&
+                jtype == 0x4E4F534Au && 20u + jlen + 8u <= glb_bytes.size()) {
+                const std::string jstr(reinterpret_cast<const char*>(glb_bytes.data() + 20), jlen);
+                const std::uint32_t blen = rd32(20u + jlen);
+                const std::uint32_t btype = rd32(24u + jlen);
+                glb_valid = (btype == 0x004E4942u) && (28u + jlen + blen == total_len) &&
+                            jstr.find("\"TEXCOORD_0\"") != std::string::npos &&
+                            jstr.find("\"image/png\"") != std::string::npos &&
+                            jstr.find("\"baseColorTexture\"") != std::string::npos &&
+                            jstr.find("\"COLOR_0\"") == std::string::npos;
+            }
+        }
+        check(glb_valid, "export_mesh_glb writes valid glTF 2.0 binary with embedded PNG & zero COLOR_0 darkening");
+
+        // Also test untextured vertex-color GLB export (must include COLOR_0 and omit baseColorTexture)
+        const bool glb_vc_ok = export_mesh_glb(qm, out_glb_vc, &gerr);
+        bool glb_vc_valid = false;
+        if (glb_vc_ok) {
+            std::ifstream ifs(out_glb_vc, std::ios::binary | std::ios::ate);
+            const auto sz = ifs.tellg();
+            if (sz > 28) {
+                std::vector<std::uint8_t> vb(static_cast<std::size_t>(sz));
+                ifs.seekg(0);
+                ifs.read(reinterpret_cast<char*>(vb.data()), sz);
+                std::uint32_t jlen = 0;
+                std::memcpy(&jlen, vb.data() + 12, 4);
+                if (20u + jlen <= vb.size()) {
+                    const std::string jstr(reinterpret_cast<const char*>(vb.data() + 20), jlen);
+                    glb_vc_valid = jstr.find("\"COLOR_0\"") != std::string::npos &&
+                                   jstr.find("\"baseColorTexture\"") == std::string::npos;
+                }
+            }
+        }
+        check(glb_vc_valid, "export_mesh_glb emits COLOR_0 cleanly for untextured meshes");
+
+        // Test 11C: 3D Crop Box clipping preserves UVs & texture_path while cropping triangles & points
+        MeshPreview cropped_m = tres.textured_mesh;
+        std::vector<EnvironmentPoint> crop_pts;
+        for (int k = -10; k <= 10; ++k) {
+            EnvironmentPoint ep;
+            ep.position = {static_cast<double>(k) * 0.1, 0.5, 0.0};
+            crop_pts.push_back(ep);
+        }
+        const CropBoxResult cbr = crop_mesh_and_points_to_aabb(
+            &cropped_m, &crop_pts, {-0.1f, -0.5f, -0.5f}, {0.85f, 1.5f, 0.5f});
+        check(cbr.kept_triangles > 0 && cbr.kept_triangles < tres.textured_mesh.indices.size() / 3 &&
+              cbr.kept_points == 10 && cropped_m.uvs.size() == cropped_m.vertices.size() &&
+              !cropped_m.texture_path.empty(),
+              "crop_mesh_and_points_to_aabb clips geometry & points while preserving UV atlas (tris=" +
+              std::to_string(cbr.kept_triangles) + ", pts=" + std::to_string(cbr.kept_points) + ")");
+
+        std::filesystem::remove_all(tmp_dir, gec);
+    }
+
+    // Test 11A, 11B, 11D, 11E: Guided Geometry (SfM Vertical+Scale + TSDF Flat Plane), #ID Sub-Mesh & Rule R-03 Auto-Mask
+    {
+        // 11A: TSDF FlatHorizontalPlane removes tabletop height roughness!
+        Project pflat;
+        pflat.id = "flat-test";
+        Group gflat; gflat.id = "g1"; gflat.name = "Mesa"; gflat.kind = GroupKind::Atomic;
+        Photo ph;
+        ph.id = "pf0"; ph.name = "pf0.jpg"; ph.width = 640; ph.height = 480;
+        ph.intrinsics.focal_length_px = 500.0; ph.intrinsics.cx = 320.0; ph.intrinsics.cy = 240.0;
+        ph.computed_pose = CameraPose::look_at({0.0, 2.2, 1.8}, {0.0, 0.75, 0.0}, Provenance::Computed);
+
+        StructuralConstraint flat_sc;
+        flat_sc.id = "sc-table";
+        flat_sc.kind = StructuralConstraintKind::FlatHorizontalPlane;
+        flat_sc.label = "Mesa plana";
+        flat_sc.points_uv = {{0.05f, 0.05f}, {0.95f, 0.05f}, {0.95f, 0.95f}, {0.05f, 0.95f}};
+        flat_sc.enforce_zero_roughness = true;
+        flat_sc.smoothness_strength = 1.0f;
+        ph.structural_constraints.push_back(flat_sc);
+
+        pflat.photos.push_back(ph);
+        gflat.photo_ids = {"pf0"};
+
+        // Noisy horizontal tabletop at y = 0.75 +- 0.032m
+        for (int iz = -14; iz <= 14; ++iz) {
+            for (int ix = -14; ix <= 14; ++ix) {
+                const double noise = 0.032 * std::sin(ix * 1.7 + iz * 2.3) * std::cos(iz * 1.3);
+                EnvironmentPoint ep;
+                ep.position = {ix * 0.04, 0.75 + noise, iz * 0.04};
+                ep.normal = {0.0f, 1.0f, 0.0f};
+                ep.has_normal = true;
+                ep.color = {0.72f, 0.56f, 0.38f};
+                gflat.environment.points.push_back(ep);
+            }
+        }
+        pflat.groups.push_back(gflat);
+
+        MeshReconstructOptions m_flat;
+        m_flat.grid_resolution = 72;
+        m_flat.taubin_iterations = 4;
+        m_flat.apply_structural_flat_planes = true;
+        const MeshReconstructResult r_flat = MeshReconstructor::reconstruct_group_mesh(pflat, "g1", m_flat);
+        double y_mean = 0.0;
+        for (const auto& v : r_flat.model.preview.vertices) y_mean += v.y;
+        if (!r_flat.model.preview.vertices.empty()) y_mean /= static_cast<double>(r_flat.model.preview.vertices.size());
+        double y_var = 0.0;
+        for (const auto& v : r_flat.model.preview.vertices) {
+            const double dy = v.y - y_mean;
+            y_var += dy * dy;
+        }
+        const double y_std = !r_flat.model.preview.vertices.empty()
+            ? std::sqrt(y_var / static_cast<double>(r_flat.model.preview.vertices.size())) : 1.0;
+        check(r_flat.success && r_flat.triangle_count >= 100 && y_std < 0.006,
+              "Guided FlatHorizontalPlane removes surface roughness cleanly (y_std=" + std::to_string(y_std) + "m)");
+
+        // 11B: Guided SfM VerticalLine gravity alignment + known_length_m metric calibration
+        Project pg_sfm;
+        pg_sfm.id = "guided-sfm";
+        Group gg_sfm; gg_sfm.id = "grp-g"; gg_sfm.name = "Guided"; gg_sfm.kind = GroupKind::Atomic;
+        const IntrinsicsMatrix K_g{static_cast<double>(W) * 0.9, static_cast<double>(W) * 0.9, 0.5 * W, 0.5 * H};
+        std::vector<std::vector<unsigned char>> gbufs;
+        std::vector<InMemoryImageView> gviews_sfm;
+
+        // Add two real-world vertical pillars on the synthetic scene whose endpoints project into views 0 & 1
+        // True segment height: 1.00 meter (from y=0.2 to y=1.2 at x=0.0, z=0.0 and x=-0.6, z=-0.2)
+        const glm::dvec3 segA0(0.0, 0.2, 0.0), segA1(0.0, 1.2, 0.0);
+        const glm::dvec3 segB0(-0.6, 0.2, -0.2), segB1(-0.6, 1.2, -0.2);
+
+        for (int i = 0; i < 6; ++i) {
+            gbufs.push_back(render_synthetic_view(scene, rolled_poses[static_cast<std::size_t>(i)], K_g, W, H));
+            Photo p;
+            p.id = "gs-" + std::to_string(i);
+            p.name = "GS_" + std::to_string(i) + ".jpg";
+            p.width = W; p.height = H;
+            p.intrinsics.focal_length_px = K_g.fx;
+            p.intrinsics.cx = K_g.cx; p.intrinsics.cy = K_g.cy;
+
+            if (i < 3) {
+                const glm::dmat3 R_c2w = glm::mat3_cast(glm::normalize(rolled_poses[static_cast<std::size_t>(i)].orientation));
+                Extrinsics ext;
+                ext.R = glm::transpose(R_c2w);
+                ext.t = -(ext.R * rolled_poses[static_cast<std::size_t>(i)].position);
+                auto add_v = [&](const std::string& id, const glm::dvec3& P0, const glm::dvec3& P1) {
+                    const glm::dvec2 px0 = K_g.project_cam(ext.world_to_cam(P0));
+                    const glm::dvec2 px1 = K_g.project_cam(ext.world_to_cam(P1));
+                    StructuralConstraint sc;
+                    sc.id = id;
+                    sc.kind = StructuralConstraintKind::VerticalLine;
+                    sc.points_uv = {
+                        {static_cast<float>(px0.x / W), static_cast<float>(px0.y / H)},
+                        {static_cast<float>(px1.x / W), static_cast<float>(px1.y / H)}
+                    };
+                    sc.known_length_m = glm::length(P1 - P0); // Exact 1.00 m
+                    p.structural_constraints.push_back(std::move(sc));
+                };
+                add_v("vA-" + std::to_string(i), segA0, segA1);
+                add_v("vB-" + std::to_string(i), segB0, segB1);
+            }
+            gg_sfm.photo_ids.push_back(p.id);
+            pg_sfm.photos.push_back(std::move(p));
+        }
+        pg_sfm.groups.push_back(std::move(gg_sfm));
+        for (int i = 0; i < 6; ++i) {
+            gviews_sfm.push_back({"gs-" + std::to_string(i), gbufs[static_cast<std::size_t>(i)].data(), W, H});
+        }
+        SfmOptions gopts = opts;
+        gopts.enable_focal_refinement = false;
+        const SfmResult gres = SfmEngine::reconstruct_from_rgba(pg_sfm, "grp-g", gviews_sfm, gopts);
+        bool saw_guided_log = false;
+        for (const auto& l : gres.logs) {
+            if (l.find("Geometria guiada (v1.0): gravedad=OK") != std::string::npos) saw_guided_log = true;
+        }
+        double metric_rel_err = 1.0;
+        if (gres.computed_poses.count("gs-0") && gres.computed_poses.count("gs-5")) {
+            const double gt_d = glm::length(rolled_poses[5].position - rolled_poses[0].position);
+            const double est_d = glm::length(gres.computed_poses.at("gs-5").position - gres.computed_poses.at("gs-0").position);
+            metric_rel_err = std::abs(est_d - gt_d) / std::max(1e-6, gt_d);
+        }
+        check(gres.success && saw_guided_log && metric_rel_err < 0.12,
+              "Guided SfM VerticalLine + known_length_m calibrates gravity & true meters (rel_scale_err=" +
+              std::to_string(metric_rel_err * 100.0) + "%)");
+
+        // 11D: Standalone #InstanceId Sub-Mesh Extraction
+        Project pinst;
+        pinst.id = "inst-submesh-test";
+        pinst.instances.push_back({"mesa-pc", "Mesa PC", SemanticClass::Identified, {1.0f, 0.8f, 0.2f}, ""});
+        Group ginst; ginst.id = "g1"; ginst.name = "Hab"; ginst.kind = GroupKind::Atomic;
+        for (int iy = 0; iy < 12; ++iy) {
+            for (int ix = 0; ix < 12; ++ix) {
+                EnvironmentPoint bg;
+                bg.position = {-2.0 + ix * 0.1, iy * 0.1, -1.5};
+                bg.normal = {0.0f, 0.0f, 1.0f}; bg.has_normal = true;
+                ginst.environment.points.push_back(bg);
+
+                EnvironmentPoint obj;
+                obj.position = {ix * 0.05, 0.75, iy * 0.05};
+                obj.normal = {0.0f, 1.0f, 0.0f}; obj.has_normal = true;
+                obj.instance_id = "mesa-pc";
+                obj.semantic_class = SemanticClass::Identified;
+                ginst.environment.points.push_back(obj);
+            }
+        }
+        pinst.groups.push_back(std::move(ginst));
+        const MeshReconstructResult sub_res = MeshReconstructor::extract_instance_submesh(pinst, "g1", "mesa-pc");
+        check(sub_res.success && sub_res.model.layer == ModelLayer::InstanceSubmesh &&
+              sub_res.model.instance_id == "mesa-pc" && sub_res.triangle_count >= 20,
+              "extract_instance_submesh builds standalone ModelLayer::InstanceSubmesh (tris=" +
+              std::to_string(sub_res.triangle_count) + ")");
+
+        // 11E: Rule R-03 Safe SemanticBitmapMask::apply_ai_class_suggestions
+        SemanticBitmapMask bm(16, 16);
+        const std::uint8_t lbl_static = encode_semantic_label(SemanticClass::Static);
+        const std::uint8_t lbl_sky = encode_semantic_label(SemanticClass::Sky);
+        bm.paint_rect(0, 8, 15, 15, lbl_static, 0, false); // Manual Static on bottom half (128 px)
+        std::vector<std::uint8_t> ai_all_sky(256, lbl_sky);
+        const std::size_t painted = bm.apply_ai_class_suggestions(ai_all_sky.data(), ai_all_sky.size());
+        const bool r03_kept_manual = (bm.label_at(8, 12) == lbl_static) && (bm.label_at(8, 2) == lbl_sky);
+        const bool undo_ok = bm.undo() && (bm.label_at(8, 2) == kUnassignedLabel) && (bm.label_at(8, 12) == lbl_static);
+        check(painted == 128 && r03_kept_manual && undo_ok,
+              "apply_ai_class_suggestions enforces Brain Rule R-03 (manual pixels untouched, Ctrl+Z reverts cleanly)");
+    }
 }
 
 } // namespace
@@ -1393,9 +1719,15 @@ int main(int argc, char* argv[]) {
         }
         if (mesh_res.success && !proj.groups.empty() && !proj.groups[0].models.empty()) {
             const auto& final_preview = proj.groups[0].models.back().preview;
+            auto out_glb = out_json;
+            out_glb.replace_extension(".glb");
+            std::string perr;
+            if (export_mesh_glb(final_preview, out_glb, &perr, out_json.parent_path())) {
+                std::cout << "[BENCH] Exported GLB" << (tex_ok ? " (embedded PNG)" : "")
+                          << ": " << observe::core::path_to_utf8(out_glb) << "\n";
+            }
             auto out_obj = out_json;
             out_obj.replace_extension(".obj");
-            std::string perr;
             if (export_mesh_obj(final_preview, out_obj, &perr, out_json.parent_path())) {
                 std::cout << "[BENCH] Exported OBJ" << (tex_ok ? " (+MTL+PNG)" : "")
                           << ": " << observe::core::path_to_utf8(out_obj) << "\n";
@@ -1458,10 +1790,13 @@ int main(int argc, char* argv[]) {
             std::cerr << "[RETEX ERROR] Save failed: " << err << "\n";
             return 1;
         }
+        auto out_glb = ppath;
+        out_glb.replace_extension(".glb");
+        (void)export_mesh_glb(loaded->groups[0].models.back().preview, out_glb, &err, ppath.parent_path());
         auto out_obj = ppath;
         out_obj.replace_extension(".obj");
         (void)export_mesh_obj(loaded->groups[0].models.back().preview, out_obj, &err, ppath.parent_path());
-        std::cout << "[RETEX] Updated project + OBJ (+MTL+PNG): " << observe::core::path_to_utf8(out_obj) << "\n";
+        std::cout << "[RETEX] Updated project + GLB (embedded PNG) + OBJ (+MTL+PNG): " << observe::core::path_to_utf8(out_glb) << "\n";
         return 0;
     }
 

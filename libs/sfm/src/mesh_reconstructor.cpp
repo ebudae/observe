@@ -1,5 +1,8 @@
 #include "observe/sfm/mesh_reconstructor.hpp"
+#include "observe/sfm/sfm_math.hpp"
 #include "observe/core/path_utf8.hpp"
+
+#include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
 #include <array>
@@ -7,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -743,6 +747,286 @@ std::uint8_t float_to_u8(float v) noexcept {
     return static_cast<std::uint8_t>(std::clamp(std::lround(v * 255.0f), 0L, 255L));
 }
 
+Extrinsics pose_to_extrinsics(const CameraPose& pose) noexcept {
+    Extrinsics ext;
+    const glm::dmat3 R_c2w = glm::mat3_cast(glm::normalize(pose.orientation));
+    ext.R = glm::transpose(R_c2w);
+    ext.t = -(ext.R * pose.position);
+    return ext;
+}
+
+IntrinsicsMatrix resolve_photo_K(const Project& project, const Photo& ph) noexcept {
+    IntrinsicsMatrix K;
+    const int w = std::max(1, ph.width);
+    const int h = std::max(1, ph.height);
+    const CameraProfile* cp = !ph.camera_profile_id.empty() ? project.find_camera_profile(ph.camera_profile_id) : nullptr;
+    double f = ph.intrinsics.focal_length_px;
+    double k1 = ph.intrinsics.k1;
+    double k2 = ph.intrinsics.k2;
+    if (f <= 1.0 && cp && cp->intrinsics.focal_length_px > 1.0) {
+        const double ref_max = static_cast<double>(std::max(cp->ref_width, cp->ref_height));
+        const double scale = (ref_max > 1.0) ? (static_cast<double>(std::max(w, h)) / ref_max) : 1.0;
+        f = cp->intrinsics.focal_length_px * scale;
+        k1 = cp->intrinsics.k1;
+        k2 = cp->intrinsics.k2;
+    }
+    if (f <= 1.0) {
+        const double fov_rad = glm::radians(std::clamp(ph.intrinsics.fov_y_deg, 10.0, 140.0));
+        f = (0.5 * static_cast<double>(h)) / std::tan(0.5 * fov_rad);
+    }
+    K.fx = f;
+    K.fy = f;
+    K.cx = (ph.intrinsics.cx > 1.0 && ph.intrinsics.cx < w) ? ph.intrinsics.cx : (0.5 * static_cast<double>(w));
+    K.cy = (ph.intrinsics.cy > 1.0 && ph.intrinsics.cy < h) ? ph.intrinsics.cy : (0.5 * static_cast<double>(h));
+    K.k1 = k1;
+    K.k2 = k2;
+    return K;
+}
+
+bool point_in_polygon_uv(const glm::vec2& uv, const std::vector<glm::vec2>& poly) noexcept {
+    if (poly.size() < 3) return false;
+    bool inside = false;
+    const std::size_t n = poly.size();
+    for (std::size_t i = 0, j = n - 1; i < n; j = i++) {
+        const glm::vec2& a = poly[i];
+        const glm::vec2& b = poly[j];
+        const bool intersect = ((a.y > uv.y) != (b.y > uv.y)) &&
+                               (uv.x < (b.x - a.x) * (uv.y - a.y) / ((b.y - a.y) + 1e-12f) + a.x);
+        if (intersect) inside = !inside;
+    }
+    return inside;
+}
+
+// Enforces user-drawn 2D FlatHorizontalPlane / FlatVerticalPlane / FlatArbitraryPlane / SmoothSurface
+// structural constraints by fitting a robust RANSAC plane to dense points projecting into each polygon
+// and projecting inlier points onto the smooth plane before TSDF splatting!
+std::size_t apply_structural_flat_plane_constraints(const Project& project,
+                                                    const Group& grp,
+                                                    std::vector<EnvironmentPoint>& pts,
+                                                    std::vector<std::string>& logs) {
+    if (pts.size() < 12) return 0;
+
+    std::size_t total_flattened = 0;
+    for (const auto& pid : grp.photo_ids) {
+        const Photo* ph = project.find_photo(pid);
+        if (!ph || !ph->computed_pose.has_value() || ph->structural_constraints.empty()) continue;
+        if (ph->width <= 0 || ph->height <= 0) continue;
+
+        const Extrinsics cam = pose_to_extrinsics(*ph->computed_pose);
+        const IntrinsicsMatrix K = resolve_photo_K(project, *ph);
+        const double inv_w = 1.0 / static_cast<double>(ph->width);
+        const double inv_h = 1.0 / static_cast<double>(ph->height);
+        const glm::dvec3 cam_pos = ph->computed_pose->position;
+
+        for (const auto& sc : ph->structural_constraints) {
+            const bool is_flat = (sc.kind == StructuralConstraintKind::FlatHorizontalPlane ||
+                                  sc.kind == StructuralConstraintKind::FlatVerticalPlane ||
+                                  sc.kind == StructuralConstraintKind::FlatArbitraryPlane);
+            const bool is_smooth = (sc.kind == StructuralConstraintKind::SmoothSurface);
+            if (!is_flat && !is_smooth) continue;
+            if (sc.points_uv.size() < 3) continue;
+            const double alpha = sc.enforce_zero_roughness
+                ? 1.0
+                : std::clamp(static_cast<double>(sc.smoothness_strength), 0.0, 1.0);
+            if (alpha < 0.05) continue;
+
+            glm::vec2 uv_min(1.0f), uv_max(0.0f);
+            for (const auto& p : sc.points_uv) {
+                uv_min = glm::min(uv_min, p);
+                uv_max = glm::max(uv_max, p);
+            }
+
+            std::vector<std::size_t> matched;
+            matched.reserve(512);
+            for (std::size_t i = 0; i < pts.size(); ++i) {
+                const glm::dvec3 Xc = cam.world_to_cam(pts[i].position);
+                if (!K.is_in_fov_cam(Xc, ph->width, ph->height, 1.02)) continue;
+                const glm::dvec2 px = K.project_cam(Xc);
+                const glm::vec2 uv(static_cast<float>(px.x * inv_w), static_cast<float>(px.y * inv_h));
+                if (uv.x < uv_min.x || uv.x > uv_max.x || uv.y < uv_min.y || uv.y > uv_max.y) continue;
+                if (point_in_polygon_uv(uv, sc.points_uv)) {
+                    matched.push_back(i);
+                }
+            }
+            if (matched.size() < 8) continue;
+
+            // Compute spatial span of matched points to scale RANSAC tolerance cleanly across objects & buildings
+            glm::dvec3 pmin(1e30), pmax(-1e30);
+            for (std::size_t idx : matched) {
+                pmin = glm::min(pmin, pts[idx].position);
+                pmax = glm::max(pmax, pts[idx].position);
+            }
+            const double span = std::max(0.05, glm::length(pmax - pmin));
+            const double inlier_eps = std::clamp(span * 0.06, 0.012, 0.16);
+
+            glm::dvec3 best_n(0.0, 1.0, 0.0);
+            double best_d = 0.0;
+            std::vector<std::size_t> best_inliers;
+
+            if (sc.kind == StructuralConstraintKind::FlatHorizontalPlane) {
+                // Exact 1D consensus on Y (normal strictly fixed to +Y)
+                best_n = glm::dvec3(0.0, 1.0, 0.0);
+                std::vector<double> ys;
+                ys.reserve(matched.size());
+                for (std::size_t idx : matched) ys.push_back(pts[idx].position.y);
+                std::sort(ys.begin(), ys.end());
+
+                // Sliding window finds the dense horizontal mode (immune to stray foreground/background hits!)
+                std::size_t best_lo = 0, best_hi = 0;
+                const double win = 2.0 * inlier_eps;
+                std::size_t hi = 0;
+                for (std::size_t lo = 0; lo < ys.size(); ++lo) {
+                    while (hi < ys.size() && ys[hi] - ys[lo] <= win) ++hi;
+                    if (hi - lo > best_hi - best_lo) {
+                        best_lo = lo;
+                        best_hi = hi;
+                    }
+                }
+                double y_sum = 0.0;
+                for (std::size_t k = best_lo; k < best_hi; ++k) y_sum += ys[k];
+                const double y0 = (best_hi > best_lo) ? (y_sum / static_cast<double>(best_hi - best_lo)) : ys[ys.size() / 2];
+                best_d = -y0;
+                for (std::size_t idx : matched) {
+                    if (std::abs(pts[idx].position.y - y0) <= inlier_eps * 1.5) {
+                        best_inliers.push_back(idx);
+                    }
+                }
+            } else {
+                // Deterministic RANSAC for FlatVerticalPlane (2D XZ line) or FlatArbitraryPlane / SmoothSurface (3D plane)
+                std::uint32_t rng = 0x517CC1B7u ^ static_cast<std::uint32_t>(matched.size() * 2654435761u);
+                auto next_i = [&](std::size_t lim) -> std::size_t {
+                    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                    return static_cast<std::size_t>(rng) % lim;
+                };
+                const int iters = std::min<int>(240, static_cast<int>(matched.size() * 3));
+                for (int it = 0; it < iters; ++it) {
+                    glm::dvec3 n_cand(0.0);
+                    double d_cand = 0.0;
+                    if (sc.kind == StructuralConstraintKind::FlatVerticalPlane) {
+                        const std::size_t ia = matched[next_i(matched.size())];
+                        const std::size_t ib = matched[next_i(matched.size())];
+                        if (ia == ib) continue;
+                        const glm::dvec2 delta(pts[ib].position.x - pts[ia].position.x,
+                                               pts[ib].position.z - pts[ia].position.z);
+                        const double dl = glm::length(delta);
+                        if (dl < 1e-4) continue;
+                        n_cand = glm::dvec3(-delta.y / dl, 0.0, delta.x / dl);
+                        d_cand = -glm::dot(n_cand, pts[ia].position);
+                    } else {
+                        const std::size_t ia = matched[next_i(matched.size())];
+                        const std::size_t ib = matched[next_i(matched.size())];
+                        const std::size_t ic = matched[next_i(matched.size())];
+                        if (ia == ib || ib == ic || ia == ic) continue;
+                        const glm::dvec3 cr = glm::cross(pts[ib].position - pts[ia].position,
+                                                         pts[ic].position - pts[ia].position);
+                        const double cl = glm::length(cr);
+                        if (cl < 1e-6) continue;
+                        n_cand = cr / cl;
+                        d_cand = -glm::dot(n_cand, pts[ia].position);
+                    }
+
+                    std::vector<std::size_t> cur_inl;
+                    for (std::size_t idx : matched) {
+                        if (std::abs(glm::dot(n_cand, pts[idx].position) + d_cand) <= inlier_eps) {
+                            cur_inl.push_back(idx);
+                        }
+                    }
+                    if (cur_inl.size() > best_inliers.size()) {
+                        best_inliers = std::move(cur_inl);
+                        best_n = n_cand;
+                        best_d = d_cand;
+                    }
+                }
+
+                // Refine fitted plane via PCA on all consensus inliers
+                if (best_inliers.size() >= 6) {
+                    glm::dvec3 mean(0.0);
+                    for (std::size_t idx : best_inliers) mean += pts[idx].position;
+                    mean /= static_cast<double>(best_inliers.size());
+
+                    if (sc.kind == StructuralConstraintKind::FlatVerticalPlane) {
+                        double cxx = 0.0, cxz = 0.0, czz = 0.0;
+                        for (std::size_t idx : best_inliers) {
+                            const double dx = pts[idx].position.x - mean.x;
+                            const double dz = pts[idx].position.z - mean.z;
+                            cxx += dx * dx;
+                            cxz += dx * dz;
+                            czz += dz * dz;
+                        }
+                        // Smallest eigenvector of 2x2 symmetric matrix [[cxx, cxz], [cxz, czz]]
+                        const double diff = cxx - czz;
+                        const double theta = 0.5 * std::atan2(2.0 * cxz, diff);
+                        const glm::dvec3 e1(std::cos(theta), 0.0, std::sin(theta));
+                        const glm::dvec3 e2(-std::sin(theta), 0.0, std::cos(theta));
+                        const double v1 = e1.x * e1.x * cxx + 2.0 * e1.x * e1.z * cxz + e1.z * e1.z * czz;
+                        const double v2 = e2.x * e2.x * cxx + 2.0 * e2.x * e2.z * cxz + e2.z * e2.z * czz;
+                        best_n = (v1 <= v2) ? e1 : e2;
+                    } else {
+                        double cov[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        for (std::size_t idx : best_inliers) {
+                            const glm::dvec3 d = pts[idx].position - mean;
+                            cov[0] += d.x * d.x;
+                            cov[1] += d.x * d.y;
+                            cov[2] += d.x * d.z;
+                            cov[3] += d.y * d.y;
+                            cov[4] += d.y * d.z;
+                            cov[5] += d.z * d.z;
+                        }
+                        best_n = glm::dvec3(smallest_eigenvector_sym3(cov));
+                    }
+                    const double nl = glm::length(best_n);
+                    if (nl > 1e-6) best_n /= nl;
+                    best_d = -glm::dot(best_n, mean);
+                }
+            }
+
+            if (best_inliers.size() < 6) continue;
+
+            // Orient plane normal toward the observing camera so TSDF sign is strictly outward
+            glm::dvec3 inl_centroid(0.0);
+            for (std::size_t idx : best_inliers) inl_centroid += pts[idx].position;
+            inl_centroid /= static_cast<double>(best_inliers.size());
+            if (glm::dot(best_n, cam_pos - inl_centroid) < 0.0) {
+                best_n = -best_n;
+                best_d = -best_d;
+            }
+
+            const double proj_band = is_smooth ? (inlier_eps * 1.6) : (inlier_eps * 2.2);
+            const double blend = is_smooth ? (0.65 * alpha) : alpha;
+            std::size_t snapped_cnt = 0;
+            for (std::size_t idx : matched) {
+                auto& pt = pts[idx];
+                const double sd = glm::dot(best_n, pt.position) + best_d;
+                if (std::abs(sd) > proj_band) continue;
+                if (pt.has_normal && glm::dot(glm::dvec3(pt.normal), best_n) < -0.25) continue;
+
+                pt.position -= blend * sd * best_n;
+                if (pt.has_normal) {
+                    const glm::vec3 mn = glm::mix(pt.normal, glm::vec3(best_n), static_cast<float>(blend));
+                    const float ml = glm::length(mn);
+                    pt.normal = (ml > 1e-5f) ? (mn / ml) : glm::vec3(best_n);
+                } else {
+                    pt.normal = glm::vec3(best_n);
+                    pt.has_normal = true;
+                }
+                pt.confidence = std::max(pt.confidence, 1.45f);
+                if (sc.kind == StructuralConstraintKind::FlatHorizontalPlane &&
+                    pt.semantic_class == SemanticClass::Static) {
+                    pt.semantic_class = SemanticClass::Ground;
+                }
+                ++snapped_cnt;
+            }
+
+            if (snapped_cnt > 0) {
+                total_flattened += snapped_cnt;
+                logs.push_back("Plano guiado (" + std::string(to_string(sc.kind)) + " en " + ph->name +
+                               "): " + std::to_string(snapped_cnt) + " pts proyectados sin rugosidad.");
+            }
+        }
+    }
+    return total_flattened;
+}
+
 } // namespace
 
 MeshReconstructResult MeshReconstructor::reconstruct_from_points(
@@ -1464,7 +1748,12 @@ MeshReconstructResult MeshReconstructor::reconstruct_group_mesh(
     if (valid_islands.size() == 1) {
         const std::string& iid = valid_islands[0];
         const auto& cams = cams_by_island.count(iid) ? cams_by_island[iid] : all_cams;
+        std::vector<std::string> plane_logs;
+        if (opts.apply_structural_flat_planes) {
+            apply_structural_flat_plane_constraints(project, *grp, pts_by_island[iid], plane_logs);
+        }
         out = reconstruct_from_points(pts_by_island[iid], cams, opts, cancel_flag, progress);
+        out.logs.insert(out.logs.begin(), plane_logs.begin(), plane_logs.end());
         out.group_id = grp->id;
         out.model.id = "mesh-reconstructed-" + grp->id;
         out.model.name = "Malla 3D — " + grp->name;
@@ -1484,7 +1773,10 @@ MeshReconstructResult MeshReconstructor::reconstruct_group_mesh(
             return out;
         }
         const std::string& iid = valid_islands[idx];
-        const auto& ipts = pts_by_island[iid];
+        auto& ipts = pts_by_island[iid];
+        if (opts.apply_structural_flat_planes) {
+            apply_structural_flat_plane_constraints(project, *grp, ipts, out.logs);
+        }
         const auto& icams = cams_by_island.count(iid) ? cams_by_island[iid] : all_cams;
 
         // Scale grid resolution gently for tiny secondary islands so small islands stay crisp & fast
@@ -1550,6 +1842,219 @@ MeshReconstructResult MeshReconstructor::reconstruct_group_mesh(
     out.logs.push_back(out.summary);
     report_prog(progress, 1.0f, "Malla 3D completada", out.summary);
     return out;
+}
+
+MeshReconstructResult MeshReconstructor::extract_instance_submesh(
+    const Project& project,
+    std::string_view group_id,
+    std::string_view instance_id,
+    const MeshReconstructOptions& opts,
+    const std::atomic<bool>* cancel_flag,
+    const SfmProgressCallback& progress) {
+    MeshReconstructResult out;
+    out.group_id = std::string(group_id);
+
+    if (instance_id.empty()) {
+        out.error = "Especifica un #InstanceId válido para extraer su sub-malla.";
+        return out;
+    }
+    const Group* grp = project.find_group(group_id);
+    if (!grp || grp->kind != GroupKind::Atomic) {
+        out.error = "Selecciona un grupo atómico válido para extraer una sub-malla #ID.";
+        return out;
+    }
+
+    std::unordered_set<std::string> hidden_islands;
+    for (const auto& isl : grp->environment.islands) {
+        if (!isl.visible) hidden_islands.insert(isl.id);
+    }
+
+    // Precompute calibrated photos that have 2D panoptic masks or regions referencing instance_id
+    struct InstCam {
+        const Photo* ph = nullptr;
+        Extrinsics cam;
+        IntrinsicsMatrix K;
+        std::vector<const SemanticRegion*> inst_regions;
+        bool has_bitmap_inst = false;
+    };
+    std::vector<InstCam> inst_cams;
+    std::vector<glm::dvec3> all_cams;
+    for (const auto& pid : grp->photo_ids) {
+        const Photo* ph = project.find_photo(pid);
+        if (!ph || !ph->computed_pose.has_value()) continue;
+        all_cams.push_back(ph->computed_pose->position);
+        if (ph->width <= 0 || ph->height <= 0) continue;
+
+        InstCam ic;
+        ic.ph = ph;
+        ic.cam = pose_to_extrinsics(*ph->computed_pose);
+        ic.K = resolve_photo_K(project, *ph);
+        for (const auto& reg : ph->regions) {
+            if (reg.instance_id == instance_id && reg.polygon_uv.size() >= 3) {
+                ic.inst_regions.push_back(&reg);
+            }
+        }
+        if (!ph->bitmap_mask.empty()) {
+            for (const auto& pal : ph->bitmap_mask.instance_palette()) {
+                if (pal == instance_id) {
+                    ic.has_bitmap_inst = true;
+                    break;
+                }
+            }
+        }
+        if (ic.has_bitmap_inst || !ic.inst_regions.empty()) {
+            inst_cams.push_back(std::move(ic));
+        }
+    }
+
+    std::vector<EnvironmentPoint> selected_pts;
+    selected_pts.reserve(grp->environment.points.size() / 4 + 64);
+    for (const auto& pt : grp->environment.points) {
+        if (!pt.island_id.empty() && hidden_islands.count(pt.island_id)) continue;
+        if (pt.instance_id == instance_id) {
+            selected_pts.push_back(pt);
+            continue;
+        }
+        if (inst_cams.empty()) continue;
+
+        int hits = 0;
+        int vis = 0;
+        for (const auto& ic : inst_cams) {
+            const glm::dvec3 Xc = ic.cam.world_to_cam(pt.position);
+            if (!ic.K.is_in_fov_cam(Xc, ic.ph->width, ic.ph->height, 1.0)) continue;
+            const glm::dvec2 px = ic.K.project_cam(Xc);
+            const float u = static_cast<float>(px.x / static_cast<double>(ic.ph->width));
+            const float v = static_cast<float>(px.y / static_cast<double>(ic.ph->height));
+            if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) continue;
+            ++vis;
+
+            bool inside = false;
+            if (ic.has_bitmap_inst && ic.ph->bitmap_mask.instance_id_at_uv(u, v) == instance_id) {
+                inside = true;
+            }
+            if (!inside) {
+                for (const SemanticRegion* reg : ic.inst_regions) {
+                    if (point_in_polygon_uv(glm::vec2(u, v), reg->polygon_uv)) {
+                        inside = true;
+                        break;
+                    }
+                }
+            }
+            if (inside) ++hits;
+        }
+        if (hits >= 1 && (hits >= 2 || hits * 2 >= vis)) {
+            EnvironmentPoint copy = pt;
+            copy.instance_id = std::string(instance_id);
+            copy.semantic_class = SemanticClass::Identified;
+            selected_pts.push_back(std::move(copy));
+        }
+    }
+
+    if (selected_pts.size() < 16) {
+        out.error = "No hay suficientes puntos 3D (< 16) para el objeto #" + std::string(instance_id) +
+                    ". Pinta su máscara con ese #ID en Capas 2D o reconstruye primero.";
+        return out;
+    }
+
+    MeshReconstructOptions sub_opts = opts;
+    sub_opts.grid_resolution = std::clamp(opts.grid_resolution, 48, 160);
+    sub_opts.flatten_ground_planes = false;
+    out = reconstruct_from_points(selected_pts, all_cams, sub_opts, cancel_flag, progress);
+    if (!out.success) return out;
+
+    const InstanceDefinition* def = project.find_instance(instance_id);
+    out.group_id = grp->id;
+    out.model.id = "submesh-" + std::string(instance_id);
+    out.model.name = "Sub-Malla #" + std::string(instance_id) +
+                     (def && !def->label.empty() ? (" (" + def->label + ")") : "");
+    out.model.layer = ModelLayer::InstanceSubmesh;
+    out.model.instance_id = std::string(instance_id);
+
+    char sbuf[256];
+    std::snprintf(sbuf, sizeof(sbuf),
+                  "Sub-malla #%s lista: %zu vértices, %zu triángulos (%zu pts) en %.1fs.",
+                  std::string(instance_id).c_str(), out.vertex_count, out.triangle_count,
+                  out.input_points_used, out.elapsed_seconds);
+    out.summary = sbuf;
+    out.logs.push_back(out.summary);
+    return out;
+}
+
+CropBoxResult crop_mesh_and_points_to_aabb(MeshPreview* mesh,
+                                           std::vector<EnvironmentPoint>* points,
+                                           const glm::vec3& raw_min,
+                                           const glm::vec3& raw_max) {
+    CropBoxResult res;
+    const glm::vec3 bmin = glm::min(raw_min, raw_max);
+    const glm::vec3 bmax = glm::max(raw_min, raw_max);
+
+    auto inside_box = [&](const glm::vec3& p) noexcept -> bool {
+        return p.x >= bmin.x && p.x <= bmax.x &&
+               p.y >= bmin.y && p.y <= bmax.y &&
+               p.z >= bmin.z && p.z <= bmax.z;
+    };
+
+    if (points != nullptr) {
+        std::vector<EnvironmentPoint> kept;
+        kept.reserve(points->size());
+        for (const auto& pt : *points) {
+            if (inside_box(glm::vec3(pt.position))) {
+                kept.push_back(pt);
+            }
+        }
+        res.kept_points = kept.size();
+        *points = std::move(kept);
+    }
+
+    if (mesh != nullptr && !mesh->vertices.empty() && mesh->indices.size() >= 3) {
+        const std::size_t nv = mesh->vertices.size();
+        const std::size_t nf = mesh->indices.size() / 3;
+        const bool has_norm = (mesh->normals.size() == nv);
+        const bool has_col = (mesh->colors.size() == nv);
+        const bool has_uv = (mesh->uvs.size() == nv);
+
+        constexpr std::uint32_t kUnused = 0xFFFFFFFFu;
+        std::vector<std::uint32_t> remap(nv, kUnused);
+        MeshPreview cropped;
+        cropped.texture_path = mesh->texture_path;
+        cropped.vertices.reserve(nv);
+        if (has_norm) cropped.normals.reserve(nv);
+        if (has_col) cropped.colors.reserve(nv);
+        if (has_uv) cropped.uvs.reserve(nv);
+        cropped.indices.reserve(mesh->indices.size());
+
+        auto map_v = [&](std::uint32_t old_v) -> std::uint32_t {
+            if (remap[old_v] == kUnused) {
+                remap[old_v] = static_cast<std::uint32_t>(cropped.vertices.size());
+                cropped.vertices.push_back(mesh->vertices[old_v]);
+                if (has_norm) cropped.normals.push_back(mesh->normals[old_v]);
+                if (has_col) cropped.colors.push_back(mesh->colors[old_v]);
+                if (has_uv) cropped.uvs.push_back(mesh->uvs[old_v]);
+            }
+            return remap[old_v];
+        };
+
+        for (std::size_t f = 0; f < nf; ++f) {
+            const std::uint32_t a = mesh->indices[f * 3 + 0];
+            const std::uint32_t b = mesh->indices[f * 3 + 1];
+            const std::uint32_t c = mesh->indices[f * 3 + 2];
+            if (a >= nv || b >= nv || c >= nv) continue;
+            const glm::vec3& pa = mesh->vertices[a];
+            const glm::vec3& pb = mesh->vertices[b];
+            const glm::vec3& pc = mesh->vertices[c];
+            const int in_cnt = (inside_box(pa) ? 1 : 0) + (inside_box(pb) ? 1 : 0) + (inside_box(pc) ? 1 : 0);
+            const glm::vec3 cent = (pa + pb + pc) * (1.0f / 3.0f);
+            if (in_cnt >= 2 || inside_box(cent)) {
+                cropped.indices.push_back(map_v(a));
+                cropped.indices.push_back(map_v(b));
+                cropped.indices.push_back(map_v(c));
+            }
+        }
+        res.kept_vertices = cropped.vertices.size();
+        res.kept_triangles = cropped.indices.size() / 3;
+        *mesh = std::move(cropped);
+    }
+    return res;
 }
 
 void apply_mesh_result_to_project(Project& project,
@@ -1859,6 +2364,279 @@ bool export_mesh_obj(const MeshPreview& mesh,
     ofs.flush();
     if (!ofs.good()) {
         if (error_out) *error_out = "Error de escritura al guardar la malla OBJ.";
+        return false;
+    }
+    return true;
+}
+
+bool export_mesh_glb(const MeshPreview& mesh,
+                     const std::filesystem::path& out_path,
+                     std::string* error_out,
+                     const std::filesystem::path& texture_search_root) {
+    const std::size_t nv = mesh.vertices.size();
+    const std::size_t ni = (mesh.indices.size() / 3) * 3;
+    if (nv == 0 || ni == 0) {
+        if (error_out) *error_out = "La malla 3D está vacía.";
+        return false;
+    }
+
+    // Prepare sanitized normals (unit-length, required for clean glTF PBR shading)
+    std::vector<glm::vec3> normals;
+    if (mesh.normals.size() == nv) {
+        normals = mesh.normals;
+        for (auto& n : normals) {
+            const float l = glm::length(n);
+            if (!std::isfinite(l) || l < 1e-6f) n = glm::vec3(0.0f, 1.0f, 0.0f);
+            else n /= l;
+        }
+    } else {
+        MeshPreview tmp;
+        tmp.vertices = mesh.vertices;
+        tmp.indices.assign(mesh.indices.begin(), mesh.indices.begin() + static_cast<std::ptrdiff_t>(ni));
+        recompute_vertex_normals(tmp);
+        normals = std::move(tmp.normals);
+    }
+
+    // Compute exact POSITION min/max (mandatory in glTF 2.0 specification)
+    glm::vec3 pos_min(1e30f), pos_max(-1e30f);
+    std::vector<glm::vec3> positions(nv);
+    for (std::size_t i = 0; i < nv; ++i) {
+        glm::vec3 p = mesh.vertices[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) p = glm::vec3(0.0f);
+        positions[i] = p;
+        pos_min = glm::min(pos_min, p);
+        pos_max = glm::max(pos_max, p);
+    }
+
+    const bool has_uvs = (mesh.uvs.size() == nv && !mesh.uvs.empty());
+    std::vector<std::uint8_t> tex_bytes;
+    std::string tex_mime = "image/png";
+    if (has_uvs && !mesh.texture_path.empty()) {
+        std::filesystem::path src_tex = path_from_utf8(mesh.texture_path);
+        std::error_code ec;
+        if (src_tex.is_relative() && !std::filesystem::exists(src_tex, ec)) {
+            ec.clear();
+            if (!texture_search_root.empty() && std::filesystem::exists(texture_search_root / src_tex, ec) && !ec) {
+                src_tex = texture_search_root / src_tex;
+            } else {
+                ec.clear();
+                if (out_path.has_parent_path() && std::filesystem::exists(out_path.parent_path() / src_tex, ec) && !ec) {
+                    src_tex = out_path.parent_path() / src_tex;
+                }
+            }
+        }
+        ec.clear();
+        if (std::filesystem::exists(src_tex, ec) && !ec) {
+            std::ifstream tifs(src_tex, std::ios::in | std::ios::binary | std::ios::ate);
+            if (tifs) {
+                const std::streamsize sz = tifs.tellg();
+                if (sz > 8 && sz < 256LL * 1024 * 1024) {
+                    tex_bytes.resize(static_cast<std::size_t>(sz));
+                    tifs.seekg(0, std::ios::beg);
+                    tifs.read(reinterpret_cast<char*>(tex_bytes.data()), sz);
+                    if (!tifs.good()) {
+                        tex_bytes.clear();
+                    } else if (tex_bytes.size() >= 3 && tex_bytes[0] == 0xFF && tex_bytes[1] == 0xD8 && tex_bytes[2] == 0xFF) {
+                        tex_mime = "image/jpeg";
+                    }
+                }
+            }
+        }
+    }
+
+    const bool embed_texture = has_uvs && !tex_bytes.empty();
+    // Only emit COLOR_0 when untextured; in glTF 2.0 COLOR_0 multiplies baseColorTexture!
+    const bool emit_colors = !embed_texture && (mesh.colors.size() == nv);
+
+    // Pack binary buffer with strict 4-byte alignment per bufferView
+    std::vector<std::uint8_t> bin;
+    bin.reserve(nv * (has_uvs ? 32u : 36u) + ni * 4u + tex_bytes.size() + 128u);
+
+    auto append_aligned = [&](const void* data, std::size_t byte_len, std::size_t& out_offset) {
+        while ((bin.size() & 3u) != 0u) bin.push_back(0u);
+        out_offset = bin.size();
+        const auto* bytes = static_cast<const std::uint8_t*>(data);
+        bin.insert(bin.end(), bytes, bytes + byte_len);
+    };
+
+    struct BvDesc { std::size_t offset = 0; std::size_t length = 0; int target = 0; };
+    struct AccDesc {
+        int bv = 0;
+        int component_type = 5126;
+        std::size_t count = 0;
+        const char* type = "VEC3";
+        bool has_minmax = false;
+        glm::vec3 minv{0.0f};
+        glm::vec3 maxv{0.0f};
+    };
+    std::vector<BvDesc> bvs;
+    std::vector<AccDesc> accs;
+
+    // 0: POSITION
+    {
+        std::size_t off = 0;
+        const std::size_t len = nv * 3u * sizeof(float);
+        append_aligned(positions.data(), len, off);
+        const int bv_i = static_cast<int>(bvs.size());
+        bvs.push_back({off, len, 34962});
+        accs.push_back({bv_i, 5126, nv, "VEC3", true, pos_min, pos_max});
+    }
+    const int pos_acc = 0;
+
+    // 1: NORMAL
+    {
+        std::size_t off = 0;
+        const std::size_t len = nv * 3u * sizeof(float);
+        append_aligned(normals.data(), len, off);
+        const int bv_i = static_cast<int>(bvs.size());
+        bvs.push_back({off, len, 34962});
+        accs.push_back({bv_i, 5126, nv, "VEC3", false, {}, {}});
+    }
+    const int norm_acc = 1;
+
+    int uv_acc = -1;
+    if (has_uvs) {
+        std::size_t off = 0;
+        const std::size_t len = nv * 2u * sizeof(float);
+        // glTF 2.0 UV origin is top-left (0,0), matching Observe PNG atlas directly with zero V-flip!
+        append_aligned(mesh.uvs.data(), len, off);
+        const int bv_i = static_cast<int>(bvs.size());
+        bvs.push_back({off, len, 34962});
+        uv_acc = static_cast<int>(accs.size());
+        accs.push_back({bv_i, 5126, nv, "VEC2", false, {}, {}});
+    }
+
+    int col_acc = -1;
+    if (emit_colors) {
+        std::vector<glm::vec3> cols(nv);
+        for (std::size_t i = 0; i < nv; ++i) {
+            cols[i] = glm::clamp(mesh.colors[i], glm::vec3(0.0f), glm::vec3(1.0f));
+        }
+        std::size_t off = 0;
+        const std::size_t len = nv * 3u * sizeof(float);
+        append_aligned(cols.data(), len, off);
+        const int bv_i = static_cast<int>(bvs.size());
+        bvs.push_back({off, len, 34962});
+        col_acc = static_cast<int>(accs.size());
+        accs.push_back({bv_i, 5126, nv, "VEC3", false, {}, {}});
+    }
+
+    // INDICES (UNSIGNED_INT 5125)
+    int idx_acc = -1;
+    {
+        std::size_t off = 0;
+        const std::size_t len = ni * sizeof(std::uint32_t);
+        append_aligned(mesh.indices.data(), len, off);
+        const int bv_i = static_cast<int>(bvs.size());
+        bvs.push_back({off, len, 34963});
+        idx_acc = static_cast<int>(accs.size());
+        accs.push_back({bv_i, 5125, ni, "SCALAR", false, {}, {}});
+    }
+
+    int img_bv = -1;
+    if (embed_texture) {
+        std::size_t off = 0;
+        append_aligned(tex_bytes.data(), tex_bytes.size(), off);
+        img_bv = static_cast<int>(bvs.size());
+        bvs.push_back({off, tex_bytes.size(), 0});
+    }
+
+    while ((bin.size() & 3u) != 0u) bin.push_back(0u);
+
+    // Build compact glTF 2.0 JSON chunk
+    std::string j;
+    j.reserve(2048);
+    char num[256];
+    j += "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Observe Photogrammetry 1.0\"},";
+    j += "\"scene\":0,\"scenes\":[{\"name\":\"ObserveScene\",\"nodes\":[0]}],";
+    j += "\"nodes\":[{\"name\":\"ObserveMesh\",\"mesh\":0}],";
+    j += "\"meshes\":[{\"name\":\"ObserveMesh\",\"primitives\":[{\"attributes\":{";
+    j += "\"POSITION\":" + std::to_string(pos_acc) + ",\"NORMAL\":" + std::to_string(norm_acc);
+    if (uv_acc >= 0) j += ",\"TEXCOORD_0\":" + std::to_string(uv_acc);
+    if (col_acc >= 0) j += ",\"COLOR_0\":" + std::to_string(col_acc);
+    j += "},\"indices\":" + std::to_string(idx_acc) + ",\"material\":0,\"mode\":4}]}],";
+
+    if (embed_texture) {
+        j += "\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":33071,\"wrapT\":33071}],";
+        j += "\"images\":[{\"bufferView\":" + std::to_string(img_bv) + ",\"mimeType\":\"" + tex_mime + "\"}],";
+        j += "\"textures\":[{\"sampler\":0,\"source\":0}],";
+        j += "\"materials\":[{\"name\":\"ObservePhotogrammetryMat\",\"doubleSided\":true,";
+        j += "\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.0,\"roughnessFactor\":0.9}}],";
+    } else {
+        j += "\"materials\":[{\"name\":\"ObserveVertexColorMat\",\"doubleSided\":true,";
+        j += "\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,1.0,1.0,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.9}}],";
+    }
+
+    j += "\"accessors\":[";
+    for (std::size_t i = 0; i < accs.size(); ++i) {
+        if (i > 0) j += ",";
+        const auto& a = accs[i];
+        j += "{\"bufferView\":" + std::to_string(a.bv) +
+             ",\"componentType\":" + std::to_string(a.component_type) +
+             ",\"count\":" + std::to_string(a.count) +
+             ",\"type\":\"" + std::string(a.type) + "\"";
+        if (a.has_minmax) {
+            std::snprintf(num, sizeof(num),
+                          ",\"min\":[%.6f,%.6f,%.6f],\"max\":[%.6f,%.6f,%.6f]",
+                          a.minv.x, a.minv.y, a.minv.z, a.maxv.x, a.maxv.y, a.maxv.z);
+            j += num;
+        }
+        j += "}";
+    }
+    j += "],\"bufferViews\":[";
+    for (std::size_t i = 0; i < bvs.size(); ++i) {
+        if (i > 0) j += ",";
+        const auto& b = bvs[i];
+        j += "{\"buffer\":0,\"byteOffset\":" + std::to_string(b.offset) +
+             ",\"byteLength\":" + std::to_string(b.length);
+        if (b.target != 0) j += ",\"target\":" + std::to_string(b.target);
+        j += "}";
+    }
+    j += "],\"buffers\":[{\"byteLength\":" + std::to_string(bin.size()) + "}]}";
+
+    // Pad JSON chunk to 4-byte boundary with spaces (0x20) per glTF 2.0 spec
+    while ((j.size() & 3u) != 0u) j.push_back(' ');
+
+    const std::uint32_t json_len = static_cast<std::uint32_t>(j.size());
+    const std::uint32_t bin_len = static_cast<std::uint32_t>(bin.size());
+    const std::uint64_t total_len64 = 12ULL + 8ULL + json_len + 8ULL + bin_len;
+    if (total_len64 > 0xFFFFFFFFULL) {
+        if (error_out) *error_out = "La malla excede el tamaño máximo de 4 GB del formato GLB.";
+        return false;
+    }
+
+    std::error_code ec;
+    if (out_path.has_parent_path()) {
+        std::filesystem::create_directories(out_path.parent_path(), ec);
+    }
+    std::ofstream ofs(out_path, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (error_out) *error_out = "No se pudo abrir el archivo GLB para escritura.";
+        return false;
+    }
+
+    auto write_u32 = [&](std::uint32_t v) {
+        ofs.write(reinterpret_cast<const char*>(&v), 4);
+    };
+
+    // 12-byte GLB header
+    write_u32(0x46546C67u); // "glTF"
+    write_u32(2u);          // version 2
+    write_u32(static_cast<std::uint32_t>(total_len64));
+
+    // Chunk 0: JSON
+    write_u32(json_len);
+    write_u32(0x4E4F534Au); // "JSON"
+    ofs.write(j.data(), static_cast<std::streamsize>(j.size()));
+
+    // Chunk 1: BIN
+    write_u32(bin_len);
+    write_u32(0x004E4942u); // "BIN\0"
+    ofs.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+
+    ofs.flush();
+    if (!ofs.good()) {
+        if (error_out) *error_out = "Error de escritura al guardar la malla GLB.";
         return false;
     }
     return true;

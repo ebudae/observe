@@ -77,6 +77,12 @@ struct LayoutMetrics {
     float splitter_thickness = 4.0f;
 };
 
+struct ProjectUndoSnapshot {
+    Project project;
+    std::size_t active_group_idx = 0;
+    std::string label;
+};
+
 struct AppState {
     Project project;
     std::filesystem::path current_project_path;
@@ -119,6 +125,17 @@ struct AppState {
     int mesh_taubin_iterations = 8;
     bool mesh_clean_normals_and_shards = true;
     int texture_atlas_preset = 1; // 0 = 1024px, 1 = 2048px, 2 = 4096px
+    bool texture_equalize_exposure = true;
+
+    // Interactive 3D Crop Box & #InstanceId Sub-Mesh extraction (v1.0)
+    bool crop_box_enabled = false;
+    float crop_min[3] = {-3.0f, -1.0f, -3.0f};
+    float crop_max[3] = {3.0f, 4.0f, 3.0f};
+    int selected_extract_instance_idx = 0;
+
+    // Project-level Undo / Redo stack (v1.0)
+    std::vector<ProjectUndoSnapshot> undo_stack;
+    std::vector<ProjectUndoSnapshot> redo_stack;
 
     // Island ICP controls (Inspector -> Islas)
     bool icp_use_current_pos = false;
@@ -151,6 +168,10 @@ struct AppState {
 
     bool open_new_group_modal = false;
     char new_group_name[128] = "Grupo Nuevo";
+
+    bool open_merge_groups_modal = false;
+    char merge_group_name[128] = "Escena Fusionada";
+    std::vector<bool> merge_group_picks;
 
     bool open_new_guide_modal = false;
     bool open_confirm_exit_modal = false;
@@ -344,24 +365,127 @@ Group* resolve_editable_atomic_group(AppState& state) {
     return nullptr;
 }
 
+// Fast, zero-allocation O(N) structural project hash (v1.0):
+// Ignores transient background sharpness_score, root_directory, dirty flags and unedited lazy bitmap_masks.
 std::uint64_t compute_project_state_hash(const Project& project) {
-    const std::string json = serialize_project_to_json(project);
-    // 64-bit FNV-1a over serialized JSON ignoring transient background-computed "sharpness_score" lines
     std::uint64_t h = 14695981039346656037ULL;
-    std::size_t pos = 0;
-    while (pos < json.size()) {
-        std::size_t end = json.find('\n', pos);
-        if (end == std::string::npos) end = json.size();
-        const std::string_view line(json.data() + pos, end - pos);
-        if (line.find("\"sharpness_score\"") == std::string_view::npos) {
-            for (unsigned char c : line) {
-                h ^= static_cast<std::uint64_t>(c);
-                h *= 1099511628211ULL;
-            }
-            h ^= static_cast<std::uint64_t>('\n');
+    auto mix_u64 = [&](std::uint64_t v) noexcept {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    auto mix_str = [&](std::string_view s) noexcept {
+        mix_u64(static_cast<std::uint64_t>(s.size()));
+        for (unsigned char c : s) {
+            h ^= static_cast<std::uint64_t>(c);
             h *= 1099511628211ULL;
         }
-        pos = (end < json.size()) ? (end + 1) : json.size();
+    };
+    auto mix_dbl = [&](double d) noexcept {
+        const double q = std::isfinite(d) ? std::round(d * 1e5) : 0.0;
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &q, sizeof(bits));
+        mix_u64(bits);
+    };
+    auto mix_pose = [&](const std::optional<CameraPose>& p) noexcept {
+        mix_u64(p.has_value() ? 1ULL : 0ULL);
+        if (!p) return;
+        mix_dbl(p->position.x); mix_dbl(p->position.y); mix_dbl(p->position.z);
+        mix_dbl(p->orientation.w); mix_dbl(p->orientation.x); mix_dbl(p->orientation.y); mix_dbl(p->orientation.z);
+        mix_u64(static_cast<std::uint64_t>(p->provenance));
+        mix_dbl(p->confidence);
+        mix_dbl(p->position_sigma_m);
+    };
+
+    mix_str(project.id);
+    mix_str(project.name);
+    mix_u64(static_cast<std::uint64_t>(project.default_unassigned_class));
+
+    for (std::size_t i = 0; i < kSemanticClassCount; ++i) {
+        const auto& pol = project.policy_matrix.policy_for(static_cast<SemanticClass>(i));
+        mix_u64((pol.include_in_mesh ? 1ULL : 0ULL) | (pol.include_in_texture ? 2ULL : 0ULL) |
+                (pol.separate_mesh_layer ? 4ULL : 0ULL) | (pol.requires_prior_gating ? 8ULL : 0ULL) |
+                (pol.compensate_reflections ? 16ULL : 0ULL));
+        mix_dbl(pol.sfm_weight);
+    }
+
+    mix_u64(project.camera_profiles.size());
+    for (const auto& cp : project.camera_profiles) {
+        mix_str(cp.id); mix_str(cp.make_model);
+        mix_dbl(cp.intrinsics.focal_length_px); mix_dbl(cp.intrinsics.k1); mix_dbl(cp.intrinsics.k2);
+    }
+
+    mix_u64(project.instances.size());
+    for (const auto& inst : project.instances) {
+        mix_str(inst.id); mix_str(inst.label);
+        mix_u64(static_cast<std::uint64_t>(inst.semantic_class));
+    }
+
+    mix_u64(project.photos.size());
+    for (const auto& ph : project.photos) {
+        mix_str(ph.id); mix_str(ph.name); mix_str(ph.file_path);
+        mix_str(ph.camera_profile_id);
+        mix_u64((ph.excluded_blurry ? 1ULL : 0ULL) | (ph.integrated_in_model ? 2ULL : 0ULL) |
+                (static_cast<std::uint64_t>(ph.additive_mode) << 2) |
+                (static_cast<std::uint64_t>(ph.mask_review_state) << 4) |
+                (static_cast<std::uint64_t>(ph.mask_class_bitmask) << 8));
+        mix_str(ph.class_mask_file_path);
+        mix_pose(ph.prior_pose);
+        mix_pose(ph.computed_pose);
+        mix_u64(ph.regions.size());
+        for (const auto& r : ph.regions) {
+            mix_str(r.id); mix_str(r.instance_id);
+            mix_u64(static_cast<std::uint64_t>(r.semantic_class));
+            mix_u64(r.polygon_uv.size());
+        }
+        mix_u64(ph.structural_constraints.size());
+        for (const auto& sc : ph.structural_constraints) {
+            mix_str(sc.id); mix_u64(static_cast<std::uint64_t>(sc.kind));
+            mix_dbl(sc.known_length_m);
+            mix_u64(sc.enforce_zero_roughness ? 1ULL : 0ULL);
+            mix_u64(sc.points_uv.size());
+        }
+    }
+
+    mix_u64(project.groups.size());
+    for (const auto& g : project.groups) {
+        mix_str(g.id); mix_str(g.name);
+        mix_u64(static_cast<std::uint64_t>(g.kind) | (g.visible ? 4ULL : 0ULL));
+        mix_u64(g.photo_ids.size());
+        mix_u64(g.environment.points.size());
+        if (!g.environment.points.empty()) {
+            const auto& p0 = g.environment.points.front().position;
+            const auto& p1 = g.environment.points.back().position;
+            mix_dbl(p0.x); mix_dbl(p0.y); mix_dbl(p0.z);
+            mix_dbl(p1.x); mix_dbl(p1.y); mix_dbl(p1.z);
+        }
+        mix_u64(g.environment.islands.size());
+        for (const auto& isl : g.environment.islands) {
+            mix_str(isl.id); mix_u64(isl.photo_ids.size()); mix_u64(isl.visible ? 1ULL : 0ULL);
+            mix_dbl(isl.bbox_min.x); mix_dbl(isl.bbox_max.z);
+        }
+        mix_u64(g.environment.guide_objects.size());
+        for (const auto& gd : g.environment.guide_objects) {
+            mix_str(gd.id); mix_str(gd.name); mix_str(gd.instance_id);
+            mix_u64(static_cast<std::uint64_t>(gd.shape) | (gd.visible ? 8ULL : 0ULL) | (gd.exact_metric_scale ? 16ULL : 0ULL));
+            mix_dbl(gd.transform.position.x); mix_dbl(gd.transform.position.y); mix_dbl(gd.transform.position.z);
+            mix_dbl(gd.transform.scale.x); mix_dbl(gd.transform.scale.y); mix_dbl(gd.transform.scale.z);
+            mix_dbl(gd.transform.rotation.w); mix_dbl(gd.transform.rotation.y);
+        }
+        mix_u64(g.models.size());
+        for (const auto& m : g.models) {
+            mix_str(m.id); mix_str(m.name); mix_str(m.instance_id);
+            mix_str(m.preview.texture_path);
+            mix_u64(m.preview.vertices.size());
+            mix_u64(m.preview.indices.size());
+            mix_u64(m.preview.uvs.size());
+        }
+        mix_u64(g.merged_children.size());
+        for (const auto& ch : g.merged_children) {
+            mix_str(ch.child_group_id);
+            mix_dbl(ch.transform.position.x); mix_dbl(ch.transform.position.y); mix_dbl(ch.transform.position.z);
+            mix_dbl(ch.transform.rotation.w); mix_dbl(ch.transform.rotation.y);
+            mix_dbl(ch.transform.scale.x);
+        }
     }
     return h;
 }
@@ -376,6 +500,119 @@ bool has_unsaved_changes(const AppState& state) {
 
 void mark_project_saved_baseline(AppState& state) {
     state.saved_state_hash = compute_project_state_hash(state.project);
+}
+
+void push_project_undo(AppState& state, std::string label) {
+    ProjectUndoSnapshot snap;
+    snap.project = state.project;
+    // Strip heavy lazy bitmap_mask buffers from project-level undo (Capas 2D has its own 25-step undo!)
+    for (auto& ph : snap.project.photos) {
+        if (!ph.mask_dirty) ph.bitmap_mask = SemanticBitmapMask{};
+    }
+    snap.active_group_idx = state.active_group_idx;
+    snap.label = std::move(label);
+    state.undo_stack.push_back(std::move(snap));
+    if (state.undo_stack.size() > 8) {
+        state.undo_stack.erase(state.undo_stack.begin());
+    }
+    state.redo_stack.clear();
+}
+
+bool action_undo_project(AppState& state) {
+    if (state.undo_stack.empty() || state.sfm_runner.is_running()) return false;
+    ProjectUndoSnapshot cur;
+    cur.project = state.project;
+    cur.active_group_idx = state.active_group_idx;
+    cur.label = state.undo_stack.back().label;
+    state.redo_stack.push_back(std::move(cur));
+    if (state.redo_stack.size() > 8) state.redo_stack.erase(state.redo_stack.begin());
+
+    auto prev = std::move(state.undo_stack.back());
+    state.undo_stack.pop_back();
+    state.project = std::move(prev.project);
+    state.active_group_idx = state.project.groups.empty() ? 0 : (prev.active_group_idx % state.project.groups.size());
+    state.selected_guide_id.clear();
+    state.selected_island_id.clear();
+    state.gizmo_active_axis = -1;
+    state.gizmo_hovered_axis = -1;
+    state.layer_editor.cached_photo_id.clear();
+    state.log("Deshacer: " + prev.label);
+    return true;
+}
+
+bool action_redo_project(AppState& state) {
+    if (state.redo_stack.empty() || state.sfm_runner.is_running()) return false;
+    ProjectUndoSnapshot cur;
+    cur.project = state.project;
+    cur.active_group_idx = state.active_group_idx;
+    cur.label = state.redo_stack.back().label;
+    state.undo_stack.push_back(std::move(cur));
+    if (state.undo_stack.size() > 8) state.undo_stack.erase(state.undo_stack.begin());
+
+    auto next = std::move(state.redo_stack.back());
+    state.redo_stack.pop_back();
+    state.project = std::move(next.project);
+    state.active_group_idx = state.project.groups.empty() ? 0 : (next.active_group_idx % state.project.groups.size());
+    state.selected_guide_id.clear();
+    state.selected_island_id.clear();
+    state.gizmo_active_axis = -1;
+    state.gizmo_hovered_axis = -1;
+    state.layer_editor.cached_photo_id.clear();
+    state.log("Rehacer: " + next.label);
+    return true;
+}
+
+void fit_crop_box_to_active_group(AppState& state) {
+    Group* grp = resolve_editable_atomic_group(state);
+    if (!grp) return;
+    glm::vec3 bmin(1e30f), bmax(-1e30f);
+    std::size_t cnt = 0;
+    for (const auto& m : grp->models) {
+        const std::size_t stride = std::max<std::size_t>(1, m.preview.vertices.size() / 6000);
+        for (std::size_t i = 0; i < m.preview.vertices.size(); i += stride) {
+            bmin = glm::min(bmin, m.preview.vertices[i]);
+            bmax = glm::max(bmax, m.preview.vertices[i]);
+            ++cnt;
+        }
+    }
+    if (cnt == 0) {
+        const std::size_t stride = std::max<std::size_t>(1, grp->environment.points.size() / 6000);
+        for (std::size_t i = 0; i < grp->environment.points.size(); i += stride) {
+            const glm::vec3 p(grp->environment.points[i].position);
+            bmin = glm::min(bmin, p);
+            bmax = glm::max(bmax, p);
+            ++cnt;
+        }
+    }
+    if (cnt > 0) {
+        const glm::vec3 pad = glm::max((bmax - bmin) * 0.04f, glm::vec3(0.10f));
+        bmin -= pad;
+        bmax += pad;
+        state.crop_min[0] = bmin.x; state.crop_min[1] = bmin.y; state.crop_min[2] = bmin.z;
+        state.crop_max[0] = bmax.x; state.crop_max[1] = bmax.y; state.crop_max[2] = bmax.z;
+    }
+}
+
+void action_apply_crop_box(AppState& state) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Espera a que termine el cálculo en curso antes de recortar.");
+        return;
+    }
+    Group* grp = resolve_editable_atomic_group(state);
+    if (!grp) return;
+    push_project_undo(state, "Recorte 3D (Crop Box)");
+    const glm::vec3 bmin(state.crop_min[0], state.crop_min[1], state.crop_min[2]);
+    const glm::vec3 bmax(state.crop_max[0], state.crop_max[1], state.crop_max[2]);
+
+    std::size_t kept_tris = 0;
+    for (auto& m : grp->models) {
+        const auto cr = observe::sfm::crop_mesh_and_points_to_aabb(&m.preview, nullptr, bmin, bmax);
+        kept_tris += cr.kept_triangles;
+    }
+    const auto cr_pts = observe::sfm::crop_mesh_and_points_to_aabb(nullptr, &grp->environment.points, bmin, bmax);
+    state.project.mark_dependents_dirty(grp->id);
+    state.log("Caja de Recorte aplicada: conservados " + std::to_string(kept_tris) +
+              " triángulos y " + std::to_string(cr_pts.kept_points) + " puntos 3D (Ctrl+Z deshace).");
 }
 
 void apply_loaded_project_view_defaults(AppState& state) {
@@ -997,6 +1234,7 @@ bool action_start_texture_bake(AppState& state) {
     opts.atlas_size = (state.texture_atlas_preset == 0) ? 1024
                     : (state.texture_atlas_preset == 2) ? 4096 : 2048;
     opts.max_photo_dim = (opts.atlas_size >= 4096) ? 2048 : 1600;
+    opts.equalize_exposure = state.texture_equalize_exposure;
 
     std::filesystem::path out_dir;
     if (!state.current_project_path.empty()) {
@@ -1021,6 +1259,35 @@ bool action_start_texture_bake(AppState& state) {
     if (started) {
         state.log("Proyectando Textura Fotográfica UV (" + std::to_string(opts.atlas_size) + "px) desde " +
                   std::to_string(reg_photos) + " fotos en '" + target_group->name + "'...");
+    }
+    return started;
+}
+
+bool action_start_extract_instance(AppState& state, const std::string& instance_id) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Ya hay un cálculo en curso. Pulsa 'Cancelar' para detenerlo.");
+        return false;
+    }
+    if (instance_id.empty()) {
+        state.log("Selecciona un #InstanceId del catálogo para extraer su sub-malla.");
+        return false;
+    }
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Selecciona un grupo atómico antes de extraer una sub-malla #ID.");
+        return false;
+    }
+    observe::sfm::MeshReconstructOptions opts;
+    opts.grid_resolution = std::clamp(state.mesh_grid_resolution, 64, 160);
+    opts.taubin_iterations = std::clamp(state.mesh_taubin_iterations, 0, 16);
+    opts.reestimate_coherent_normals = state.mesh_clean_normals_and_shards;
+    opts.filter_outliers = state.mesh_clean_normals_and_shards;
+    opts.remove_small_components = state.mesh_clean_normals_and_shards;
+    state.sfm_job_project_id = state.project.id;
+    const bool started = state.sfm_runner.start_instance_submesh(
+        state.project, target_group->id, instance_id, opts);
+    if (started) {
+        state.log("Extrayendo sub-malla independiente para #" + instance_id + " en '" + target_group->name + "'...");
     }
     return started;
 }
@@ -1085,7 +1352,7 @@ void action_export_mesh(AppState& state, const ModelAsset* explicit_model = null
     const bool has_uv_tex = (!target->preview.uvs.empty() &&
                              target->preview.uvs.size() == target->preview.vertices.size() &&
                              !target->preview.texture_path.empty());
-    const std::string def_name = sanitize_filename_component(group_name) + (has_uv_tex ? ".obj" : ".ply");
+    const std::string def_name = sanitize_filename_component(group_name) + ".glb";
     auto picked = save_mesh_dialog(def_name);
     if (!picked) return;
 
@@ -1093,12 +1360,19 @@ void action_export_mesh(AppState& state, const ModelAsset* explicit_model = null
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     std::string err;
     const std::filesystem::path tex_root = path_from_utf8(state.project.root_directory);
-    const bool ok = (ext == ".obj")
-        ? observe::sfm::export_mesh_obj(target->preview, *picked, &err, tex_root)
-        : observe::sfm::export_mesh_ply(target->preview, *picked, &err);
+    bool ok = false;
+    if (ext == ".glb") {
+        ok = observe::sfm::export_mesh_glb(target->preview, *picked, &err, tex_root);
+    } else if (ext == ".obj") {
+        ok = observe::sfm::export_mesh_obj(target->preview, *picked, &err, tex_root);
+    } else {
+        ok = observe::sfm::export_mesh_ply(target->preview, *picked, &err);
+    }
     if (ok) {
+        const std::string extra = (ext == ".glb" && has_uv_tex) ? " + textura PNG embebida"
+                                : (ext == ".obj" && has_uv_tex) ? " + .MTL + .PNG" : "";
         state.log("Malla 3D exportada (" + std::to_string(target->preview.indices.size() / 3) +
-                  " tris" + ((ext == ".obj" && has_uv_tex) ? " + .MTL + .PNG" : "") + "): " + path_to_utf8(*picked));
+                  " tris" + extra + "): " + path_to_utf8(*picked));
     } else {
         state.log("Error al exportar malla 3D: " + err);
     }
@@ -1365,9 +1639,15 @@ int main(int argc, char* argv[]) {
         }
         if (mesh_res.success && !state.project.groups.empty() && !state.project.groups[0].models.empty()) {
             const auto& final_preview = state.project.groups[0].models.back().preview;
+            auto out_glb = out_proj;
+            out_glb.replace_extension(".glb");
+            std::string perr;
+            if (observe::sfm::export_mesh_glb(final_preview, out_glb, &perr, out_proj.parent_path())) {
+                std::cout << "[CLI] Exported GLB" << (textured_ok ? " (embedded PNG)" : "")
+                          << ": " << path_to_utf8(out_glb) << "\n";
+            }
             auto out_obj = out_proj;
             out_obj.replace_extension(".obj");
-            std::string perr;
             if (observe::sfm::export_mesh_obj(final_preview, out_obj, &perr, out_proj.parent_path())) {
                 std::cout << "[CLI] Exported OBJ" << (textured_ok ? " (+MTL+PNG)" : "")
                           << ": " << path_to_utf8(out_obj) << "\n";
@@ -1487,6 +1767,9 @@ int main(int argc, char* argv[]) {
             state.texture_atlas_preset = (atlas_size <= 1024) ? 0 : (atlas_size >= 4096 ? 2 : 1);
             return action_start_texture_bake(state);
         };
+        cbs.extract_instance = [&](const std::string& instance_id) -> bool {
+            return action_start_extract_instance(state, instance_id);
+        };
         cbs.export_mesh = [&](const std::string& out_path) -> bool {
             Group* target_group = resolve_editable_atomic_group(state);
             if (!target_group || target_group->models.empty()) return false;
@@ -1496,9 +1779,12 @@ int main(int argc, char* argv[]) {
             std::string ext = p.extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             std::string err;
-            const bool ok = (ext == ".obj")
-                ? observe::sfm::export_mesh_obj(mdl.preview, p, &err, path_from_utf8(state.project.root_directory))
-                : observe::sfm::export_mesh_ply(mdl.preview, p, &err);
+            const auto tex_root = path_from_utf8(state.project.root_directory);
+            const bool ok = (ext == ".glb")
+                ? observe::sfm::export_mesh_glb(mdl.preview, p, &err, tex_root)
+                : (ext == ".obj")
+                    ? observe::sfm::export_mesh_obj(mdl.preview, p, &err, tex_root)
+                    : observe::sfm::export_mesh_ply(mdl.preview, p, &err);
             state.log(ok ? ("[PaTask] Malla exportada: " + out_path) : ("[PaTask ERROR] " + err));
             return ok;
         };
@@ -1522,7 +1808,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 0.9 — Fotogrametría Calibrada (RootSIFT + MVS Espacial + TSDF 8x8x8 + Textura UV + PaTask)",
+        "Observe 1.0 — Fotogrametría Studio (RootSIFT + MVS + TSDF 8x8x8 + Textura UV + GLB + PaTask)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -1731,8 +2017,14 @@ int main(int argc, char* argv[]) {
                     state.tex_cache.clear();
                 }
             } else if (frame_counter == 7) {
-                state.log("[UI-Test] Switching back to Model3D");
+                state.log("[UI-Test] Switching back to Model3D + testing Crop Box & Undo/Redo");
                 state.center_mode = CenterViewMode::Model3D;
+                fit_crop_box_to_active_group(state);
+                state.crop_box_enabled = true;
+                push_project_undo(state, "UI-Test Snapshot");
+                (void)action_undo_project(state);
+                (void)action_redo_project(state);
+                state.crop_box_enabled = false;
             } else if (frame_counter >= 10) {
                 state.log("[UI-Test] Completed 10 frames cleanly.");
                 running = false;
@@ -2065,6 +2357,10 @@ int main(int argc, char* argv[]) {
                     refresh_resolved_scene();
                 } else if (ctrl && key == SDLK_n) {
                     state.open_new_project_modal = true;
+                } else if (ctrl && !shift && key == SDLK_z && state.center_mode == CenterViewMode::Model3D) {
+                    if (action_undo_project(state)) refresh_resolved_scene();
+                } else if (ctrl && (key == SDLK_y || (shift && key == SDLK_z)) && state.center_mode == CenterViewMode::Model3D) {
+                    if (action_redo_project(state)) refresh_resolved_scene();
                 } else if (ctrl && key == SDLK_d && state.center_mode == CenterViewMode::Model3D && cur_sel_guide) {
                     if (Group* gg = state.project.find_group(cur_guide_grp)) {
                         ProxyGuideObject dup = *cur_sel_guide;
@@ -2202,7 +2498,7 @@ int main(int argc, char* argv[]) {
                 if (ImGui::MenuItem("Exportar nube de puntos (.ply)...")) {
                     action_export_point_cloud(state);
                 }
-                if (ImGui::MenuItem("Exportar malla 3D (.ply / .obj)...")) {
+                if (ImGui::MenuItem("Exportar malla 3D (.glb / .obj / .ply)...")) {
                     action_export_mesh(state);
                 }
                 ImGui::Separator();
@@ -2236,9 +2532,37 @@ int main(int argc, char* argv[]) {
                 ImGui::EndMenu();
             }
 
+            if (ImGui::BeginMenu("Edición")) {
+                const bool busy_ed = state.sfm_runner.is_running();
+                const std::string undo_lbl = state.undo_stack.empty()
+                    ? "Deshacer" : ("Deshacer: " + state.undo_stack.back().label);
+                const std::string redo_lbl = state.redo_stack.empty()
+                    ? "Rehacer" : ("Rehacer: " + state.redo_stack.back().label);
+                if (ImGui::MenuItem(undo_lbl.c_str(), "Ctrl+Z", false, !busy_ed && !state.undo_stack.empty())) {
+                    action_undo_project(state);
+                }
+                if (ImGui::MenuItem(redo_lbl.c_str(), "Ctrl+Y", false, !busy_ed && !state.redo_stack.empty())) {
+                    action_redo_project(state);
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Caja de Recorte 3D (Crop Box)", nullptr, state.crop_box_enabled)) {
+                    state.crop_box_enabled = !state.crop_box_enabled;
+                    if (state.crop_box_enabled) fit_crop_box_to_active_group(state);
+                }
+                ImGui::EndMenu();
+            }
+
             if (ImGui::BeginMenu("Grupos")) {
                 if (ImGui::MenuItem("Nuevo grupo...")) {
                     state.open_new_group_modal = true;
+                }
+                if (ImGui::MenuItem("Fusionar grupos (no destructivo)...", nullptr, false, state.project.groups.size() >= 2)) {
+                    state.merge_group_picks.assign(state.project.groups.size(), false);
+                    if (state.project.groups.size() >= 2) {
+                        state.merge_group_picks[0] = true;
+                        state.merge_group_picks[1] = true;
+                    }
+                    state.open_merge_groups_modal = true;
                 }
                 ImGui::EndMenu();
             }
@@ -2274,6 +2598,9 @@ int main(int argc, char* argv[]) {
                 }
                 if (ImGui::MenuItem("3. Generar Malla 3D Coloreada (TSDF + Suavizado)", nullptr, false, !job_busy)) {
                     action_start_mesh_reconstruct(state);
+                }
+                if (ImGui::MenuItem("4. Texturizar Malla 3D (Atlas UV + Ecualización)", nullptr, false, !job_busy)) {
+                    action_start_texture_bake(state);
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Cancelar cálculo en curso", nullptr, false, job_busy)) {
@@ -2431,6 +2758,18 @@ int main(int argc, char* argv[]) {
             ImGui::TextColored(ImVec4(0.95f, 0.68f, 0.24f, 1.0f), "PROYECTO Y GRUPOS");
             ImGui::SameLine();
             if (ImGui::SmallButton("+ Grupo")) state.open_new_group_modal = true;
+            if (state.project.groups.size() >= 2) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+ Fusionar")) {
+                    state.merge_group_picks.assign(state.project.groups.size(), false);
+                    state.merge_group_picks[0] = true;
+                    state.merge_group_picks[1] = true;
+                    state.open_merge_groups_modal = true;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Fusión no destructiva de varios grupos (Regla R-04).");
+                }
+            }
             ImGui::Separator();
 
             const float groups_h = std::max(84.0f, main_h * 0.20f);
@@ -2445,7 +2784,8 @@ int main(int argc, char* argv[]) {
                     ImGui::ColorButton("##gcol", dot_col, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker, ImVec2(12.0f, 12.0f));
                     ImGui::SameLine();
 
-                    if (ImGui::Selectable(g.name.c_str(), selected)) {
+                    const std::string glbl = (g.kind == GroupKind::Merged) ? ("[F] " + g.name) : g.name;
+                    if (ImGui::Selectable(glbl.c_str(), selected)) {
                         state.active_group_idx = i;
                         state.selected_camera_idx = 0;
                         state.selection_kind = SelectionKind::PhotoCamera;
@@ -2771,6 +3111,45 @@ int main(int argc, char* argv[]) {
             if (ImGui::BeginTabBar("##InspectorTabs")) {
                 // ---- Tab 1: Pose & Group Merge Transform ----
                 if (ImGui::BeginTabItem("Pose")) {
+                    if (!state.project.groups.empty()) {
+                        Group& cur_g = state.project.groups[state.active_group_idx % state.project.groups.size()];
+                        if (cur_g.kind == GroupKind::Merged && !cur_g.merged_children.empty()) {
+                            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.22f, 1.0f), "Fusión No Destructiva (%zu grupos)",
+                                               cur_g.merged_children.size());
+                            for (std::size_t ci = 0; ci < cur_g.merged_children.size(); ++ci) {
+                                auto& ch = cur_g.merged_children[ci];
+                                const Group* cg = state.project.find_group(ch.child_group_id);
+                                ImGui::PushID(static_cast<int>(5000 + ci));
+                                ImGui::Text("%s", cg ? cg->name.c_str() : ch.child_group_id.c_str());
+                                float cpos[3] = {static_cast<float>(ch.transform.position.x),
+                                                 static_cast<float>(ch.transform.position.y),
+                                                 static_cast<float>(ch.transform.position.z)};
+                                if (ImGui::DragFloat3("Pos (m)", cpos, 0.05f)) {
+                                    ch.transform.position = {cpos[0], cpos[1], cpos[2]};
+                                    state.project.mark_dependents_dirty(cur_g.id);
+                                }
+                                if (ImGui::SmallButton("Yaw -5°")) {
+                                    ch.transform.rotation = glm::normalize(glm::angleAxis(glm::radians(5.0), glm::dvec3(0, 1, 0)) * ch.transform.rotation);
+                                }
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Yaw +5°")) {
+                                    ch.transform.rotation = glm::normalize(glm::angleAxis(glm::radians(-5.0), glm::dvec3(0, 1, 0)) * ch.transform.rotation);
+                                }
+                                ImGui::SameLine();
+                                float scl = static_cast<float>(ch.transform.scale.x);
+                                ImGui::SetNextItemWidth(74.0f);
+                                if (ImGui::DragFloat("Esc", &scl, 0.02f, 0.05f, 20.0f, "%.2fx")) {
+                                    ch.transform.scale = glm::dvec3(std::max(0.05, static_cast<double>(scl)));
+                                }
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Reset")) {
+                                    ch.transform = Transform3D{};
+                                }
+                                ImGui::PopID();
+                            }
+                            ImGui::Separator();
+                        }
+                    }
                     if (selected_photo) {
                         ImGui::Text("Foto: %s", selected_photo->name.c_str());
                         ImGui::TextDisabled("Sesión: %s  (%dx%d)", selected_photo->capture_session_id.c_str(),
@@ -3060,6 +3439,7 @@ int main(int argc, char* argv[]) {
                             ImGui::SameLine();
                             if (ImGui::SmallButton("Eliminar guía")) {
                                 const std::string del_id = selected_guide->id;
+                                push_project_undo(state, "Eliminar guía 3D");
                                 if (Group* gg = state.project.find_group(selected_guide_group_id)) {
                                     auto& vec = gg->environment.guide_objects;
                                     vec.erase(std::remove_if(vec.begin(), vec.end(),
@@ -3412,6 +3792,7 @@ int main(int argc, char* argv[]) {
                             ImGui::PopStyleColor();
 
                             if (ImGui::Button("Fusionar en posición actual (manual)", ImVec2(-1.0f, 0.0f))) {
+                                push_project_undo(state, "Fusionar islas manual");
                                 const std::string a_id = state.stitch_island_a_id;
                                 const std::string b_id = state.stitch_island_b_id;
                                 if (observe::sfm::merge_sfm_islands_in_place(state.project, active_grp->id, a_id, b_id)) {
@@ -3438,6 +3819,7 @@ int main(int argc, char* argv[]) {
                     ImGui::Checkbox("Limpiar ruido, normales PCA y fragmentos", &state.mesh_clean_normals_and_shards);
                     const char* atlas_presets[] = {"1024 x 1024 px (Rápido)", "2048 x 2048 px (Alto)", "4096 x 4096 px (Ultra)"};
                     ImGui::Combo("Atlas UV", &state.texture_atlas_preset, atlas_presets, 3);
+                    ImGui::Checkbox("Ecualizar exposición entre cámaras (sin costuras)", &state.texture_equalize_exposure);
                     ImGui::BeginDisabled(busy_mod);
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.58f, 0.72f, 1.0f));
                     if (ImGui::Button("Reconstruir Nube Densa (MVS)", ImVec2(-1.0f, 0.0f))) {
@@ -3455,6 +3837,55 @@ int main(int argc, char* argv[]) {
                     }
                     ImGui::PopStyleColor();
                     ImGui::EndDisabled();
+
+                    ImGui::Separator();
+                    ImGui::TextColored(ImVec4(0.98f, 0.64f, 0.18f, 1.0f), "Caja de Recorte 3D (Crop Box)");
+                    if (ImGui::Checkbox("Activar Caja de Recorte 3D", &state.crop_box_enabled) && state.crop_box_enabled) {
+                        fit_crop_box_to_active_group(state);
+                        state.center_mode = CenterViewMode::Model3D;
+                    }
+                    if (state.crop_box_enabled) {
+                        ImGui::DragFloat3("Mín X/Y/Z", state.crop_min, 0.05f, -500.0f, 500.0f, "%.2f");
+                        ImGui::DragFloat3("Máx X/Y/Z", state.crop_max, 0.05f, -500.0f, 500.0f, "%.2f");
+                        if (ImGui::SmallButton("Ajustar a escena")) {
+                            fit_crop_box_to_active_group(state);
+                        }
+                        ImGui::SameLine();
+                        ImGui::BeginDisabled(busy_mod);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.30f, 0.16f, 1.0f));
+                        if (ImGui::SmallButton("Recortar Malla y Nube")) {
+                            action_apply_crop_box(state);
+                        }
+                        ImGui::PopStyleColor();
+                        ImGui::EndDisabled();
+                    }
+
+                    ImGui::Separator();
+                    ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.24f, 1.0f), "Extraer Sub-Malla (#InstanceId)");
+                    if (state.project.instances.empty()) {
+                        ImGui::TextDisabled("Registra un #ID en 'Capas' o 'Guías 3D' y píntalo en 1-2 fotos.");
+                    } else {
+                        state.selected_extract_instance_idx = std::clamp(
+                            state.selected_extract_instance_idx, 0, static_cast<int>(state.project.instances.size()) - 1);
+                        const auto& cur_inst = state.project.instances[static_cast<std::size_t>(state.selected_extract_instance_idx)];
+                        const std::string cur_lbl = "#" + cur_inst.id + " (" + cur_inst.label + ")";
+                        if (ImGui::BeginCombo("##extract_id_combo", cur_lbl.c_str())) {
+                            for (std::size_t ii = 0; ii < state.project.instances.size(); ++ii) {
+                                const auto& item = state.project.instances[ii];
+                                const std::string lbl = "#" + item.id + " (" + item.label + ")";
+                                if (ImGui::Selectable(lbl.c_str(), static_cast<int>(ii) == state.selected_extract_instance_idx)) {
+                                    state.selected_extract_instance_idx = static_cast<int>(ii);
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        ImGui::BeginDisabled(busy_mod);
+                        if (ImGui::Button("Extraer Sub-Malla #ID", ImVec2(-1.0f, 0.0f))) {
+                            action_start_extract_instance(state, cur_inst.id);
+                        }
+                        ImGui::EndDisabled();
+                    }
+                    ImGui::Separator();
 
                     if (ImGui::Button("+ Importar Modelo 3D")) {
                         action_import_model(state);
@@ -3487,7 +3918,7 @@ int main(int argc, char* argv[]) {
                             }
                             if (!m.asset.preview.vertices.empty() && !m.asset.preview.indices.empty()) {
                                 ImGui::Indent(14.0f);
-                                if (ImGui::SmallButton(mdl_uv ? "Exportar .OBJ (+Textura) / .PLY" : "Exportar .PLY / .OBJ")) {
+                                if (ImGui::SmallButton(mdl_uv ? "Exportar .GLB / .OBJ (+PNG) / .PLY" : "Exportar .GLB / .PLY / .OBJ")) {
                                     action_export_mesh(state, &m.asset);
                                 }
                                 ImGui::Unindent(14.0f);
@@ -3642,6 +4073,7 @@ int main(int argc, char* argv[]) {
                 }
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Excluir borrosas") && resolved_opt) {
+                    push_project_undo(state, "Excluir fotos borrosas");
                     std::size_t newly = 0;
                     for (const auto& cam : resolved_opt->cameras) {
                         if (Photo* ph = state.project.find_photo(cam.photo_id)) {
@@ -3896,6 +4328,9 @@ int main(int argc, char* argv[]) {
                 state.layer_editor.draft_polygon_uv.clear();
                 state.tex_cache.clear();
                 state.camera.reset();
+                state.undo_stack.clear();
+                state.redo_stack.clear();
+                state.crop_box_enabled = false;
                 mark_project_saved_baseline(state);
                 state.log(std::string("Nuevo proyecto creado: ") + state.project.name);
                 ImGui::CloseCurrentPopup();
@@ -3926,6 +4361,59 @@ int main(int argc, char* argv[]) {
                 state.log("Grupo creado: " + state.project.groups.back().name);
                 ImGui::CloseCurrentPopup();
             }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancelar", ImVec2(110.0f, 0.0f))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        if (state.open_merge_groups_modal) {
+            ImGui::OpenPopup("Fusionar Grupos (No Destructivo)");
+            state.open_merge_groups_modal = false;
+        }
+        if (ImGui::BeginPopupModal("Fusionar Grupos (No Destructivo)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextDisabled("Regla R-04: crea un grupo fusionado sin alterar los grupos originales.");
+            ImGui::InputText("Nombre", state.merge_group_name, sizeof(state.merge_group_name));
+            ImGui::Separator();
+            if (state.merge_group_picks.size() != state.project.groups.size()) {
+                state.merge_group_picks.assign(state.project.groups.size(), false);
+            }
+            int picked_cnt = 0;
+            for (std::size_t gi = 0; gi < state.project.groups.size(); ++gi) {
+                bool v = state.merge_group_picks[gi];
+                if (ImGui::Checkbox(state.project.groups[gi].name.c_str(), &v)) {
+                    state.merge_group_picks[gi] = v;
+                }
+                if (v) ++picked_cnt;
+            }
+            ImGui::Separator();
+            ImGui::BeginDisabled(picked_cnt < 2);
+            if (ImGui::Button("Crear Grupo Fusionado", ImVec2(165.0f, 0.0f))) {
+                push_project_undo(state, "Crear grupo fusionado");
+                std::vector<MergedGroupChild> children;
+                for (std::size_t gi = 0; gi < state.project.groups.size(); ++gi) {
+                    if (!state.merge_group_picks[gi]) continue;
+                    MergedGroupChild ch;
+                    ch.child_group_id = state.project.groups[gi].id;
+                    ch.transform.position.x = static_cast<double>(children.size()) * 1.5;
+                    ch.provenance = Provenance::Manual;
+                    children.push_back(std::move(ch));
+                }
+                const std::string new_id = "grp-merged-" + std::to_string(state.project.groups.size() + 1);
+                const std::string new_name = (std::strlen(state.merge_group_name) > 0) ? state.merge_group_name : "Escena Fusionada";
+                std::string merr;
+                if (Group* mg = state.project.create_merged_group(new_id, new_name, std::move(children), {}, &merr)) {
+                    mg->accent_color = {0.95f, 0.72f, 0.22f};
+                    state.active_group_idx = state.project.groups.size() - 1;
+                    state.selected_camera_idx = 0;
+                    state.log("Grupo fusionado creado (R-04): " + mg->name);
+                    ImGui::CloseCurrentPopup();
+                } else {
+                    state.log("Error al fusionar grupos: " + merr);
+                }
+            }
+            ImGui::EndDisabled();
             ImGui::SameLine();
             if (ImGui::Button("Cancelar", ImVec2(110.0f, 0.0f))) {
                 ImGui::CloseCurrentPopup();
@@ -4111,6 +4599,20 @@ int main(int argc, char* argv[]) {
                             }
                         }
                     }
+                }
+
+                // Interactive 3D Crop Box wireframe overlay (v1.0)
+                if (state.crop_box_enabled) {
+                    static const MeshPreview crop_box_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
+                    const glm::vec3 cb_min = glm::min(glm::vec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
+                                                      glm::vec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
+                    const glm::vec3 cb_max = glm::max(glm::vec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
+                                                      glm::vec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
+                    Transform3D ctf;
+                    ctf.position = glm::dvec3(0.5f * (cb_min + cb_max));
+                    ctf.scale = glm::dvec3(glm::max(cb_max - cb_min, glm::vec3(0.05f)));
+                    renderer.draw_mesh_wireframe(crop_box_mesh.vertices, crop_box_mesh.indices,
+                                                 glm::mat4(ctf.to_matrix()), {1.0f, 0.56f, 0.14f});
                 }
 
                 const std::filesystem::path proj_root_3d = path_from_utf8(state.project.root_directory);

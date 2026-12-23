@@ -393,4 +393,33 @@ std::vector<std::string> SemanticBitmapMask::active_instance_ids() const {
     return out;
 }
 
+std::size_t SemanticBitmapMask::apply_ai_class_suggestions(const std::uint8_t* suggested_labels,
+                                                           std::size_t count) {
+    if (empty() || !suggested_labels || count != class_map_.size()) {
+        return 0;
+    }
+    std::size_t will_paint = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint8_t s = suggested_labels[i];
+        if (class_map_[i] == kUnassignedLabel && s != kUnassignedLabel &&
+            s <= static_cast<std::uint8_t>(kSemanticClassCount)) {
+            ++will_paint;
+        }
+    }
+    if (will_paint == 0) {
+        return 0;
+    }
+    push_undo_snapshot();
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint8_t s = suggested_labels[i];
+        if (class_map_[i] == kUnassignedLabel && s != kUnassignedLabel &&
+            s <= static_cast<std::uint8_t>(kSemanticClassCount)) {
+            class_map_[i] = s;
+            instance_map_[i] = 0;
+        }
+    }
+    ++revision_;
+    return will_paint;
+}
+
 } // namespace observe::core

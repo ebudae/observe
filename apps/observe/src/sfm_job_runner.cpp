@@ -188,6 +188,63 @@ bool SfmJobRunner::start_mesh_reconstruct(observe::core::Project project_snapsho
     return true;
 }
 
+bool SfmJobRunner::start_instance_submesh(observe::core::Project project_snapshot,
+                                          std::string group_id,
+                                          std::string instance_id,
+                                          observe::sfm::MeshReconstructOptions options) {
+    if (running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    cancel_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
+        stitch_result_.reset();
+        texture_result_.reset();
+        progress_.running = true;
+        progress_.job_kind = ComputeJobKind::MeshReconstruct;
+        progress_.fraction = 0.0f;
+        progress_.stage = "Sub-Malla #" + instance_id;
+        progress_.detail = "Aislando puntos 3D y máscaras del objeto...";
+        progress_.group_id = group_id;
+    }
+    running_.store(true, std::memory_order_release);
+
+    worker_ = std::thread([this,
+                           proj = std::move(project_snapshot),
+                           gid = std::move(group_id),
+                           iid = std::move(instance_id),
+                           opts = std::move(options)]() mutable {
+        auto cb = [this](const observe::sfm::SfmProgress& p) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            progress_.fraction = p.fraction;
+            progress_.stage = p.stage;
+            progress_.detail = p.detail;
+        };
+
+        observe::sfm::MeshReconstructResult res = observe::sfm::MeshReconstructor::extract_instance_submesh(
+            proj, gid, iid, opts, &cancel_, cb);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            mesh_result_ = std::move(res);
+            progress_.running = false;
+            progress_.fraction = 1.0f;
+        }
+        running_.store(false, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::MeshReconstruct), std::memory_order_release);
+    });
+
+    return true;
+}
+
 bool SfmJobRunner::start_visual_island_stitch(observe::core::Project project_snapshot,
                                               std::string group_id,
                                               std::filesystem::path project_root,

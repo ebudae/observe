@@ -19,10 +19,17 @@ struct MeshReconstructOptions {
     float tangential_voxels = 1.65f;      // Tangential splat radius in voxels (auto-widened for sparse clouds)
     int taubin_iterations = 8;            // Edge-preserving non-shrinking Taubin smoothing passes
     bool flatten_ground_planes = true;    // Gently levels Ground-labeled / near-horizontal surfaces
+    bool apply_structural_flat_planes = true; // Enforces FlatHorizontal/Vertical/ArbitraryPlane constraints from 2D guides
     bool estimate_missing_normals = true; // Estimates & camera-orients normals when input points lack normals
     bool reestimate_coherent_normals = true; // Local k-NN PCA normal coherence + gentle MLS denoising
     bool filter_outliers = true;          // Spatial k-NN outlier removal before TSDF splatting
     bool remove_small_components = true;  // Prunes tiny floating disconnected triangle shards
+};
+
+struct CropBoxResult {
+    std::size_t kept_vertices = 0;
+    std::size_t kept_triangles = 0;
+    std::size_t kept_points = 0;
 };
 
 struct MeshReconstructResult {
@@ -60,7 +67,23 @@ public:
         const MeshReconstructOptions& opts = {},
         const std::atomic<bool>* cancel_flag = nullptr,
         const SfmProgressCallback& progress = nullptr);
+
+    // Extracts a standalone ModelLayer::InstanceSubmesh for a specific #InstanceId from tagged points
+    // and/or calibrated 2D panoptic masks/regions (honoring Rule R-05).
+    [[nodiscard]] static MeshReconstructResult extract_instance_submesh(
+        const observe::core::Project& project,
+        std::string_view group_id,
+        std::string_view instance_id,
+        const MeshReconstructOptions& opts = {},
+        const std::atomic<bool>* cancel_flag = nullptr,
+        const SfmProgressCallback& progress = nullptr);
 };
+
+// Crops a MeshPreview (preserving UVs, normals, vertex colors & texture_path) and/or point cloud to an AABB.
+CropBoxResult crop_mesh_and_points_to_aabb(observe::core::MeshPreview* mesh,
+                                           std::vector<observe::core::EnvironmentPoint>* points,
+                                           const glm::vec3& bmin,
+                                           const glm::vec3& bmax);
 
 // Attaches or replaces the group's reconstructed ModelAsset without overwriting manually imported models.
 void apply_mesh_result_to_project(observe::core::Project& project,
@@ -79,6 +102,12 @@ void apply_mesh_result_to_project(observe::core::Project& project,
 
 // Exports a colored triangle mesh to Wavefront OBJ (with per-vertex RGB `v x y z r g b` + normals `vn`).
 [[nodiscard]] bool export_mesh_obj(const observe::core::MeshPreview& mesh,
+                                   const std::filesystem::path& out_path,
+                                   std::string* error_out = nullptr,
+                                   const std::filesystem::path& texture_search_root = {});
+
+// Exports a self-contained binary glTF 2.0 (.glb) mesh with embedded PNG albedo texture (or vertex colors if untextured).
+[[nodiscard]] bool export_mesh_glb(const observe::core::MeshPreview& mesh,
                                    const std::filesystem::path& out_path,
                                    std::string* error_out = nullptr,
                                    const std::filesystem::path& texture_search_root = {});

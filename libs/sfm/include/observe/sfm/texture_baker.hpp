@@ -16,7 +16,8 @@ struct TextureBakeOptions {
     int atlas_size = 2048;          // Output PNG atlas dimension (1024, 2048, or 4096)
     int max_photo_dim = 1600;       // Working max photo dimension for sharp photographic projection
     int gutter_px = 3;              // Chart margin & edge dilation bleed passes to avoid UV seams
-    int label_smooth_iters = 2;     // Adjacent-triangle view-label majority smoothing passes
+    int label_smooth_iters = 2;     // Potts MRF view-label smoothing strength (0 = off)
+    bool equalize_exposure = true;  // Cross-seam per-view RGB exposure/white-balance equalization
     int max_threads = 0;            // 0 = auto (clamped 1..16)
 };
 

@@ -2378,7 +2378,157 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                     if (!registered[i]) continue;
                     sum_up += glm::transpose(cams[i].R) * glm::dvec3(0.0, 1.0, 0.0);
                 }
-                const glm::dmat3 R_up = rotation_align_up_to_y(sum_up);
+                const double sum_up_len = glm::length(sum_up);
+                const glm::dvec3 mean_cam_up = (sum_up_len > 1e-8) ? (sum_up / sum_up_len) : glm::dvec3(0.0, 1.0, 0.0);
+
+                // Guided Geometry (v1.0): honor 2D VerticalLine, HorizontalLine & known_length_m constraints
+                std::vector<std::pair<glm::dvec3, double>> vert_planes;
+                std::vector<std::pair<glm::dvec3, double>> horiz_dirs;
+                std::vector<double> metric_scales;
+
+                auto estimate_line_3d = [&](std::size_t cam_idx,
+                                            const glm::dvec2& px0,
+                                            const glm::dvec2& px1,
+                                            glm::dvec3& out_X0,
+                                            glm::dvec3& out_X1) -> bool {
+                    const double seg_len = glm::length(px1 - px0);
+                    if (seg_len < 8.0) return false;
+                    const glm::dvec2 seg_v = px1 - px0;
+                    const double seg_len2 = glm::dot(seg_v, seg_v);
+                    const double r_end2 = std::pow(std::max(28.0, 0.09 * seg_len), 2.0);
+                    const double r_seg2 = std::pow(std::max(32.0, 0.11 * seg_len), 2.0);
+
+                    std::vector<double> d0s, d1s, d_segs;
+                    const int img_w = std::max(1, features[cam_idx].orig_width);
+                    const int img_h = std::max(1, features[cam_idx].orig_height);
+                    for (const auto& tr : tracks) {
+                        if (!tr.valid || !is_finite_vec3(tr.xyz)) continue;
+                        const glm::dvec3 Xc = cams[cam_idx].world_to_cam(tr.xyz);
+                        if (!Ks[cam_idx].is_in_fov_cam(Xc, img_w, img_h, 1.05)) continue;
+                        const double depth = -Xc.z;
+                        if (depth <= 1e-4) continue;
+                        const glm::dvec2 p = Ks[cam_idx].project_cam(Xc);
+                        const glm::dvec2 dp0 = p - px0;
+                        const glm::dvec2 dp1 = p - px1;
+                        if (glm::dot(dp0, dp0) <= r_end2) d0s.push_back(depth);
+                        if (glm::dot(dp1, dp1) <= r_end2) d1s.push_back(depth);
+                        const double t_proj = std::clamp(glm::dot(dp0, seg_v) / seg_len2, 0.0, 1.0);
+                        const glm::dvec2 closest = px0 + t_proj * seg_v;
+                        const glm::dvec2 ds = p - closest;
+                        if (glm::dot(ds, ds) <= r_seg2) d_segs.push_back(depth);
+                    }
+                    auto median_val = [](std::vector<double>& v) -> double {
+                        const std::size_t mid = v.size() / 2;
+                        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(mid), v.end());
+                        return v[mid];
+                    };
+                    double d0 = 0.0, d1 = 0.0;
+                    if (!d0s.empty() && !d1s.empty()) {
+                        d0 = median_val(d0s);
+                        d1 = median_val(d1s);
+                    } else if (d_segs.size() >= 2) {
+                        d0 = d1 = median_val(d_segs);
+                    } else {
+                        return false;
+                    }
+                    const glm::dvec2 n0 = Ks[cam_idx].pixel_to_norm(px0);
+                    const glm::dvec2 n1 = Ks[cam_idx].pixel_to_norm(px1);
+                    const glm::dmat3 R_c2w = glm::transpose(cams[cam_idx].R);
+                    const glm::dvec3 cam_c = cams[cam_idx].camera_center();
+                    out_X0 = cam_c + d0 * (R_c2w * glm::dvec3(n0.x, n0.y, -1.0));
+                    out_X1 = cam_c + d1 * (R_c2w * glm::dvec3(n1.x, n1.y, -1.0));
+                    return std::isfinite(out_X0.x) && std::isfinite(out_X1.x);
+                };
+
+                for (std::size_t i = 0; i < N; ++i) {
+                    if (!registered[i] || photos[i]->structural_constraints.empty()) continue;
+                    const double fw = static_cast<double>(std::max(1, features[i].orig_width));
+                    const double fh = static_cast<double>(std::max(1, features[i].orig_height));
+                    const glm::dmat3 R_c2w = glm::transpose(cams[i].R);
+
+                    for (const auto& sc : photos[i]->structural_constraints) {
+                        if (sc.points_uv.size() < 2) continue;
+                        if (sc.kind != StructuralConstraintKind::VerticalLine &&
+                            sc.kind != StructuralConstraintKind::HorizontalLine) {
+                            continue;
+                        }
+                        const glm::dvec2 px0(static_cast<double>(sc.points_uv.front().x) * fw,
+                                             static_cast<double>(sc.points_uv.front().y) * fh);
+                        const glm::dvec2 px1(static_cast<double>(sc.points_uv.back().x) * fw,
+                                             static_cast<double>(sc.points_uv.back().y) * fh);
+                        if (glm::length(px1 - px0) < 10.0) continue;
+                        const double w = std::clamp(sc.confidence, 0.25, 2.0);
+
+                        if (sc.kind == StructuralConstraintKind::VerticalLine) {
+                            const glm::dvec2 n0 = Ks[i].pixel_to_norm(px0);
+                            const glm::dvec2 n1 = Ks[i].pixel_to_norm(px1);
+                            const glm::dvec3 rw0 = glm::normalize(R_c2w * glm::dvec3(n0.x, n0.y, -1.0));
+                            const glm::dvec3 rw1 = glm::normalize(R_c2w * glm::dvec3(n1.x, n1.y, -1.0));
+                            const glm::dvec3 np = glm::cross(rw0, rw1);
+                            const double npl = glm::length(np);
+                            if (npl > 1e-6) {
+                                vert_planes.emplace_back(np / npl, w);
+                            }
+                        }
+
+                        if (sc.kind == StructuralConstraintKind::HorizontalLine || sc.known_length_m > 1e-3) {
+                            glm::dvec3 X0(0.0), X1(0.0);
+                            if (estimate_line_3d(i, px0, px1, X0, X1)) {
+                                const double seg3d = glm::length(X1 - X0);
+                                if (seg3d > 1e-5) {
+                                    if (sc.kind == StructuralConstraintKind::HorizontalLine) {
+                                        horiz_dirs.emplace_back((X1 - X0) / seg3d, w);
+                                    }
+                                    if (sc.known_length_m > 1e-3) {
+                                        const double s_ratio = sc.known_length_m / seg3d;
+                                        if (std::isfinite(s_ratio) && s_ratio > 1e-4 && s_ratio < 1e4) {
+                                            metric_scales.push_back(s_ratio);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                glm::dvec3 target_up = mean_cam_up;
+                bool used_guided_up = false;
+                if (!vert_planes.empty() || !horiz_dirs.empty()) {
+                    // Build 3x3 normal-equation matrix M whose smallest singular vector is the true vertical axis!
+                    const double prior_eps = (vert_planes.size() >= 2) ? 0.004 : 0.04;
+                    double M[9] = {0.0};
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            const double delta = (r == c) ? 1.0 : 0.0;
+                            M[r * 3 + c] = prior_eps * (delta - mean_cam_up[r] * mean_cam_up[c]);
+                        }
+                    }
+                    for (const auto& [np, w] : vert_planes) {
+                        for (int r = 0; r < 3; ++r)
+                            for (int c = 0; c < 3; ++c)
+                                M[r * 3 + c] += w * np[r] * np[c];
+                    }
+                    for (const auto& [hd, w] : horiz_dirs) {
+                        for (int r = 0; r < 3; ++r)
+                            for (int c = 0; c < 3; ++c)
+                                M[r * 3 + c] += (0.45 * w) * hd[r] * hd[c];
+                    }
+                    const SmallSvd svd = compute_small_svd(M, 3, 3);
+                    if (svd.ok && svd.V.size() == 9) {
+                        glm::dvec3 cand_up(svd.V[0 * 3 + 2], svd.V[1 * 3 + 2], svd.V[2 * 3 + 2]);
+                        const double cl = glm::length(cand_up);
+                        if (cl > 1e-6) {
+                            cand_up /= cl;
+                            if (glm::dot(cand_up, mean_cam_up) < 0.0) cand_up = -cand_up;
+                            if (glm::dot(cand_up, mean_cam_up) > 0.35) {
+                                target_up = cand_up;
+                                used_guided_up = true;
+                            }
+                        }
+                    }
+                }
+
+                const glm::dmat3 R_up = rotation_align_up_to_y(target_up);
                 apply_sim3_to_reconstruction(cams, tracks, registered, 1.0, R_up, glm::dvec3(0.0));
 
                 std::vector<double> xs, ys, zs;
@@ -2404,21 +2554,42 @@ SfmResult SfmEngine::reconstruct_from_features(const Project& project,
                     ground_y = scene_center.y - 1.0;
                 }
 
-                std::vector<double> cam_dists;
-                for (std::size_t i = 0; i < N; ++i) {
-                    if (!registered[i]) continue;
-                    const double d = glm::length(cams[i].camera_center() - scene_center);
-                    if (std::isfinite(d) && d > 1e-5) cam_dists.push_back(d);
-                }
                 double scale = 1.0;
-                if (!cam_dists.empty()) {
-                    std::nth_element(cam_dists.begin(), cam_dists.begin() + cam_dists.size() / 2, cam_dists.end());
-                    const double med_r = cam_dists[cam_dists.size() / 2];
-                    if (med_r > 1e-5) scale = 3.0 / med_r;
+                bool used_metric_scale = false;
+                if (!metric_scales.empty()) {
+                    const std::size_t mid = metric_scales.size() / 2;
+                    std::nth_element(metric_scales.begin(),
+                                     metric_scales.begin() + static_cast<std::ptrdiff_t>(mid),
+                                     metric_scales.end());
+                    scale = metric_scales[mid];
+                    used_metric_scale = true;
+                } else {
+                    std::vector<double> cam_dists;
+                    for (std::size_t i = 0; i < N; ++i) {
+                        if (!registered[i]) continue;
+                        const double d = glm::length(cams[i].camera_center() - scene_center);
+                        if (std::isfinite(d) && d > 1e-5) cam_dists.push_back(d);
+                    }
+                    if (!cam_dists.empty()) {
+                        std::nth_element(cam_dists.begin(), cam_dists.begin() + cam_dists.size() / 2, cam_dists.end());
+                        const double med_r = cam_dists[cam_dists.size() / 2];
+                        if (med_r > 1e-5) scale = 3.0 / med_r;
+                    }
                 }
 
                 const glm::dvec3 shift(-scene_center.x * scale, -ground_y * scale, -scene_center.z * scale);
                 apply_sim3_to_reconstruction(cams, tracks, registered, scale, glm::dmat3(1.0), shift);
+
+                if (used_guided_up || used_metric_scale) {
+                    char gbuf[256];
+                    std::snprintf(gbuf, sizeof(gbuf),
+                                  "Geometria guiada (v1.0): gravedad=%s (%zu V / %zu H), escala metrica=%s (x%.3f).",
+                                  used_guided_up ? "OK" : "camara",
+                                  vert_planes.size(), horiz_dirs.size(),
+                                  used_metric_scale ? "calibrada" : "auto",
+                                  scale);
+                    result.logs.push_back(gbuf);
+                }
             }
 
             if (!merged_into_primary) {

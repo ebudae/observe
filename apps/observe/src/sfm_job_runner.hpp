@@ -70,6 +70,12 @@ public:
                                 std::string group_id,
                                 observe::sfm::MeshReconstructOptions options = {});
 
+    // Launches an async standalone #InstanceId Sub-Mesh extraction job.
+    bool start_instance_submesh(observe::core::Project project_snapshot,
+                                std::string group_id,
+                                std::string instance_id,
+                                observe::sfm::MeshReconstructOptions options = {});
+
     // Launches an async cross-island RootSIFT visual stitch job.
     bool start_visual_island_stitch(observe::core::Project project_snapshot,
                                     std::string group_id,

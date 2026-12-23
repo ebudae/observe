@@ -720,6 +720,111 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
         }
     }
 
+    // 3.7. Cross-seam per-view exposure & white-balance equalization:
+    // Matches RGB brightness smoothly across chart boundaries where photos of differing exposure meet!
+    std::vector<glm::vec3> view_gain(views.size(), glm::vec3(1.0f));
+    if (opts.equalize_exposure && views.size() >= 2) {
+        struct SeamAccum {
+            glm::dvec3 log_sum{0.0};
+            double weight = 0.0;
+        };
+        std::unordered_map<std::uint64_t, SeamAccum> pair_seams;
+        pair_seams.reserve(views.size() * 8);
+        for (std::size_t f = 0; f < nf; ++f) {
+            const int va = tri_view[f];
+            if (va < 0) continue;
+            const std::uint32_t tri[3] = {
+                input_mesh.indices[f * 3 + 0],
+                input_mesh.indices[f * 3 + 1],
+                input_mesh.indices[f * 3 + 2]};
+            for (int e = 0; e < 3; ++e) {
+                const int nb = tri_adj[f][static_cast<std::size_t>(e)];
+                if (nb <= static_cast<int>(f)) continue;
+                const int vb = tri_view[static_cast<std::size_t>(nb)];
+                if (vb < 0 || vb == va) continue;
+
+                const glm::dvec3 pm = 0.5 * (glm::dvec3(input_mesh.vertices[tri[e]]) +
+                                             glm::dvec3(input_mesh.vertices[tri[(e + 1) % 3]]));
+                const TexView& A = views[static_cast<std::size_t>(va)];
+                const TexView& B = views[static_cast<std::size_t>(vb)];
+                const glm::dvec3 Xca = A.ext.world_to_cam(pm);
+                const glm::dvec3 Xcb = B.ext.world_to_cam(pm);
+                if (!A.K.is_in_fov_cam(Xca, A.w, A.h, 1.2) || !B.K.is_in_fov_cam(Xcb, B.w, B.h, 1.2)) continue;
+                const glm::dvec2 pa = A.K.project_cam(Xca);
+                const glm::dvec2 pb = B.K.project_cam(Xcb);
+                if (pa.x < 1.0 || pa.x >= A.w - 1.0 || pa.y < 1.0 || pa.y >= A.h - 1.0 ||
+                    pb.x < 1.0 || pb.x >= B.w - 1.0 || pb.y < 1.0 || pb.y >= B.h - 1.0) continue;
+
+                const glm::vec3 ca = sample_view_rgb_bilinear(A, static_cast<float>(pa.x), static_cast<float>(pa.y));
+                const glm::vec3 cb = sample_view_rgb_bilinear(B, static_cast<float>(pb.x), static_cast<float>(pb.y));
+                if (std::min({ca.r, ca.g, ca.b, cb.r, cb.g, cb.b}) < 0.05f ||
+                    std::max({ca.r, ca.g, ca.b, cb.r, cb.g, cb.b}) > 0.96f) continue;
+
+                const glm::dvec3 lr(
+                    std::log(static_cast<double>(cb.r) / static_cast<double>(ca.r)),
+                    std::log(static_cast<double>(cb.g) / static_cast<double>(ca.g)),
+                    std::log(static_cast<double>(cb.b) / static_cast<double>(ca.b)));
+                // Reject huge seam jumps (occlusion/shadow edges rather than global exposure difference)
+                if (std::max({std::abs(lr.x), std::abs(lr.y), std::abs(lr.z)}) > 0.50) continue;
+
+                int lo_v = va, hi_v = vb;
+                glm::dvec3 signed_lr = lr; // log(B) - log(A) => target g[lo] - g[hi] = signed_lr
+                if (lo_v > hi_v) { std::swap(lo_v, hi_v); signed_lr = -lr; }
+                const std::uint64_t pk = (static_cast<std::uint64_t>(lo_v) << 32) | static_cast<std::uint64_t>(hi_v);
+                auto& acc = pair_seams[pk];
+                acc.log_sum += signed_lr;
+                acc.weight += 1.0;
+            }
+        }
+        if (!pair_seams.empty()) {
+            const std::size_t nv_cams = views.size();
+            struct NeighborTerm { int other; double w; glm::dvec3 target_diff; };
+            std::vector<std::vector<NeighborTerm>> adj_seams(nv_cams);
+            for (const auto& [pk, acc] : pair_seams) {
+                if (acc.weight < 3.0) continue;
+                const int lo_v = static_cast<int>(pk >> 32);
+                const int hi_v = static_cast<int>(pk & 0xFFFFFFFFu);
+                const glm::dvec3 mean_d = acc.log_sum / acc.weight;
+                const double w = std::min(acc.weight, 120.0);
+                // Want g[lo_v] - g[hi_v] ≈ mean_d  =>  g[lo_v] = g[hi_v] + mean_d, g[hi_v] = g[lo_v] - mean_d
+                adj_seams[static_cast<std::size_t>(lo_v)].push_back({hi_v, w, mean_d});
+                adj_seams[static_cast<std::size_t>(hi_v)].push_back({lo_v, w, -mean_d});
+            }
+            std::vector<glm::dvec3> log_g(nv_cams, glm::dvec3(0.0));
+            constexpr double kPrior = 6.0;
+            for (int iter = 0; iter < 20; ++iter) {
+                for (std::size_t vi = 0; vi < nv_cams; ++vi) {
+                    if (adj_seams[vi].empty()) continue;
+                    glm::dvec3 num(0.0);
+                    double den = kPrior;
+                    for (const auto& nb : adj_seams[vi]) {
+                        num += nb.w * (log_g[static_cast<std::size_t>(nb.other)] + nb.target_diff);
+                        den += nb.w;
+                    }
+                    log_g[vi] = num / den;
+                }
+                // Zero-mean anchor keeps overall scene exposure neutral
+                glm::dvec3 mean_g(0.0);
+                int active_n = 0;
+                for (std::size_t vi = 0; vi < nv_cams; ++vi) {
+                    if (!adj_seams[vi].empty()) { mean_g += log_g[vi]; ++active_n; }
+                }
+                if (active_n > 0) {
+                    mean_g /= static_cast<double>(active_n);
+                    for (std::size_t vi = 0; vi < nv_cams; ++vi) {
+                        if (!adj_seams[vi].empty()) log_g[vi] -= mean_g;
+                    }
+                }
+            }
+            for (std::size_t vi = 0; vi < nv_cams; ++vi) {
+                view_gain[vi] = glm::vec3(
+                    static_cast<float>(std::clamp(std::exp(log_g[vi].x), 0.78, 1.28)),
+                    static_cast<float>(std::clamp(std::exp(log_g[vi].y), 0.78, 1.28)),
+                    static_cast<float>(std::clamp(std::exp(log_g[vi].z), 0.78, 1.28)));
+            }
+        }
+    }
+
     // 4. Connected same-view chart extraction (BFS) + tight 2D photo bounding boxes
     report_prog(progress, 0.50f, "Textura UV (Empaquetado)", "Agrupando charts y empaquetando atlas UV...");
     struct Chart {
@@ -1023,7 +1128,10 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                     const glm::dvec3 Xc = v.ext.world_to_cam(P);
                     if (Xc.z >= -1e-4) continue;
                     const glm::dvec2 sp = v.K.project_cam(Xc);
-                    const glm::vec3 rgb = sample_view_rgb_bilinear(v, static_cast<float>(sp.x), static_cast<float>(sp.y));
+                    const glm::vec3 rgb = glm::clamp(
+                        sample_view_rgb_bilinear(v, static_cast<float>(sp.x), static_cast<float>(sp.y)) *
+                            view_gain[static_cast<std::size_t>(ch.view_idx)],
+                        glm::vec3(0.0f), glm::vec3(1.0f));
                     const std::size_t o = row + static_cast<std::size_t>(px);
                     atlas_rgb[o * 3 + 0] = static_cast<std::uint8_t>(std::clamp(std::lround(rgb.r * 255.0f), 0L, 255L));
                     atlas_rgb[o * 3 + 1] = static_cast<std::uint8_t>(std::clamp(std::lround(rgb.g * 255.0f), 0L, 255L));

@@ -185,18 +185,21 @@ std::optional<std::filesystem::path> save_mesh_dialog(const std::string& default
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrFilter =
+        L"Malla 3D glTF Binario con textura (*.glb)\0*.glb\0"
+        L"Malla 3D Wavefront OBJ + MTL + PNG (*.obj)\0*.obj\0"
         L"Malla 3D con color PLY (*.ply)\0*.ply\0"
-        L"Malla 3D Wavefront OBJ (*.obj)\0*.obj\0"
         L"Todos los archivos (*.*)\0*.*\0";
     ofn.lpstrFile = file_buf;
     ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
-    ofn.lpstrDefExt = L"ply";
-    ofn.lpstrTitle = L"Exportar malla 3D (.ply / .obj)";
+    ofn.lpstrDefExt = L"glb";
+    ofn.lpstrTitle = L"Exportar malla 3D (.glb / .obj / .ply)";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetSaveFileNameW(&ofn)) {
         std::filesystem::path p(file_buf);
-        if (ofn.nFilterIndex == 2 && p.extension().empty()) {
-            p.replace_extension(".obj");
+        if (p.extension().empty()) {
+            if (ofn.nFilterIndex == 1) p.replace_extension(".glb");
+            else if (ofn.nFilterIndex == 2) p.replace_extension(".obj");
+            else if (ofn.nFilterIndex == 3) p.replace_extension(".ply");
         }
         return p;
     }

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <queue>
 
 namespace observe::app {
 
@@ -148,6 +149,203 @@ void update_overlay_texture(const observe::core::Project& project,
     state.cached_revision = mask.revision();
     state.cached_vis_bits = vis_bits;
     state.cached_opacity = state.overlay_opacity;
+}
+
+struct AutoSegmentStats {
+    std::size_t sky_px = 0;
+    std::size_t reflective_px = 0;
+    std::size_t tree_px = 0;
+    std::size_t applied_px = 0;
+};
+
+// Heuristic 1-click Auto-Capas pre-segmentation (Sky, Reflective glare, textured Tree foliage).
+// Strictly paints ONLY kUnassignedLabel (0) pixels via SemanticBitmapMask::apply_ai_class_suggestions (Rule R-03).
+AutoSegmentStats run_auto_segment_photo_mask(observe::core::SemanticBitmapMask& mask,
+                                             const unsigned char* rgba,
+                                             int w,
+                                             int h) {
+    using namespace observe::core;
+    AutoSegmentStats stats{};
+    if (!rgba || w < 8 || h < 8 || mask.width() != w || mask.height() != h) return stats;
+
+    const std::size_t N = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    std::vector<float> lum(N, 0.0f);
+    std::vector<float> grad(N, 0.0f);
+    for (std::size_t i = 0; i < N; ++i) {
+        const float r = static_cast<float>(rgba[i * 4 + 0]);
+        const float g = static_cast<float>(rgba[i * 4 + 1]);
+        const float b = static_cast<float>(rgba[i * 4 + 2]);
+        lum[i] = 0.299f * r + 0.587f * g + 0.114f * b;
+    }
+    for (int y = 1; y < h - 1; ++y) {
+        for (int x = 1; x < w - 1; ++x) {
+            const std::size_t idx = static_cast<std::size_t>(y) * w + x;
+            const float gx = std::abs(lum[idx + 1] - lum[idx - 1]);
+            const float gy = std::abs(lum[idx + w] - lum[idx - w]);
+            grad[idx] = 0.5f * (gx + gy);
+        }
+    }
+
+    std::vector<std::uint8_t> suggested(N, kUnassignedLabel);
+    const std::uint8_t lbl_sky = encode_semantic_label(SemanticClass::Sky);
+    const std::uint8_t lbl_refl = encode_semantic_label(SemanticClass::Reflective);
+    const std::uint8_t lbl_tree = encode_semantic_label(SemanticClass::Tree);
+
+    // 1. Sky: top-border connected smooth blue or bright overcast region (>= 2% of image area)
+    {
+        std::vector<std::uint8_t> sky_cand(N, 0);
+        std::queue<int> q;
+        const int top_rows = std::max(3, h / 32);
+        const int max_sky_y = static_cast<int>(h * 0.78f);
+
+        auto is_sky_pixel = [&](std::size_t idx) -> bool {
+            const float r = static_cast<float>(rgba[idx * 4 + 0]);
+            const float g = static_cast<float>(rgba[idx * 4 + 1]);
+            const float b = static_cast<float>(rgba[idx * 4 + 2]);
+            const float maxc = std::max({r, g, b});
+            const float minc = std::min({r, g, b});
+            const float sat = maxc - minc;
+            const bool blue_sky = (b > 118.0f && b > r + 14.0f && b >= g - 6.0f && grad[idx] < 24.0f);
+            const bool overcast_sky = (lum[idx] > 194.0f && sat < 34.0f && grad[idx] < 16.0f);
+            return blue_sky || overcast_sky;
+        };
+
+        for (int y = 0; y < top_rows; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::size_t idx = static_cast<std::size_t>(y) * w + x;
+                if (is_sky_pixel(idx)) {
+                    sky_cand[idx] = 1;
+                    q.push(static_cast<int>(idx));
+                }
+            }
+        }
+        std::size_t sky_count = 0;
+        static constexpr int kDx[4] = {-1, 1, 0, 0};
+        static constexpr int kDy[4] = {0, 0, -1, 1};
+        while (!q.empty()) {
+            const int cur = q.front();
+            q.pop();
+            ++sky_count;
+            const int cx = cur % w;
+            const int cy = cur / w;
+            const float cr = static_cast<float>(rgba[static_cast<std::size_t>(cur) * 4 + 0]);
+            const float cg = static_cast<float>(rgba[static_cast<std::size_t>(cur) * 4 + 1]);
+            const float cb = static_cast<float>(rgba[static_cast<std::size_t>(cur) * 4 + 2]);
+            for (int k = 0; k < 4; ++k) {
+                const int nx = cx + kDx[k];
+                const int ny = cy + kDy[k];
+                if (nx < 0 || nx >= w || ny < 0 || ny >= max_sky_y) continue;
+                const std::size_t nidx = static_cast<std::size_t>(ny) * w + nx;
+                if (sky_cand[nidx] || !is_sky_pixel(nidx)) continue;
+                const float dr = std::abs(static_cast<float>(rgba[nidx * 4 + 0]) - cr);
+                const float dg = std::abs(static_cast<float>(rgba[nidx * 4 + 1]) - cg);
+                const float db = std::abs(static_cast<float>(rgba[nidx * 4 + 2]) - cb);
+                if (std::max({dr, dg, db}) <= 26.0f) {
+                    sky_cand[nidx] = 1;
+                    q.push(static_cast<int>(nidx));
+                }
+            }
+        }
+        if (sky_count * 50 >= N) { // >= 2% area avoids indoor ceiling false positives
+            for (std::size_t i = 0; i < N; ++i) {
+                if (sky_cand[i]) {
+                    suggested[i] = lbl_sky;
+                    ++stats.sky_px;
+                }
+            }
+        }
+    }
+
+    // 2. Reflective: compact blown-out specular glare highlights (not Sky, bounded component area)
+    {
+        std::vector<std::uint8_t> glare(N, 0);
+        for (std::size_t i = 0; i < N; ++i) {
+            if (suggested[i] != kUnassignedLabel) continue;
+            const int r = rgba[i * 4 + 0];
+            const int g = rgba[i * 4 + 1];
+            const int b = rgba[i * 4 + 2];
+            if (std::min({r, g, b}) >= 242 && lum[i] >= 246.0f) {
+                glare[i] = 1;
+            }
+        }
+        std::vector<std::uint8_t> vis(N, 0);
+        std::vector<int> comp;
+        std::queue<int> q;
+        const std::size_t max_glare_comp = std::max<std::size_t>(64, N / 32); // <= 3.1% area
+        for (std::size_t i = 0; i < N; ++i) {
+            if (!glare[i] || vis[i]) continue;
+            comp.clear();
+            vis[i] = 1;
+            q.push(static_cast<int>(i));
+            while (!q.empty()) {
+                const int cur = q.front();
+                q.pop();
+                comp.push_back(cur);
+                const int cx = cur % w;
+                const int cy = cur / w;
+                static constexpr int kDx[4] = {-1, 1, 0, 0};
+                static constexpr int kDy[4] = {0, 0, -1, 1};
+                for (int k = 0; k < 4; ++k) {
+                    const int nx = cx + kDx[k];
+                    const int ny = cy + kDy[k];
+                    if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                    const std::size_t nidx = static_cast<std::size_t>(ny) * w + nx;
+                    if (glare[nidx] && !vis[nidx]) {
+                        vis[nidx] = 1;
+                        q.push(static_cast<int>(nidx));
+                    }
+                }
+            }
+            if (comp.size() >= 8 && comp.size() <= max_glare_comp) {
+                for (int px : comp) {
+                    suggested[static_cast<std::size_t>(px)] = lbl_refl;
+                    ++stats.reflective_px;
+                }
+            }
+        }
+    }
+
+    // 3. Tree / Foliage: textured natural green vegetation (requires local gradient so smooth green desk mats are safe!)
+    {
+        std::vector<std::uint8_t> foliage(N, 0);
+        for (int y = 1; y < h - 1; ++y) {
+            for (int x = 1; x < w - 1; ++x) {
+                const std::size_t i = static_cast<std::size_t>(y) * w + x;
+                if (suggested[i] != kUnassignedLabel) continue;
+                const float r = static_cast<float>(rgba[i * 4 + 0]);
+                const float g = static_cast<float>(rgba[i * 4 + 1]);
+                const float b = static_cast<float>(rgba[i * 4 + 2]);
+                const float maxc = std::max({r, g, b});
+                const float minc = std::min({r, g, b});
+                const float rel_sat = (maxc > 1.0f) ? ((maxc - minc) / maxc) : 0.0f;
+                const float exg = 2.0f * g - r - b;
+                if (g > 42.0f && g < 225.0f && g > r * 1.06f && g > b * 1.24f &&
+                    exg > 26.0f && rel_sat < 0.78f && grad[i] > 10.5f) {
+                    foliage[i] = 1;
+                }
+            }
+        }
+        // 3x3 morphological majority filter keeps cohesive canopies and eliminates isolated speckles
+        for (int y = 1; y < h - 1; ++y) {
+            for (int x = 1; x < w - 1; ++x) {
+                const std::size_t i = static_cast<std::size_t>(y) * w + x;
+                if (suggested[i] != kUnassignedLabel) continue;
+                int cnt = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        cnt += foliage[static_cast<std::size_t>(y + dy) * w + (x + dx)];
+                    }
+                }
+                if (cnt >= 4) {
+                    suggested[i] = lbl_tree;
+                    ++stats.tree_px;
+                }
+            }
+        }
+    }
+
+    stats.applied_px = mask.apply_ai_class_suggestions(suggested.data(), N);
+    return stats;
 }
 
 } // namespace
@@ -368,6 +566,35 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         mask.fill_all(lbl, inst, state.protect_assigned);
         modified = true;
         status_out = std::string("Foto rellenada con ") + class_label_es_utf8(state.active_class);
+    }
+
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.44f, 0.62f, 1.0f));
+    if (ImGui::SmallButton("Auto-Capas (IA)")) {
+        std::vector<unsigned char> img_rgba;
+        if (decode_photo_rgba_for_mask(*photo, project_root, mask.width(), mask.height(), img_rgba)) {
+            const AutoSegmentStats st = run_auto_segment_photo_mask(mask, img_rgba.data(), mask.width(), mask.height());
+            if (st.applied_px > 0) {
+                modified = true;
+                photo->sync_mask_summary();
+                const double total = static_cast<double>(std::max(1, mask.width() * mask.height()));
+                char abuf[220];
+                std::snprintf(abuf, sizeof(abuf),
+                              "Auto-Capas (R-03): Cielo %.1f%%, Reflejo %.1f%%, Arbol %.1f%% (sin tocar pintura manual).",
+                              100.0 * static_cast<double>(st.sky_px) / total,
+                              100.0 * static_cast<double>(st.reflective_px) / total,
+                              100.0 * static_cast<double>(st.tree_px) / total);
+                status_out = abuf;
+            } else {
+                status_out = "Auto-Capas: no se detecto cielo, reflejos ni vegetacion nuevos en zonas sin pintar.";
+            }
+        } else {
+            status_out = "Auto-Capas: no se pudo leer la imagen original en disco.";
+        }
+    }
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Pre-segmenta automaticamente Cielo, Reflejos y Arboles en 1 clic.\nRespeta la Regla R-03: solo pinta pixeles 0 sin tocar tus capas manuales (Ctrl+Z deshace).");
     }
 
     ImGui::SameLine();

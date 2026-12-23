@@ -642,6 +642,38 @@ DecodedPixels decode_photo_pixels_with_cap(const std::string& file_path,
     return decoded;
 }
 
+} // namespace
+
+bool decode_photo_rgba_for_mask(const observe::core::Photo& photo,
+                                const std::filesystem::path& project_root,
+                                int target_w,
+                                int target_h,
+                                std::vector<unsigned char>& out_rgba) {
+    out_rgba.clear();
+    if (target_w <= 0 || target_h <= 0 || photo.file_path.empty()) return false;
+    const DecodedPixels dec = decode_photo_pixels_with_cap(photo.file_path, project_root,
+                                                           std::max(target_w, target_h), false);
+    if (dec.rgba.empty() || dec.width <= 0 || dec.height <= 0 || dec.is_placeholder) {
+        return false;
+    }
+    out_rgba.resize(static_cast<std::size_t>(target_w) * static_cast<std::size_t>(target_h) * 4u);
+    for (int y = 0; y < target_h; ++y) {
+        const int sy = std::min(dec.height - 1, (y * dec.height) / target_h);
+        for (int x = 0; x < target_w; ++x) {
+            const int sx = std::min(dec.width - 1, (x * dec.width) / target_w);
+            const std::size_t si = (static_cast<std::size_t>(sy) * dec.width + sx) * 4u;
+            const std::size_t di = (static_cast<std::size_t>(y) * target_w + x) * 4u;
+            out_rgba[di + 0] = dec.rgba[si + 0];
+            out_rgba[di + 1] = dec.rgba[si + 1];
+            out_rgba[di + 2] = dec.rgba[si + 2];
+            out_rgba[di + 3] = dec.rgba[si + 3];
+        }
+    }
+    return true;
+}
+
+namespace {
+
 // Generates a stylized placeholder photograph (pure CPU, safe to run on background worker threads)
 DecodedPixels make_demo_placeholder_pixels(const std::string& photo_id, float cam_x, int w, int h) {
     DecodedPixels out;

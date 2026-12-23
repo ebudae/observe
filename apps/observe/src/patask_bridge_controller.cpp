@@ -263,7 +263,7 @@ struct ObservePataskBridge::Impl {
     void rebuild_client_locked() {
         patask::core::Config cfg;
         cfg.toolName = "Observe";
-        cfg.toolVersion = "0.9.0";
+        cfg.toolVersion = "1.0.0";
         cfg.toolKind = "3d";
         cfg.hostName = "Observe Desktop";
         cfg.deviceName = get_computer_name_utf8();
@@ -726,12 +726,12 @@ struct ObservePataskBridge::Impl {
                     "{\"started\":true,\"atlas_size\":" + std::to_string(atlas_sz) + "}");
             });
 
-        // 14. export.mesh (mutating: exports active group's reconstructed mesh to .ply or .obj+.mtl+.png)
+        // 14. export.mesh (mutating: exports active group's reconstructed mesh to .glb, .obj+.mtl+.png or .ply)
         client->registerCommand(
-            {"export.mesh", "Exportar Malla 3D (.PLY / .OBJ)",
-             "Exporta la malla 3D reconstruida del grupo activo a un archivo .ply o .obj.",
+            {"export.mesh", "Exportar Malla 3D (.GLB / .OBJ / .PLY)",
+             "Exporta la malla 3D reconstruida del grupo activo a .glb (glTF 2.0 con textura embebida), .obj o .ply.",
              true,
-             {{"out_path", "string", "Ruta absoluta de salida (.ply o .obj)", true}}},
+             {{"out_path", "string", "Ruta absoluta de salida (.glb, .obj o .ply)", true}}},
             [this](const std::string& params_json) -> patask::core::CommandResult {
                 if (!action_cbs.export_mesh) {
                     return patask::core::CommandResult::failure("export.mesh callback not wired.");
@@ -747,6 +747,29 @@ struct ObservePataskBridge::Impl {
                 }
                 return patask::core::CommandResult::success(
                     "{\"exported\":true,\"path\":\"" + patask::core::detail::jsonEscape(op) + "\"}");
+            });
+
+        // 15. pipeline.extract_instance (mutating: extracts standalone #InstanceId submesh asynchronously)
+        client->registerCommand(
+            {"pipeline.extract_instance", "Extraer Sub-Malla de Objeto (#InstanceId)",
+             "Aísla y reconstruye una sub-malla independiente para el objeto identificado por instance_id.",
+             true,
+             {{"instance_id", "string", "InstanceId del objeto (ej. mesa-pc)", true}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!action_cbs.extract_instance) {
+                    return patask::core::CommandResult::failure("pipeline.extract_instance callback not wired.");
+                }
+                rapidjson::Document pd;
+                if (pd.Parse(params_json.c_str()).HasParseError() || !pd.IsObject() ||
+                    !pd.HasMember("instance_id") || !pd["instance_id"].IsString()) {
+                    return patask::core::CommandResult::failure("instance_id is required.");
+                }
+                const std::string iid = pd["instance_id"].GetString();
+                if (!action_cbs.extract_instance(iid)) {
+                    return patask::core::CommandResult::failure("No se pudo iniciar la extracción de sub-malla #ID.");
+                }
+                return patask::core::CommandResult::success(
+                    "{\"started\":true,\"instance_id\":\"" + patask::core::detail::jsonEscape(iid) + "\"}");
             });
     }
 
