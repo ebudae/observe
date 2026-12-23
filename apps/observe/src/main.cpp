@@ -73,11 +73,62 @@ enum class PhotoFilter {
 };
 
 struct LayoutMetrics {
-    float left_width = 270.0f;
-    float right_width = 345.0f;
-    float bottom_height = 200.0f;
+    float left_width = 250.0f;
+    float right_width = 335.0f;
+    float bottom_height = 192.0f;
     float splitter_thickness = 4.0f;
+    bool show_left = true;
+    bool show_right = true;
+    bool show_bottom = true;
+    bool auto_portrait_checked = false;
+    bool focus_mode = false;
+    bool pre_focus_left = true;
+    bool pre_focus_right = true;
+    bool pre_focus_bottom = true;
 };
+
+void toggle_focus_mode(LayoutMetrics& l) noexcept {
+    if (!l.focus_mode) {
+        l.pre_focus_left = l.show_left;
+        l.pre_focus_right = l.show_right;
+        l.pre_focus_bottom = l.show_bottom;
+        l.show_left = false;
+        l.show_right = false;
+        l.show_bottom = false;
+        l.focus_mode = true;
+    } else {
+        l.show_left = l.pre_focus_left;
+        l.show_right = l.pre_focus_right;
+        l.show_bottom = l.pre_focus_bottom;
+        if (!l.show_left && !l.show_right && !l.show_bottom) {
+            l.show_right = true;
+            l.show_bottom = true;
+        }
+        l.focus_mode = false;
+    }
+}
+
+void toggle_left_pane(LayoutMetrics& l, float win_w) noexcept {
+    l.focus_mode = false;
+    l.show_left = !l.show_left;
+    // On vertical/narrow screens (<1180px), auto-fold opposite column so the viewport stays wide!
+    if (l.show_left && win_w < 1180.0f) {
+        l.show_right = false;
+    }
+}
+
+void toggle_right_pane(LayoutMetrics& l, float win_w) noexcept {
+    l.focus_mode = false;
+    l.show_right = !l.show_right;
+    if (l.show_right && win_w < 1180.0f) {
+        l.show_left = false;
+    }
+}
+
+void toggle_bottom_pane(LayoutMetrics& l) noexcept {
+    l.focus_mode = false;
+    l.show_bottom = !l.show_bottom;
+}
 
 struct ProjectUndoSnapshot {
     Project project;
@@ -2405,6 +2456,14 @@ int main(int argc, char* argv[]) {
                 } else if (key == SDLK_TAB && !ctrl && !alt) {
                     state.center_mode = (state.center_mode == CenterViewMode::Model3D)
                         ? CenterViewMode::PhotoLayers2D : CenterViewMode::Model3D;
+                } else if (key == SDLK_F1 && !ctrl && !alt && !ev.key.repeat) {
+                    toggle_left_pane(state.layout, static_cast<float>(win_w));
+                } else if (key == SDLK_F2 && !ctrl && !alt && !ev.key.repeat) {
+                    toggle_right_pane(state.layout, static_cast<float>(win_w));
+                } else if (key == SDLK_F3 && !ctrl && !alt && !ev.key.repeat) {
+                    toggle_bottom_pane(state.layout);
+                } else if ((key == SDLK_F4 || key == SDLK_F11) && !ctrl && !alt && !ev.key.repeat) {
+                    toggle_focus_mode(state.layout);
                 } else if ((key == SDLK_LEFT || key == SDLK_LEFTBRACKET) && !ctrl && !alt && resolved_opt && !resolved_opt->cameras.empty()) {
                     step_filtered_photo(state, *resolved_opt, -1);
                 } else if ((key == SDLK_RIGHT || key == SDLK_RIGHTBRACKET) && !ctrl && !alt && resolved_opt && !resolved_opt->cameras.empty()) {
@@ -2601,8 +2660,31 @@ int main(int argc, char* argv[]) {
                 if (ImGui::MenuItem("Modelo 3D y Entorno", nullptr, state.center_mode == CenterViewMode::Model3D)) {
                     state.center_mode = CenterViewMode::Model3D;
                 }
-                if (ImGui::MenuItem("Capas de la Foto (2D)", nullptr, state.center_mode == CenterViewMode::PhotoLayers2D)) {
+                if (ImGui::MenuItem("Capas de la Foto (2D)", "Tab", state.center_mode == CenterViewMode::PhotoLayers2D)) {
                     state.center_mode = CenterViewMode::PhotoLayers2D;
+                }
+                ImGui::Separator();
+                if (ImGui::BeginMenu("Paneles")) {
+                    if (ImGui::MenuItem("Panel Izquierdo (Grupos y Fotos)", "F1", state.layout.show_left)) {
+                        toggle_left_pane(state.layout, W);
+                    }
+                    if (ImGui::MenuItem("Inspector Derecho", "F2", state.layout.show_right)) {
+                        toggle_right_pane(state.layout, W);
+                    }
+                    if (ImGui::MenuItem("Tira de Fotos y Consola", "F3", state.layout.show_bottom)) {
+                        toggle_bottom_pane(state.layout);
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Modo Foco (Solo Visor)", "F4", state.layout.focus_mode)) {
+                        toggle_focus_mode(state.layout);
+                    }
+                    if (ImGui::MenuItem("Mostrar todos los paneles")) {
+                        state.layout.show_left = true;
+                        state.layout.show_right = true;
+                        state.layout.show_bottom = true;
+                        state.layout.focus_mode = false;
+                    }
+                    ImGui::EndMenu();
                 }
                 ImGui::Separator();
                 if (ImGui::BeginMenu("Tema de Interfaz")) {
@@ -2774,13 +2856,15 @@ int main(int argc, char* argv[]) {
             }
 
             // Clean project title + right-aligned Undo/Redo vector icons & compact primary studio actions
-            ImGui::Separator();
             const bool dirty_flag = has_unsaved_changes(state);
-            ImGui::TextDisabled("%s%s", state.project.name.c_str(), dirty_flag ? " *" : "");
+            const float quick_w = 332.0f;
+            if (ImGui::GetContentRegionAvail().x > quick_w + 130.0f) {
+                ImGui::Separator();
+                ImGui::TextDisabled("%s%s", state.project.name.c_str(), dirty_flag ? " *" : "");
+            }
 
-            const float quick_w = 342.0f;
-            if (ImGui::GetContentRegionAvail().x > quick_w) {
-                ImGui::SetCursorPosX(ImGui::GetWindowWidth() - quick_w);
+            if (ImGui::GetContentRegionAvail().x > quick_w - 20.0f) {
+                ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 6.0f, ImGui::GetWindowWidth() - quick_w));
                 const bool busy_top = state.sfm_runner.is_running();
                 const std::string undo_tip = state.undo_stack.empty()
                     ? "Deshacer (Ctrl+Z)" : ("Deshacer: " + state.undo_stack.back().label + " (Ctrl+Z)");
@@ -2795,13 +2879,13 @@ int main(int argc, char* argv[]) {
                                             !busy_top && !state.redo_stack.empty(), redo_tip.c_str())) {
                     action_redo_project(state);
                 }
-                ImGui::SameLine(0.0f, 10.0f);
+                ImGui::SameLine(0.0f, 8.0f);
                 if (ImGui::SmallButton("+ Carpeta")) action_add_photo_folder(state);
-                ImGui::SameLine(0.0f, 5.0f);
+                ImGui::SameLine(0.0f, 4.0f);
                 if (ImGui::SmallButton("+ Fotos")) action_add_photos(state);
-                ImGui::SameLine(0.0f, 5.0f);
+                ImGui::SameLine(0.0f, 4.0f);
                 if (ImGui::SmallButton("+ Vídeo")) action_open_video_import(state);
-                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::SameLine(0.0f, 5.0f);
                 if (studio_pill_button(state.theme.colors, dirty_flag ? "Guardar *" : "Guardar", dirty_flag, true)) {
                     action_save_project(state, false);
                 }
@@ -2814,24 +2898,46 @@ int main(int argc, char* argv[]) {
         // may replace or reallocate state.project.photos/groups; refresh all pointers before drawing panes!
         refresh_resolved_scene();
 
-        // Clamp splitter layout cleanly on window resize
-        const float sp = state.layout.splitter_thickness;
-        state.layout.left_width = std::clamp(state.layout.left_width, 200.0f, std::max(220.0f, W * 0.36f));
-        state.layout.right_width = std::clamp(state.layout.right_width, 250.0f, std::max(270.0f, W * 0.40f));
-        state.layout.bottom_height = std::clamp(state.layout.bottom_height, 110.0f, std::max(130.0f, (H - menu_h) * 0.45f));
+        // Auto-adapt on portrait / narrow monitors on first layout so the 3D viewport is immediately spacious
+        if (!state.layout.auto_portrait_checked && W > 200.0f && H > 200.0f) {
+            state.layout.auto_portrait_checked = true;
+            if (W < 1180.0f || W < H) {
+                state.layout.show_left = false; // Photos are already visible in Bottom Strip; open anytime via 'Izq' (F1)
+            }
+        }
+        // If an action explicitly requests focusing an Inspector tab, ensure Inspector is open
+        if (state.focus_guide_inspector_tab || state.focus_islands_tab || state.focus_tie_points_tab) {
+            if (!state.layout.show_right) {
+                toggle_right_pane(state.layout, W);
+            }
+        }
 
-        const float main_y = menu_h;
-        const float main_h = std::max(180.0f, H - menu_h - state.layout.bottom_height - sp);
-        const float center_x = state.layout.left_width + sp;
-        const float center_w = std::max(220.0f, W - state.layout.left_width - state.layout.right_width - 2.0f * sp);
-        const float right_x = center_x + center_w + sp;
-        const float bottom_y = main_y + main_h + sp;
+        // Clamp splitter layout cleanly on window resize, accounting for collapsible panes
+        const float sp = state.layout.splitter_thickness;
+        state.layout.left_width = std::clamp(state.layout.left_width, 200.0f, std::max(220.0f, W * 0.42f));
+        state.layout.right_width = std::clamp(state.layout.right_width, 260.0f, std::max(280.0f, W * 0.46f));
+        state.layout.bottom_height = std::clamp(state.layout.bottom_height, 110.0f, std::max(130.0f, (H - menu_h) * 0.42f));
+
+        const float eff_left_w   = state.layout.show_left ? state.layout.left_width : 0.0f;
+        const float eff_right_w  = state.layout.show_right ? state.layout.right_width : 0.0f;
+        const float eff_bottom_h = state.layout.show_bottom ? state.layout.bottom_height : 0.0f;
+        const float left_sp      = state.layout.show_left ? sp : 0.0f;
+        const float right_sp     = state.layout.show_right ? sp : 0.0f;
+        const float bottom_sp    = state.layout.show_bottom ? sp : 0.0f;
+
+        const float main_y   = menu_h;
+        const float main_h   = std::max(180.0f, H - menu_h - eff_bottom_h - bottom_sp);
+        const float center_x = eff_left_w + left_sp;
+        const float center_w = std::max(220.0f, W - eff_left_w - eff_right_w - left_sp - right_sp);
+        const float right_x  = center_x + center_w + right_sp;
+        const float bottom_y = main_y + main_h + bottom_sp;
 
         const ImGuiWindowFlags fixed_pane_flags =
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
             ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus;
 
-        // ==================== 1. LEFT FIXED PANE: GROUPS & PHOTOS ====================
+        // ==================== 1. LEFT FIXED PANE: GROUPS & PHOTOS (COLLAPSIBLE: F1) ====================
+        if (state.layout.show_left) {
         ImGui::SetNextWindowPos(ImVec2(0.0f, main_y));
         ImGui::SetNextWindowSize(ImVec2(state.layout.left_width, main_h));
         if (ImGui::Begin("##LeftPane", nullptr, fixed_pane_flags)) {
@@ -2850,6 +2956,11 @@ int main(int argc, char* argv[]) {
                     ImGui::SetTooltip("Fusión no destructiva de varios grupos (Regla R-04).");
                 }
             }
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowWidth() - 30.0f));
+            if (ImGui::SmallButton("«##hide_left")) {
+                state.layout.show_left = false;
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ocultar panel izquierdo (F1)");
             ImGui::Separator();
 
             const float groups_h = std::max(84.0f, main_h * 0.20f);
@@ -2985,6 +3096,7 @@ int main(int argc, char* argv[]) {
             ImGui::EndChild();
         }
         ImGui::End();
+        } // end if (state.layout.show_left)
 
         // Refresh after LeftPane (group switch, photo selection, or '+ Añadir' photo reallocation)
         refresh_resolved_scene();
@@ -2996,19 +3108,46 @@ int main(int argc, char* argv[]) {
             state.center_mode == CenterViewMode::Model3D ? center_header_h : main_h));
         if (ImGui::Begin("##CenterPane", nullptr, fixed_pane_flags | ImGuiWindowFlags_NoScrollbar)) {
             const StudioThemeColors& tc = state.theme.colors;
-            // Row 1: Clean Mode Switcher + Calm 4-Step Pipeline Stepper
+            const bool compact_bar = (center_w < 740.0f);
+            const bool ultra_narrow = (center_w < 540.0f);
+
+            // Row 1: Panel toggles (1-click collapse for portrait screens) + Mode Switcher + Responsive Pipeline
+            if (studio_pill_button(tc, "Izq", state.layout.show_left, true)) {
+                toggle_left_pane(state.layout, W);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mostrar/ocultar Panel Izquierdo (F1)");
+            ImGui::SameLine(0.0f, 3.0f);
+            if (studio_pill_button(tc, "Insp", state.layout.show_right, true)) {
+                toggle_right_pane(state.layout, W);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mostrar/ocultar Inspector Derecho (F2)");
+            ImGui::SameLine(0.0f, 3.0f);
+            if (studio_pill_button(tc, "Tira", state.layout.show_bottom, true)) {
+                toggle_bottom_pane(state.layout);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mostrar/ocultar Tira de Fotos (F3)");
+            ImGui::SameLine(0.0f, 3.0f);
+            if (studio_pill_button(tc, "Foco", state.layout.focus_mode, true)) {
+                toggle_focus_mode(state.layout);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Modo Foco: oculta todos los paneles para ver el visor al 100%% (F4)");
+
+            ImGui::SameLine(0.0f, 8.0f);
             const bool is_3d = (state.center_mode == CenterViewMode::Model3D);
-            if (studio_pill_button(tc, " Modelo 3D ", is_3d)) {
+            if (studio_pill_button(tc, compact_bar ? "3D" : " Modelo 3D ", is_3d, compact_bar)) {
                 state.center_mode = CenterViewMode::Model3D;
             }
-            ImGui::SameLine(0.0f, 4.0f);
-            if (studio_pill_button(tc, " Capas 2D ", !is_3d)) {
+            ImGui::SameLine(0.0f, 3.0f);
+            if (studio_pill_button(tc, compact_bar ? "2D" : " Capas 2D ", !is_3d, compact_bar)) {
                 state.center_mode = CenterViewMode::PhotoLayers2D;
             }
 
-            ImGui::SameLine(0.0f, 12.0f);
+            ImGui::SameLine(0.0f, 8.0f);
             if (state.sfm_runner.is_running()) {
-                if (studio_danger_button(tc, " Cancelar cálculo ")) {
+                const auto prog = state.sfm_runner.progress();
+                char cancel_lbl[40];
+                std::snprintf(cancel_lbl, sizeof(cancel_lbl), "Cancelar (%.0f%%)", prog.fraction * 100.0f);
+                if (studio_danger_button(tc, cancel_lbl, ImVec2(0, 0), compact_bar)) {
                     state.sfm_runner.request_cancel();
                     state.log("Solicitando cancelación del cálculo...");
                 }
@@ -3017,13 +3156,6 @@ int main(int argc, char* argv[]) {
                 const ImVec4 col_mvs = ImVec4(0.22f, 0.72f, 0.86f, 1.0f);
                 const ImVec4 col_msh = ImVec4(0.64f, 0.46f, 0.92f, 1.0f);
                 const ImVec4 col_tex = tc.accent;
-
-                if (studio_step_button(tc, " 1. SfM", col_sfm, false)) {
-                    action_start_sfm(state, false);
-                }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Coloca las fotos automáticamente y reconstruye la nube 3D (respeta priors manuales)");
-                }
 
                 bool has_existing_computed = false;
                 bool has_points_for_mesh = false;
@@ -3044,61 +3176,106 @@ int main(int argc, char* argv[]) {
                         }
                     }
                 }
-                if (has_existing_computed) {
-                    ImGui::SameLine(0.0f, 4.0f);
-                    if (ImGui::Button("+ Aditivo")) {
-                        action_start_sfm(state, true);
-                    }
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Registra solo fotos nuevas sobre las poses SfM ya calculadas (Regla R-09)");
-                    }
 
-                    ImGui::SameLine(0.0f, 6.0f);
-                    if (studio_step_button(tc, " 2. Densa", col_mvs, false)) {
-                        action_start_dense_mvs(state);
+                if (compact_bar) {
+                    // Responsive Pipeline dropdown so ALL 4 stages stay 100% accessible on vertical screens!
+                    if (studio_step_button(tc, " Reconstruir v", tc.accent, false)) {
+                        ImGui::OpenPopup("##PipelineQuickPopup");
+                    }
+                    if (ImGui::BeginPopup("##PipelineQuickPopup")) {
+                        studio_section_heading(state.theme, "Pipeline de Fotogrametría");
+                        if (studio_step_button(tc, " 1. Calcular SfM (Poses + Nube)", col_sfm, false, ImVec2(245.0f, 0.0f))) {
+                            action_start_sfm(state, false);
+                            ImGui::CloseCurrentPopup();
+                        }
+                        if (has_existing_computed) {
+                            if (ImGui::Button("    + SfM Aditivo (solo fotos nuevas)", ImVec2(245.0f, 0.0f))) {
+                                action_start_sfm(state, true);
+                                ImGui::CloseCurrentPopup();
+                            }
+                            if (studio_step_button(tc, " 2. Nube Densa (MVS Piramidal)", col_mvs, false, ImVec2(245.0f, 0.0f))) {
+                                action_start_dense_mvs(state);
+                                ImGui::CloseCurrentPopup();
+                            }
+                        }
+                        if (has_points_for_mesh) {
+                            if (studio_step_button(tc, " 3. Generar Malla 3D (TSDF)", col_msh, false, ImVec2(245.0f, 0.0f))) {
+                                action_start_mesh_reconstruct(state);
+                                ImGui::CloseCurrentPopup();
+                            }
+                        }
+                        if (has_mesh_for_texture) {
+                            if (studio_step_button(tc, " 4. Texturizar (Atlas UV + Normal)", col_tex, false, ImVec2(245.0f, 0.0f))) {
+                                action_start_texture_bake(state);
+                                ImGui::CloseCurrentPopup();
+                            }
+                        }
+                        ImGui::EndPopup();
+                    }
+                } else {
+                    if (studio_step_button(tc, " 1. SfM", col_sfm, false)) {
+                        action_start_sfm(state, false);
                     }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("PatchMatch MVS Semántico Piramidal (0.5x->1.0x): genera nube 3D densa orientada con color");
+                        ImGui::SetTooltip("Coloca las fotos automáticamente y reconstruye la nube 3D (respeta priors manuales)");
                     }
-                }
-                if (has_points_for_mesh) {
-                    ImGui::SameLine(0.0f, 6.0f);
-                    if (studio_step_button(tc, " 3. Malla", col_msh, false)) {
-                        action_start_mesh_reconstruct(state);
+                    if (has_existing_computed) {
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::Button("+ Aditivo")) {
+                            action_start_sfm(state, true);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Registra solo fotos nuevas sobre las poses SfM ya calculadas (Regla R-09)");
+                        }
+                        ImGui::SameLine(0.0f, 6.0f);
+                        if (studio_step_button(tc, " 2. Densa", col_mvs, false)) {
+                            action_start_dense_mvs(state);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("PatchMatch MVS Semántico Piramidal (0.5x->1.0x): genera nube 3D densa orientada con color");
+                        }
                     }
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Reconstruye malla 3D TSDF disperso 8x8x8 + cierre de huecos + suavizado Taubin");
+                    if (has_points_for_mesh) {
+                        ImGui::SameLine(0.0f, 6.0f);
+                        if (studio_step_button(tc, " 3. Malla", col_msh, false)) {
+                            action_start_mesh_reconstruct(state);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Reconstruye malla 3D TSDF disperso 8x8x8 + cierre de huecos + suavizado Taubin");
+                        }
                     }
-                }
-                if (has_mesh_for_texture) {
-                    ImGui::SameLine(0.0f, 6.0f);
-                    if (studio_step_button(tc, " 4. Textura", col_tex, false)) {
-                        action_start_texture_bake(state);
-                    }
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Proyecta las fotos calibradas generando Atlas UV + Normal Map tangente (exportable a .GLB)");
+                    if (has_mesh_for_texture) {
+                        ImGui::SameLine(0.0f, 6.0f);
+                        if (studio_step_button(tc, " 4. Textura", col_tex, false)) {
+                            action_start_texture_bake(state);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Proyecta las fotos calibradas generando Atlas UV + Normal Map tangente (exportable a .GLB)");
+                        }
                     }
                 }
             }
 
-            ImGui::SameLine(0.0f, 10.0f);
-            ImGui::TextDisabled("|  %s", state.project.groups.empty() ? "-" : state.project.groups[state.active_group_idx].name.c_str());
+            if (!compact_bar && ImGui::GetContentRegionAvail().x > 90.0f) {
+                ImGui::SameLine(0.0f, 10.0f);
+                ImGui::TextDisabled("|  %s", state.project.groups.empty() ? "-" : state.project.groups[state.active_group_idx].name.c_str());
+            }
 
             if (is_3d) {
-                // Row 2: Uncluttered 3D Toolbar (Gizmo pills + Capas 3D popover + top 4 quick toggles)
-                if (studio_pill_button(tc, "Mover (1)", state.gizmo_mode == GizmoMode::Translate, true)) {
+                // Row 2: Uncluttered Responsive 3D Toolbar (never clips buttons on vertical/portrait screens!)
+                if (studio_pill_button(tc, ultra_narrow ? "M (1)" : "Mover (1)", state.gizmo_mode == GizmoMode::Translate, true)) {
                     state.gizmo_mode = GizmoMode::Translate;
                 }
                 ImGui::SameLine(0.0f, 3.0f);
-                if (studio_pill_button(tc, "Rotar (2)", state.gizmo_mode == GizmoMode::Rotate, true)) {
+                if (studio_pill_button(tc, ultra_narrow ? "R (2)" : "Rotar (2)", state.gizmo_mode == GizmoMode::Rotate, true)) {
                     state.gizmo_mode = GizmoMode::Rotate;
                 }
                 ImGui::SameLine(0.0f, 3.0f);
-                if (studio_pill_button(tc, "Escala (3)", state.gizmo_mode == GizmoMode::Scale, true)) {
+                if (studio_pill_button(tc, ultra_narrow ? "E (3)" : "Escala (3)", state.gizmo_mode == GizmoMode::Scale, true)) {
                     state.gizmo_mode = GizmoMode::Scale;
                 }
 
-                ImGui::SameLine(0.0f, 10.0f);
+                ImGui::SameLine(0.0f, 8.0f);
                 if (ImGui::SmallButton("Capas 3D v")) {
                     ImGui::OpenPopup("##Capas3DPopup");
                 }
@@ -3125,25 +3302,35 @@ int main(int argc, char* argv[]) {
                     ImGui::Checkbox("Malla sólida", &state.show_models_solid);
                     ImGui::Checkbox("Textura fotográfica UV", &state.show_mesh_texture);
                     ImGui::Checkbox("Alambre (wireframe)", &state.show_models_wireframe);
+                    ImGui::Checkbox("Solo Modelo (ocultar fondo)", &state.model_only_filter);
                     ImGui::EndPopup();
                 }
 
-                ImGui::SameLine(0.0f, 8.0f);
-                if (studio_pill_button(tc, "Puntos", state.show_point_cloud, true)) state.show_point_cloud = !state.show_point_cloud;
-                ImGui::SameLine(0.0f, 3.0f);
-                if (studio_pill_button(tc, "Sólido", state.show_models_solid, true)) state.show_models_solid = !state.show_models_solid;
-                ImGui::SameLine(0.0f, 3.0f);
-                if (studio_pill_button(tc, "Textura", state.show_mesh_texture, true)) state.show_mesh_texture = !state.show_mesh_texture;
-                ImGui::SameLine(0.0f, 3.0f);
-                if (studio_pill_button(tc, "Alambre", state.show_models_wireframe, true)) state.show_models_wireframe = !state.show_models_wireframe;
+                if (!ultra_narrow) {
+                    ImGui::SameLine(0.0f, 6.0f);
+                    if (studio_pill_button(tc, "Puntos", state.show_point_cloud, true)) state.show_point_cloud = !state.show_point_cloud;
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (studio_pill_button(tc, "Sólido", state.show_models_solid, true)) state.show_models_solid = !state.show_models_solid;
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (studio_pill_button(tc, "Textura", state.show_mesh_texture, true)) state.show_mesh_texture = !state.show_mesh_texture;
+                    if (!compact_bar) {
+                        ImGui::SameLine(0.0f, 3.0f);
+                        if (studio_pill_button(tc, "Alambre", state.show_models_wireframe, true)) state.show_models_wireframe = !state.show_models_wireframe;
+                        ImGui::SameLine(0.0f, 5.0f);
+                        if (studio_pill_button(tc, "Solo Modelo", state.model_only_filter, true)) state.model_only_filter = !state.model_only_filter;
+                    }
+                } else {
+                    ImGui::SameLine(0.0f, 5.0f);
+                    if (studio_pill_button(tc, "Sólido", state.show_models_solid, true)) state.show_models_solid = !state.show_models_solid;
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (studio_pill_button(tc, "Textura", state.show_mesh_texture, true)) state.show_mesh_texture = !state.show_mesh_texture;
+                }
                 ImGui::SameLine(0.0f, 6.0f);
-                if (studio_pill_button(tc, "Solo Modelo", state.model_only_filter, true)) state.model_only_filter = !state.model_only_filter;
-                ImGui::SameLine(0.0f, 8.0f);
-                if (ImGui::SmallButton("Reset Vista")) {
+                if (ImGui::SmallButton("Reset")) {
                     state.camera.reset();
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Alt+Izq: rotar cámara seleccionada | C: colocar prior aquí | R: centrar vista");
+                    ImGui::SetTooltip("Restablecer cámara 3D (R) | Alt+Izq: rotar cámara | C: prior aquí");
                 }
             } else {
                 // Quick inline photo switcher & blur exclusion right in the 2D header bar!
@@ -3193,14 +3380,20 @@ int main(int argc, char* argv[]) {
         center_3d_rect.width = std::max(1, static_cast<int>(center_w));
         center_3d_rect.height = std::max(1, static_cast<int>(main_h - center_header_h));
 
-        // ==================== 3. RIGHT FIXED PANE: INSPECTOR ====================
+        // ==================== 3. RIGHT FIXED PANE: INSPECTOR (COLLAPSIBLE: F2) ====================
+        if (state.layout.show_right) {
         ImGui::SetNextWindowPos(ImVec2(right_x, main_y));
         ImGui::SetNextWindowSize(ImVec2(state.layout.right_width, main_h));
         if (ImGui::Begin("##RightInspector", nullptr, fixed_pane_flags)) {
             studio_section_heading(state.theme, "INSPECTOR");
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowWidth() - 30.0f));
+            if (ImGui::SmallButton("»##hide_right")) {
+                state.layout.show_right = false;
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ocultar Inspector (F2)");
             ImGui::Separator();
 
-            if (ImGui::BeginTabBar("##InspectorTabs")) {
+            if (ImGui::BeginTabBar("##InspectorTabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
                 // ---- Tab 1: Pose & Group Merge Transform ----
                 if (ImGui::BeginTabItem("Pose")) {
                     if (!state.project.groups.empty()) {
@@ -3418,7 +3611,7 @@ int main(int argc, char* argv[]) {
                 // ---- Tab 2: 3D Semantic Guide Objects (ProxyGuide) ----
                 const ImGuiTabItemFlags guide_tab_flags = state.focus_guide_inspector_tab ? ImGuiTabItemFlags_SetSelected : 0;
                 state.focus_guide_inspector_tab = false;
-                if (ImGui::BeginTabItem("Guías 3D", nullptr, guide_tab_flags)) {
+                if (ImGui::BeginTabItem("Guías", nullptr, guide_tab_flags)) {
                     if (ImGui::Button("+ Crear Guía 3D con ID")) {
                         state.open_new_guide_modal = true;
                     }
@@ -3900,7 +4093,7 @@ int main(int argc, char* argv[]) {
                 // ---- Tab 3b: Manual Tie Points / Control Points (Observe 1.1) ----
                 const ImGuiTabItemFlags tp_tab_flags = state.focus_tie_points_tab ? ImGuiTabItemFlags_SetSelected : 0;
                 state.focus_tie_points_tab = false;
-                if (ImGui::BeginTabItem("Puntos TP", nullptr, tp_tab_flags)) {
+                if (ImGui::BeginTabItem("TP", nullptr, tp_tab_flags)) {
                     Group* active_grp_tp = resolve_editable_atomic_group(state);
                     const StudioThemeColors& tc = state.theme.colors;
                     if (begin_studio_card(state.theme, "##tp_list_card", "Puntos de Control (Tie Points)")) {
@@ -4247,7 +4440,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 // ---- Tab 4: Semantic Policy Matrix ----
-                if (ImGui::BeginTabItem("Políticas")) {
+                if (ImGui::BeginTabItem("Reglas")) {
                     ImGui::TextDisabled("Reglas globales de cálculo y modelo:");
                     ImGui::Separator();
                     for (std::size_t i = 0; i < kSemanticClassCount; ++i) {
@@ -4282,15 +4475,22 @@ int main(int argc, char* argv[]) {
             }
         }
         ImGui::End();
+        } // end if (state.layout.show_right)
 
-        // ==================== 4. BOTTOM FIXED PANE: PHOTO STRIP & CONSOLE (ABLETON STYLE) ====================
+        // ==================== 4. BOTTOM FIXED PANE: PHOTO STRIP & CONSOLE (COLLAPSIBLE: F3) ====================
+        if (state.layout.show_bottom) {
         ImGui::SetNextWindowPos(ImVec2(0.0f, bottom_y));
         ImGui::SetNextWindowSize(ImVec2(W, state.layout.bottom_height));
         if (ImGui::Begin("##BottomPane", nullptr, fixed_pane_flags | ImGuiWindowFlags_NoScrollbar)) {
-            // Header strip with clean segmented tabs + status message
+            // Header strip with clean segmented tabs + collapse button + status message
             if (studio_pill_button(state.theme.colors, "Tira de Fotos", state.bottom_tab == 0, true)) state.bottom_tab = 0;
             ImGui::SameLine(0.0f, 4.0f);
             if (studio_pill_button(state.theme.colors, "Consola / Pipeline", state.bottom_tab == 1, true)) state.bottom_tab = 1;
+            ImGui::SameLine(0.0f, 6.0f);
+            if (ImGui::SmallButton("v##hide_bottom")) {
+                state.layout.show_bottom = false;
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ocultar tira inferior (F3)");
 
             ImGui::SameLine();
             const SfmProgressSnapshot sfm_prog = state.sfm_runner.progress();
@@ -4583,14 +4783,21 @@ int main(int argc, char* argv[]) {
             }
         }
         ImGui::End();
+        } // end if (state.layout.show_bottom)
 
         // ==================== 5. FIXED DRAGGABLE SPLITTERS ====================
-        draw_vertical_splitter("##SplitLeft", state.layout.left_width, main_y, main_h, sp,
-                               state.layout.left_width, 200.0f, W * 0.36f, false);
-        draw_vertical_splitter("##SplitRight", center_x + center_w, main_y, main_h, sp,
-                               state.layout.right_width, 250.0f, W * 0.40f, true);
-        draw_horizontal_splitter("##SplitBottom", 0.0f, main_y + main_h, W, sp,
-                                 state.layout.bottom_height, 110.0f, (H - menu_h) * 0.45f);
+        if (state.layout.show_left) {
+            draw_vertical_splitter("##SplitLeft", state.layout.left_width, main_y, main_h, sp,
+                                   state.layout.left_width, 200.0f, W * 0.42f, false);
+        }
+        if (state.layout.show_right) {
+            draw_vertical_splitter("##SplitRight", center_x + center_w, main_y, main_h, sp,
+                                   state.layout.right_width, 260.0f, W * 0.46f, true);
+        }
+        if (state.layout.show_bottom) {
+            draw_horizontal_splitter("##SplitBottom", 0.0f, main_y + main_h, W, sp,
+                                     state.layout.bottom_height, 110.0f, (H - menu_h) * 0.42f);
+        }
 
         // ==================== 6. MODAL POPUPS ====================
         if (state.open_new_project_modal) {
