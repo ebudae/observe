@@ -7,6 +7,7 @@ add_executable(observe_app
     src/photo_layer_editor.cpp
     src/patask_bridge_controller.cpp
     src/sfm_job_runner.cpp
+    src/studio_theme.cpp
     src/video_importer.cpp
 )
 
