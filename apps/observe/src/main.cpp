@@ -1635,6 +1635,8 @@ int main(int argc, char* argv[]) {
     bool run_sfm_cli = false;
     std::filesystem::path project_to_load;
     std::filesystem::path run_folder_path;
+    std::filesystem::path run_video_path;
+    int run_video_frames = 240;
     std::filesystem::path run_folder_out;
     std::filesystem::path test_ai_image_path;
     std::string run_folder_quality = "high";
@@ -1661,6 +1663,15 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             run_folder_path = path_from_utf8(argv[++i]);
+        } else if (arg == "--run-video") {
+            if (i + 1 >= argc) {
+                std::cerr << "--run-video requires a video path\n";
+                shutdown_logging();
+                return 1;
+            }
+            run_video_path = path_from_utf8(argv[++i]);
+        } else if (arg == "--frames") {
+            if (i + 1 < argc) run_video_frames = std::clamp(std::atoi(argv[++i]), 8, 600);
         } else if (arg == "--out") {
             if (i + 1 < argc) run_folder_out = path_from_utf8(argv[++i]);
         } else if (arg == "--quality") {
@@ -1724,6 +1735,36 @@ int main(int argc, char* argv[]) {
                   << " iou=" << sam2.iou_score << "\n";
         shutdown_logging();
         return (sres.ok && sam1.ok && sam2.ok) ? 0 : 1;
+    }
+
+    if (!run_video_path.empty()) {
+        const auto t_v0 = std::chrono::steady_clock::now();
+        const auto meta = probe_video_metadata(run_video_path);
+        std::cout << "[Video CLI] Probe: ok=" << (meta.ok ? "true" : "false")
+                  << " " << meta.width << "x" << meta.height
+                  << " dur=" << meta.duration_seconds << "s fps=" << meta.approx_fps << "\n";
+        const std::filesystem::path out_dir = run_video_path.parent_path() /
+            ("video_frames_" + sanitize_filename_component(path_to_utf8(run_video_path.stem())) +
+             "_" + std::to_string(run_video_frames) + "f");
+        VideoImportOptions vopts;
+        vopts.target_frames = run_video_frames;
+        vopts.fast_seek = true;
+        vopts.burst_frames = 8;
+        const auto vres = extract_sharp_frames_from_video(run_video_path, out_dir, vopts);
+        const double v_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_v0).count();
+        if (!vres.ok || vres.extracted_files.size() < 2) {
+            std::cerr << "[Video CLI ERROR] " << vres.error << "\n";
+            shutdown_logging();
+            return 1;
+        }
+        std::cout << "[Video CLI] Extracted " << vres.extracted_files.size() << " sharp frames ("
+                  << vres.video_width << "x" << vres.video_height
+                  << ", avg sharpness " << static_cast<int>(vres.avg_sharpness)
+                  << ", " << (vres.used_hardware_decode ? "HW" : "SW")
+                  << (vres.used_fast_seek ? "+Seek" : "+Seq")
+                  << ", scanned " << vres.total_frames_scanned << " frames) in " << v_sec << "s -> "
+                  << path_to_utf8(out_dir) << "\n";
+        run_folder_path = out_dir;
     }
 
     if (!run_folder_path.empty()) {
