@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ai_vision_engine.hpp"
 #include "observe/core/project.hpp"
 #include "observe/sfm/mesh_reconstructor.hpp"
 #include "observe/sfm/mvs_dense.hpp"
@@ -21,7 +22,44 @@ enum class ComputeJobKind {
     DenseMvs = 2,
     MeshReconstruct = 3,
     IslandStitchVisual = 4,
-    TextureBake = 5
+    TextureBake = 5,
+    AiSegmentGroup = 6,
+    AiModelDownload = 7
+};
+
+struct AiBatchPhotoMaskUpdate {
+    std::string photo_id;
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint8_t> class_map;
+    std::string saved_mask_rel_path;
+};
+
+struct AiBatchSegmentResult {
+    bool success = false;
+    bool cancelled = false;
+    bool used_neural_model = false;
+    std::string group_id;
+    std::string backend_name;
+    std::string summary;
+    std::string error;
+    std::size_t photos_processed = 0;
+    std::size_t photos_updated = 0;
+    std::size_t person_photos = 0;
+    std::size_t vehicle_photos = 0;
+    std::size_t sky_photos = 0;
+    std::size_t tree_photos = 0;
+    std::size_t ground_photos = 0;
+    std::size_t reflective_photos = 0;
+    double elapsed_seconds = 0.0;
+    std::vector<AiBatchPhotoMaskUpdate> updates;
+};
+
+struct AiDownloadJobResult {
+    bool success = false;
+    bool cancelled = false;
+    std::string summary;
+    std::string error;
 };
 
 struct VisualStitchJobResult {
@@ -90,6 +128,16 @@ public:
                             std::filesystem::path out_atlas_png,
                             observe::sfm::TextureBakeOptions options = {});
 
+    // Launches an async batch AI semantic pre-segmentation pass over all active photos in a group (Rules R-03 & R-08).
+    bool start_ai_segment_group(observe::core::Project project_snapshot,
+                                std::string group_id,
+                                std::filesystem::path project_root,
+                                AiSegmentOptions options = {},
+                                bool skip_reviewed = true);
+
+    // Launches an async WinHTTP download of missing MIT/Apache-2.0 ONNX vision models.
+    bool start_ai_model_download();
+
     void request_cancel() noexcept;
     void cancel_and_join();
 
@@ -99,6 +147,8 @@ public:
     [[nodiscard]] std::optional<observe::sfm::MeshReconstructResult> take_finished_mesh_result();
     [[nodiscard]] std::optional<VisualStitchJobResult> take_finished_stitch_result();
     [[nodiscard]] std::optional<observe::sfm::TextureBakeResult> take_finished_texture_result();
+    [[nodiscard]] std::optional<AiBatchSegmentResult> take_finished_ai_segment_result();
+    [[nodiscard]] std::optional<AiDownloadJobResult> take_finished_ai_download_result();
 
 private:
     mutable std::mutex mtx_;
@@ -113,6 +163,8 @@ private:
     std::optional<observe::sfm::MeshReconstructResult> mesh_result_;
     std::optional<VisualStitchJobResult> stitch_result_;
     std::optional<observe::sfm::TextureBakeResult> texture_result_;
+    std::optional<AiBatchSegmentResult> ai_segment_result_;
+    std::optional<AiDownloadJobResult> ai_download_result_;
 };
 
 } // namespace observe::app

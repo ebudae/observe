@@ -263,7 +263,7 @@ struct ObservePataskBridge::Impl {
     void rebuild_client_locked() {
         patask::core::Config cfg;
         cfg.toolName = "Observe";
-        cfg.toolVersion = "1.1.0";
+        cfg.toolVersion = "1.2.0";
         cfg.toolKind = "3d";
         cfg.hostName = "Observe Desktop";
         cfg.deviceName = get_computer_name_utf8();
@@ -794,6 +794,29 @@ struct ObservePataskBridge::Impl {
                 if (active_mutated_flag) *active_mutated_flag = true;
                 return patask::core::CommandResult::success(
                     "{\"decimated\":true,\"target_triangles\":" + std::to_string(target_tris) + "}");
+            });
+
+        // 17. pipeline.auto_segment_group (mutating: async AI ADE20K pre-segmentation over all active photos, Rule R-03 safe)
+        client->registerCommand(
+            {"pipeline.auto_segment_group", "Auto-Segmentar Grupo (IA ADE20K)",
+             "Ejecuta una pasada automática en segundo plano sobre todas las fotos del grupo (Personas, Vehículos, Árboles, Cielo, Suelo, Reflejos) respetando pintura manual (R-03).",
+             true,
+             {{"vehicles_as_intermittent", "boolean", "Si true, coches/motos -> Intermitente; si false -> Dinámico", false}}},
+            [this](const std::string& params_json) -> patask::core::CommandResult {
+                if (!action_cbs.auto_segment_group) {
+                    return patask::core::CommandResult::failure("pipeline.auto_segment_group callback not wired.");
+                }
+                bool veh_inter = true;
+                rapidjson::Document pd;
+                if (!pd.Parse(params_json.c_str()).HasParseError() && pd.IsObject() &&
+                    pd.HasMember("vehicles_as_intermittent") && pd["vehicles_as_intermittent"].IsBool()) {
+                    veh_inter = pd["vehicles_as_intermittent"].GetBool();
+                }
+                if (!action_cbs.auto_segment_group(veh_inter)) {
+                    return patask::core::CommandResult::failure("No se pudo iniciar la segmentación IA (cálculo en curso o sin fotos).");
+                }
+                return patask::core::CommandResult::success(
+                    std::string("{\"started\":true,\"vehicles_as_intermittent\":") + (veh_inter ? "true}" : "false}"));
             });
     }
 

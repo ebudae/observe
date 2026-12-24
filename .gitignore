@@ -31,3 +31,5 @@ observe_workspace.observe.json
 *.log
 .observe_thumbs/
 /datasets/
+/third_party/onnxruntime/
+/models/

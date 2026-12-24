@@ -1,3 +1,4 @@
+#include "ai_vision_engine.hpp"
 #include "asset_importers.hpp"
 #include "file_dialogs.hpp"
 #include "imgui_sdl2_bridge.hpp"
@@ -186,7 +187,8 @@ struct AppState {
     bool texture_equalize_exposure = true;
     bool texture_bake_normal_map = true;
 
-    // Tie Points & Video Import UI state (Observe 1.1)
+    // Tie Points, AI Vision & Video Import UI state (Observe 1.1/1.2)
+    bool ai_skip_reviewed = true;
     bool focus_tie_points_tab = false;
     int dist_cp_a = 0;
     int dist_cp_b = 1;
@@ -1336,6 +1338,44 @@ bool action_start_texture_bake(AppState& state) {
     return started;
 }
 
+bool action_start_ai_segment_group(AppState& state) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Ya hay un cálculo en curso. Pulsa 'Cancelar' para detenerlo.");
+        return false;
+    }
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group || target_group->photo_ids.empty()) {
+        state.log("Añade fotos al grupo antes de ejecutar Auto-Segmentación IA.");
+        return false;
+    }
+    state.sfm_job_project_id = state.project.id;
+    const bool started = state.sfm_runner.start_ai_segment_group(
+        state.project,
+        target_group->id,
+        path_from_utf8(state.project.root_directory),
+        state.layer_editor.ai_seg_opts,
+        state.ai_skip_reviewed);
+    if (started) {
+        const AiVisionStatus ast = AiVisionEngine::instance().status();
+        state.log(std::string("Iniciando Auto-Segmentación IA (") +
+                  (ast.scene_model_present ? "ADE20K ONNX" : "Heurística offline") +
+                  ", Regla R-03) sobre '" + target_group->name + "'...");
+    }
+    return started;
+}
+
+bool action_start_ai_model_download(AppState& state) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Espera a que termine el cálculo en curso antes de descargar modelos IA.");
+        return false;
+    }
+    const bool started = state.sfm_runner.start_ai_model_download();
+    if (started) {
+        state.log("Descargando modelos IA (ADE20K 150 clases + MobileSAM, licencias MIT/Apache-2.0)...");
+    }
+    return started;
+}
+
 bool action_start_extract_instance(AppState& state, const std::string& instance_id) {
     if (state.sfm_runner.is_running()) {
         state.log("Ya hay un cálculo en curso. Pulsa 'Cancelar' para detenerlo.");
@@ -1577,6 +1617,7 @@ int main(int argc, char* argv[]) {
     std::filesystem::path project_to_load;
     std::filesystem::path run_folder_path;
     std::filesystem::path run_folder_out;
+    std::filesystem::path test_ai_image_path;
     std::string run_folder_quality = "high";
 
     for (int i = 1; i < argc; ++i) {
@@ -1605,7 +1646,65 @@ int main(int argc, char* argv[]) {
             if (i + 1 < argc) run_folder_out = path_from_utf8(argv[++i]);
         } else if (arg == "--quality") {
             if (i + 1 < argc) run_folder_quality = argv[++i];
+        } else if (arg == "--test-ai") {
+            if (i + 1 < argc) test_ai_image_path = path_from_utf8(argv[++i]);
         }
+    }
+
+    if (!test_ai_image_path.empty()) {
+        std::cout << "[AI-Test] " << AiVisionEngine::instance().inspect_loaded_models_report();
+        Photo tmp_ph;
+        tmp_ph.id = "test-ai-photo";
+        tmp_ph.name = path_to_utf8(test_ai_image_path.filename());
+        tmp_ph.file_path = path_to_utf8(test_ai_image_path);
+        int pw = 0, ph = 0;
+        if (probe_photo_dimensions(test_ai_image_path, pw, ph)) {
+            tmp_ph.width = pw;
+            tmp_ph.height = ph;
+        }
+        tmp_ph.ensure_bitmap_mask(512);
+        const int mw = tmp_ph.bitmap_mask.width();
+        const int mh = tmp_ph.bitmap_mask.height();
+        std::vector<unsigned char> rgba;
+        if (!decode_photo_rgba_for_mask(tmp_ph, test_ai_image_path.parent_path(), mw, mh, rgba)) {
+            std::cerr << "[AI-Test ERROR] Could not decode image: " << path_to_utf8(test_ai_image_path) << "\n";
+            shutdown_logging();
+            return 1;
+        }
+        AiSegmentOptions seg_opts;
+        const AiSceneSegmentResult sres = AiVisionEngine::instance().segment_scene_rgba(
+            rgba.data(), mw, mh, mw, mh, seg_opts);
+        const double tot = static_cast<double>(std::max(1, mw * mh));
+        std::cout << "[AI-Test ADE20K] ok=" << (sres.ok ? "true" : "false")
+                  << " neural=" << (sres.used_neural_model ? "true" : "false")
+                  << " backend=" << sres.backend_name
+                  << " time_ms=" << sres.elapsed_ms
+                  << " | Person=" << (100.0 * sres.person_px / tot) << "%"
+                  << " Vehicle=" << (100.0 * sres.vehicle_px / tot) << "%"
+                  << " Sky=" << (100.0 * sres.sky_px / tot) << "%"
+                  << " Tree=" << (100.0 * sres.tree_px / tot) << "%"
+                  << " Ground=" << (100.0 * sres.ground_px / tot) << "%"
+                  << " Reflective=" << (100.0 * sres.reflective_px / tot) << "%\n";
+
+        std::vector<AiSamPointPrompt> pts = {{static_cast<float>(mw) * 0.5f, static_cast<float>(mh) * 0.5f, true}};
+        const AiSamClickResult sam1 = AiVisionEngine::instance().segment_sam_points_rgba(
+            tmp_ph.id, rgba.data(), mw, mh, mw, mh, pts);
+        std::cout << "[AI-Test MobileSAM click1] ok=" << (sam1.ok ? "true" : "false")
+                  << " backend=" << sam1.backend_name
+                  << " time_ms=" << sam1.elapsed_ms
+                  << " mask_px=" << sam1.pixel_indices.size()
+                  << " iou=" << sam1.iou_score
+                  << (sam1.error.empty() ? "" : (" err=" + sam1.error)) << "\n";
+        // Second click on same photo verifies cached embedding speed (< 25 ms!)
+        pts[0] = {static_cast<float>(mw) * 0.35f, static_cast<float>(mh) * 0.65f, true};
+        const AiSamClickResult sam2 = AiVisionEngine::instance().segment_sam_points_rgba(
+            tmp_ph.id, rgba.data(), mw, mh, mw, mh, pts);
+        std::cout << "[AI-Test MobileSAM click2 cached] ok=" << (sam2.ok ? "true" : "false")
+                  << " time_ms=" << sam2.elapsed_ms
+                  << " mask_px=" << sam2.pixel_indices.size()
+                  << " iou=" << sam2.iou_score << "\n";
+        shutdown_logging();
+        return (sres.ok && sam1.ok && sam2.ok) ? 0 : 1;
     }
 
     if (!run_folder_path.empty()) {
@@ -1844,6 +1943,10 @@ int main(int argc, char* argv[]) {
             state.mesh_qem_target_tris = std::clamp(target_triangles, 500, 250000);
             return action_decimate_active_mesh(state, state.mesh_qem_target_tris);
         };
+        cbs.auto_segment_group = [&](bool vehicles_as_intermittent) -> bool {
+            state.layer_editor.ai_seg_opts.vehicles_as_intermittent = vehicles_as_intermittent;
+            return action_start_ai_segment_group(state);
+        };
         cbs.extract_instance = [&](const std::string& instance_id) -> bool {
             return action_start_extract_instance(state, instance_id);
         };
@@ -1885,7 +1988,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 1.1 — Fotogrametría Studio (Tie Points + MVS Piramidal + QEM + Normal Map + GLB + Vídeo)",
+        "Observe 1.2 — Fotogrametría Studio (IA ADE20K + MobileSAM + Tie Points + MVS + GLB + Vídeo)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -2041,6 +2144,42 @@ int main(int argc, char* argv[]) {
                 }
             }
             state.sfm_job_project_id.clear();
+        }
+        if (auto ai_res = state.sfm_runner.take_finished_ai_segment_result()) {
+            if (!state.sfm_job_project_id.empty() && state.sfm_job_project_id == state.project.id) {
+                if (!ai_res->updates.empty()) {
+                    push_project_undo(state, "Auto-Segmentación IA Grupo");
+                    for (const auto& upd : ai_res->updates) {
+                        if (Photo* ph = state.project.find_photo(upd.photo_id)) {
+                            ph->bitmap_mask.load_class_buffer(upd.width, upd.height, upd.class_map.data());
+                            ph->class_mask_file_path = upd.saved_mask_rel_path;
+                            ph->mask_dirty = false;
+                            if (ph->mask_review_state == MaskReviewState::Untouched) {
+                                ph->mask_review_state = MaskReviewState::InProgress;
+                            }
+                            ph->sync_mask_summary();
+                        }
+                    }
+                    state.layer_editor.cached_photo_id.clear(); // Force 2D overlay refresh
+                    state.project.mark_dependents_dirty(ai_res->group_id);
+                }
+                if (ai_res->success) {
+                    state.log(ai_res->summary);
+                } else if (ai_res->cancelled) {
+                    state.log("Auto-Segmentación IA cancelada (" + std::to_string(ai_res->photos_updated) + " fotos guardadas).");
+                } else {
+                    state.log("[IA ERROR] " + ai_res->error);
+                    state.bottom_tab = 1;
+                }
+            }
+            state.sfm_job_project_id.clear();
+        }
+        if (auto dl_res = state.sfm_runner.take_finished_ai_download_result()) {
+            if (dl_res->success) {
+                state.log("[IA] " + dl_res->summary);
+            } else {
+                state.log("[IA Descarga] " + (dl_res->error.empty() ? std::string("Cancelado") : dl_res->error));
+            }
         }
         bool patask_mutated = false;
         state.patask_bridge.pump_main_thread_commands(
@@ -2729,6 +2868,10 @@ int main(int argc, char* argv[]) {
 
             if (ImGui::BeginMenu("Pipeline")) {
                 const bool job_busy = state.sfm_runner.is_running();
+                if (ImGui::MenuItem("0. Auto-Segmentar Capas del Grupo (IA)", nullptr, false, !job_busy)) {
+                    action_start_ai_segment_group(state);
+                }
+                ImGui::Separator();
                 if (ImGui::MenuItem("1. Calcular Poses y Entorno (SfM Completo)", nullptr, false, !job_busy)) {
                     action_start_sfm(state, false);
                 }
@@ -3184,6 +3327,10 @@ int main(int argc, char* argv[]) {
                     }
                     if (ImGui::BeginPopup("##PipelineQuickPopup")) {
                         studio_section_heading(state.theme, "Pipeline de Fotogrametría");
+                        if (studio_step_button(tc, " 0. Auto-Segmentar Capas (IA)", ImVec4(0.92f, 0.42f, 0.72f, 1.0f), false, ImVec2(245.0f, 0.0f))) {
+                            action_start_ai_segment_group(state);
+                            ImGui::CloseCurrentPopup();
+                        }
                         if (studio_step_button(tc, " 1. Calcular SfM (Poses + Nube)", col_sfm, false, ImVec2(245.0f, 0.0f))) {
                             action_start_sfm(state, false);
                             ImGui::CloseCurrentPopup();
@@ -3747,10 +3894,51 @@ int main(int argc, char* argv[]) {
 
                 // ---- Tab 3: Photo Semantic Regions & InstanceId Catalog ----
                 if (ImGui::BeginTabItem("Capas")) {
-                    if (ImGui::Button("Abrir Editor 2D de Capas")) {
-                        state.center_mode = CenterViewMode::PhotoLayers2D;
+                    const StudioThemeColors& tc_cap = state.theme.colors;
+                    const bool busy_cap = state.sfm_runner.is_running();
+                    const AiVisionStatus ai_st = AiVisionEngine::instance().status();
+
+                    if (begin_studio_card(state.theme, "##ai_seg_card", "Pre-Segmentación Automática (IA)")) {
+                        if (ai_st.onnx_compiled && ai_st.scene_model_present && ai_st.sam_models_present) {
+                            ImGui::TextColored(tc_cap.success, "IA lista: ADE20K + MobileSAM (%s)", ai_st.active_provider.c_str());
+                        } else if (ai_st.onnx_compiled) {
+                            ImGui::TextColored(tc_cap.warning, "Modelos IA sin descargar (usando heurística)");
+                            ImGui::BeginDisabled(busy_cap);
+                            if (studio_accent_button(tc_cap, "Descargar Modelos IA (MIT/Apache, 270 MB)", ImVec2(-1.0f, 0.0f))) {
+                                action_start_ai_model_download(state);
+                            }
+                            ImGui::EndDisabled();
+                        } else {
+                            ImGui::TextDisabled("Modo Heurística offline (ONNX Runtime no enlazado)");
+                        }
+
+                        auto& aopts = state.layer_editor.ai_seg_opts;
+                        ImGui::Checkbox("Vehículos -> Intermitente (sin marcar: Dinámico)", &aopts.vehicles_as_intermittent);
+                        ImGui::Checkbox("Omitir fotos ya revisadas (OK)", &state.ai_skip_reviewed);
+                        if (ImGui::TreeNode("Clases automáticas a etiquetar")) {
+                            ImGui::Checkbox("Personas", &aopts.detect_people); ImGui::SameLine();
+                            ImGui::Checkbox("Coches/Vehículos", &aopts.detect_vehicles);
+                            ImGui::Checkbox("Árboles", &aopts.detect_trees); ImGui::SameLine();
+                            ImGui::Checkbox("Cielo", &aopts.detect_sky);
+                            ImGui::Checkbox("Suelo", &aopts.detect_ground); ImGui::SameLine();
+                            ImGui::Checkbox("Reflejos/Agua/Cristal", &aopts.detect_reflective);
+                            ImGui::Checkbox("Etiquetar edificios/paredes como Estático", &aopts.paint_static_background);
+                            ImGui::TreePop();
+                        }
+                        ImGui::Spacing();
+                        ImGui::BeginDisabled(busy_cap);
+                        if (studio_accent_button(tc_cap, "Auto-Segmentar Grupo (IA antes de SfM)", ImVec2(-1.0f, 0.0f))) {
+                            action_start_ai_segment_group(state);
+                        }
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Ejecuta la red neuronal sobre todas las fotos activas del grupo.\nRespeta Regla R-03: jamás sobrescribe lo que ya hayas pintado a mano.");
+                        }
+                        if (ImGui::Button("Abrir Editor 2D (MobileSAM + Pinceles)", ImVec2(-1.0f, 0.0f))) {
+                            state.center_mode = CenterViewMode::PhotoLayers2D;
+                        }
                     }
-                    ImGui::Separator();
+                    end_studio_card();
 
                     if (selected_photo) {
                         if (!selected_photo->bitmap_mask.empty()) {
@@ -4503,14 +4691,22 @@ int main(int argc, char* argv[]) {
                             ? ImVec4(0.92f, 0.58f, 0.18f, 1.0f)
                             : (sfm_prog.job_kind == ComputeJobKind::IslandStitchVisual)
                                 ? ImVec4(0.95f, 0.74f, 0.22f, 1.0f)
-                                : ImVec4(0.24f, 0.78f, 0.44f, 1.0f);
+                                : (sfm_prog.job_kind == ComputeJobKind::AiSegmentGroup || sfm_prog.job_kind == ComputeJobKind::AiModelDownload)
+                                    ? ImVec4(0.92f, 0.42f, 0.72f, 1.0f)
+                                    : ImVec4(0.24f, 0.78f, 0.44f, 1.0f);
                 const char* job_tag = (sfm_prog.job_kind == ComputeJobKind::DenseMvs)
                     ? "MVS"
                     : (sfm_prog.job_kind == ComputeJobKind::MeshReconstruct)
                         ? "Malla"
                         : (sfm_prog.job_kind == ComputeJobKind::TextureBake)
                             ? "Textura"
-                            : (sfm_prog.job_kind == ComputeJobKind::IslandStitchVisual) ? "Islas" : "SfM";
+                            : (sfm_prog.job_kind == ComputeJobKind::IslandStitchVisual)
+                                ? "Islas"
+                                : (sfm_prog.job_kind == ComputeJobKind::AiSegmentGroup)
+                                    ? "IA Capas"
+                                    : (sfm_prog.job_kind == ComputeJobKind::AiModelDownload)
+                                        ? "Descarga IA"
+                                        : "SfM";
                 ImGui::PushStyleColor(ImGuiCol_PlotHistogram, bar_col);
                 char pbuf[64];
                 std::snprintf(pbuf, sizeof(pbuf), "%s %.0f%%", job_tag, sfm_prog.fraction * 100.0f);

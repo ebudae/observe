@@ -1,5 +1,11 @@
 #include "sfm_job_runner.hpp"
 
+#include "asset_importers.hpp"
+#include "observe/core/path_utf8.hpp"
+
+#include <chrono>
+#include <iomanip>
+#include <sstream>
 #include <utility>
 
 namespace observe::app {
@@ -363,6 +369,223 @@ bool SfmJobRunner::start_texture_bake(observe::core::Project project_snapshot,
     return true;
 }
 
+bool SfmJobRunner::start_ai_segment_group(observe::core::Project project_snapshot,
+                                          std::string group_id,
+                                          std::filesystem::path project_root,
+                                          AiSegmentOptions options,
+                                          bool skip_reviewed) {
+    if (running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    cancel_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
+        stitch_result_.reset();
+        texture_result_.reset();
+        ai_segment_result_.reset();
+        ai_download_result_.reset();
+        progress_.running = true;
+        progress_.job_kind = ComputeJobKind::AiSegmentGroup;
+        progress_.fraction = 0.0f;
+        progress_.stage = "Auto-Segmentando IA";
+        progress_.detail = "Inicializando motor ONNX / DirectML...";
+        progress_.group_id = group_id;
+    }
+    running_.store(true, std::memory_order_release);
+
+    worker_ = std::thread([this,
+                           proj = std::move(project_snapshot),
+                           gid = std::move(group_id),
+                           root = std::move(project_root),
+                           opts = options,
+                           skip_rev = skip_reviewed]() mutable {
+        const auto t0 = std::chrono::steady_clock::now();
+        AiBatchSegmentResult bres;
+        bres.group_id = gid;
+
+        const observe::core::Group* grp = proj.find_group(gid);
+        if (!grp) {
+            bres.error = "Grupo no encontrado.";
+        } else {
+            std::vector<observe::core::Photo*> targets;
+            for (const auto& pid : grp->photo_ids) {
+                if (observe::core::Photo* ph = proj.find_photo(pid)) {
+                    if (ph->excluded_blurry) continue;
+                    if (skip_rev && ph->mask_review_state == observe::core::MaskReviewState::Reviewed) continue;
+                    targets.push_back(ph);
+                }
+            }
+
+            if (targets.empty()) {
+                bres.success = true;
+                bres.summary = "No hay fotos pendientes de segmentar en el grupo.";
+            } else {
+                const std::size_t total = targets.size();
+                for (std::size_t i = 0; i < total; ++i) {
+                    if (cancel_.load(std::memory_order_acquire)) {
+                        bres.cancelled = true;
+                        break;
+                    }
+                    observe::core::Photo* ph = targets[i];
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        progress_.fraction = static_cast<float>(i) / static_cast<float>(total);
+                        progress_.stage = "IA Capas (" + std::to_string(i + 1) + "/" + std::to_string(total) + ")";
+                        progress_.detail = ph->name;
+                    }
+
+                    // Ensure existing mask on disk is loaded first so Rule R-03 never overwrites manual strokes!
+                    ph->ensure_bitmap_mask(768);
+                    if (!ph->class_mask_file_path.empty() && !ph->mask_dirty) {
+                        std::filesystem::path mp = observe::core::path_from_utf8(ph->class_mask_file_path);
+                        if (mp.is_relative() && !root.empty()) mp = root / mp;
+                        (void)load_class_mask_png(ph->bitmap_mask, mp);
+                    }
+
+                    const int mw = ph->bitmap_mask.width();
+                    const int mh = ph->bitmap_mask.height();
+                    std::vector<unsigned char> img_rgba;
+                    if (!decode_photo_rgba_for_mask(*ph, root, mw, mh, img_rgba)) {
+                        continue;
+                    }
+
+                    const AiSceneSegmentResult sres = AiVisionEngine::instance().segment_scene_rgba(
+                        img_rgba.data(), mw, mh, mw, mh, opts);
+                    ++bres.photos_processed;
+                    if (!sres.ok) continue;
+
+                    bres.backend_name = sres.backend_name;
+                    bres.used_neural_model = bres.used_neural_model || sres.used_neural_model;
+                    const std::size_t min_cnt = static_cast<std::size_t>(std::max(16, (mw * mh) / 400)); // >= 0.25%
+                    if (sres.person_px >= min_cnt) ++bres.person_photos;
+                    if (sres.vehicle_px >= min_cnt) ++bres.vehicle_photos;
+                    if (sres.sky_px >= min_cnt) ++bres.sky_photos;
+                    if (sres.tree_px >= min_cnt) ++bres.tree_photos;
+                    if (sres.ground_px >= min_cnt) ++bres.ground_photos;
+                    if (sres.reflective_px >= min_cnt) ++bres.reflective_photos;
+
+                    // Strictly Rule R-03: paints ONLY unassigned (0) pixels!
+                    const std::size_t painted = ph->bitmap_mask.apply_ai_class_suggestions(
+                        sres.labels.data(), sres.labels.size());
+                    if (painted > 0) {
+                        ++bres.photos_updated;
+                        // Persist mask PNG cleanly next to project so SfM / MVS / Texture read it immediately
+                        std::string rel_path = ph->class_mask_file_path;
+                        if (rel_path.empty()) {
+                            rel_path = "masks/mask_" + sanitize_filename_component(ph->id) + ".png";
+                        }
+                        if (!root.empty()) {
+                            std::filesystem::path save_p = observe::core::path_from_utf8(rel_path);
+                            if (save_p.is_relative()) save_p = root / save_p;
+                            (void)save_class_mask_png(ph->bitmap_mask, save_p);
+                        }
+                        AiBatchPhotoMaskUpdate upd;
+                        upd.photo_id = ph->id;
+                        upd.width = mw;
+                        upd.height = mh;
+                        upd.class_map = ph->bitmap_mask.class_map();
+                        upd.saved_mask_rel_path = rel_path;
+                        bres.updates.push_back(std::move(upd));
+                    }
+                }
+
+                bres.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                bres.success = !bres.cancelled;
+                std::ostringstream oss;
+                oss << "IA Capas [" << (bres.backend_name.empty() ? "Heuristica" : bres.backend_name) << "]: "
+                    << bres.photos_updated << "/" << bres.photos_processed << " fotos etiquetadas ("
+                    << std::fixed << std::setprecision(1) << bres.elapsed_seconds << "s) — "
+                    << "Personas:" << bres.person_photos
+                    << " Vehic:" << bres.vehicle_photos
+                    << " Cielo:" << bres.sky_photos
+                    << " Arbol:" << bres.tree_photos
+                    << " Suelo:" << bres.ground_photos
+                    << " Reflejo:" << bres.reflective_photos;
+                bres.summary = oss.str();
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ai_segment_result_ = std::move(bres);
+            progress_.running = false;
+            progress_.fraction = 1.0f;
+        }
+        running_.store(false, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::AiSegmentGroup), std::memory_order_release);
+    });
+
+    return true;
+}
+
+bool SfmJobRunner::start_ai_model_download() {
+    if (running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    cancel_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
+        stitch_result_.reset();
+        texture_result_.reset();
+        ai_segment_result_.reset();
+        ai_download_result_.reset();
+        progress_.running = true;
+        progress_.job_kind = ComputeJobKind::AiModelDownload;
+        progress_.fraction = 0.0f;
+        progress_.stage = "Descargando IA";
+        progress_.detail = "Conectando con HuggingFace (MIT/Apache-2.0)...";
+        progress_.group_id.clear();
+    }
+    running_.store(true, std::memory_order_release);
+
+    worker_ = std::thread([this]() {
+        AiDownloadJobResult dres;
+        std::string err;
+        const bool ok = AiVisionEngine::instance().download_missing_models(
+            &cancel_,
+            [this](float f, const std::string& detail) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                progress_.fraction = f;
+                progress_.stage = "Descargando IA";
+                progress_.detail = detail;
+            },
+            &err);
+        dres.cancelled = cancel_.load(std::memory_order_acquire);
+        dres.success = ok && !dres.cancelled;
+        dres.error = err;
+        dres.summary = dres.success
+            ? "Modelos IA listos (ADE20K 150 clases + MobileSAM 1-clic, licencias MIT/Apache-2.0)."
+            : err;
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ai_download_result_ = std::move(dres);
+            progress_.running = false;
+            progress_.fraction = 1.0f;
+        }
+        running_.store(false, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::AiModelDownload), std::memory_order_release);
+    });
+
+    return true;
+}
+
 void SfmJobRunner::request_cancel() noexcept {
     cancel_.store(true, std::memory_order_release);
 }
@@ -380,6 +603,8 @@ void SfmJobRunner::cancel_and_join() {
     mesh_result_.reset();
     stitch_result_.reset();
     texture_result_.reset();
+    ai_segment_result_.reset();
+    ai_download_result_.reset();
     progress_.running = false;
     progress_.job_kind = ComputeJobKind::None;
 }
@@ -451,6 +676,34 @@ std::optional<observe::sfm::TextureBakeResult> SfmJobRunner::take_finished_textu
     std::lock_guard<std::mutex> lk(mtx_);
     auto out = std::move(texture_result_);
     texture_result_.reset();
+    return out;
+}
+
+std::optional<AiBatchSegmentResult> SfmJobRunner::take_finished_ai_segment_result() {
+    if (finished_kind_.load(std::memory_order_acquire) != static_cast<int>(ComputeJobKind::AiSegmentGroup)) {
+        return std::nullopt;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto out = std::move(ai_segment_result_);
+    ai_segment_result_.reset();
+    return out;
+}
+
+std::optional<AiDownloadJobResult> SfmJobRunner::take_finished_ai_download_result() {
+    if (finished_kind_.load(std::memory_order_acquire) != static_cast<int>(ComputeJobKind::AiModelDownload)) {
+        return std::nullopt;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto out = std::move(ai_download_result_);
+    ai_download_result_.reset();
     return out;
 }
 

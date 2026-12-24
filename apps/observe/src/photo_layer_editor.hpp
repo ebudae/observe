@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ai_vision_engine.hpp"
 #include "asset_importers.hpp"
 #include "observe/core/project.hpp"
 
@@ -34,7 +35,12 @@ struct PhotoLayerEditorState {
     observe::core::SemanticClass active_class = observe::core::SemanticClass::Static;
     char active_instance_id[64] = "";
     float brush_radius_px = 18.0f;
-    float smart_tolerance = 24.0f; // Color/edge tolerance for 1-click SmartBrush (Observe 1.1)
+    float smart_tolerance = 24.0f; // Color/edge tolerance for Sobel fallback SmartBrush
+    bool use_neural_sam = true;    // Use MobileSAM neural 1-click segmentation when models are present
+    AiSegmentOptions ai_seg_opts;  // Shared ADE20K semantic mapping options
+    std::vector<AiSamPointPrompt> sam_prompts; // Active multi-point MobileSAM prompts on current photo
+    std::string sam_prompts_photo_id;
+    bool sam_last_stroke_applied = false;
     bool protect_assigned = false;
     bool show_structural_guides = true;
     bool show_tie_points = true;
