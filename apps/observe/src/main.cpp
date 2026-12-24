@@ -195,8 +195,12 @@ struct AppState {
     float dist_meters = 1.0f;
     bool open_video_import_modal = false;
     std::filesystem::path pending_video_path;
-    int video_target_frames = 60;
+    VideoMetadata pending_video_meta;
+    int video_target_frames = 150;
     float video_min_sharpness = 15.0f;
+    bool video_fast_seek = true;
+    int video_burst_frames = 8;
+    bool video_replace_group = false;
 
     // Interactive 3D Crop Box & #InstanceId Sub-Mesh extraction (v1.0)
     bool crop_box_enabled = false;
@@ -1024,6 +1028,10 @@ void action_add_photo_folder(AppState& state) {
 }
 
 void action_open_video_import(AppState& state) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Espera a que termine el cálculo en curso antes de importar un vídeo.");
+        return;
+    }
     Group* target_group = resolve_editable_atomic_group(state);
     if (!target_group) {
         state.log("Crea un grupo antes de importar un vídeo.");
@@ -1032,6 +1040,17 @@ void action_open_video_import(AppState& state) {
     auto video = open_video_file_dialog();
     if (!video) return;
     state.pending_video_path = *video;
+    state.pending_video_meta = probe_video_metadata(*video);
+    if (state.pending_video_meta.ok && state.pending_video_meta.duration_seconds > 2.0) {
+        // Recommend ~1 sharp frame every 1.2s (e.g. ~200 frames for a 4-minute desk scan), clamped [40..320]
+        state.video_target_frames = std::clamp(
+            static_cast<int>(std::round(state.pending_video_meta.duration_seconds / 1.2)),
+            40,
+            320);
+    } else {
+        state.video_target_frames = 150;
+    }
+    state.video_replace_group = false;
     state.open_video_import_modal = true;
 }
 
@@ -2179,6 +2198,47 @@ int main(int argc, char* argv[]) {
                 state.log("[IA] " + dl_res->summary);
             } else {
                 state.log("[IA Descarga] " + (dl_res->error.empty() ? std::string("Cancelado") : dl_res->error));
+            }
+        }
+        if (auto vid_job = state.sfm_runner.take_finished_video_import_result()) {
+            const auto& vres = vid_job->import_res;
+            if (vres.ok && !vres.extracted_files.empty()) {
+                Group* tg = state.project.find_group(vid_job->group_id);
+                if (!tg) tg = resolve_editable_atomic_group(state);
+                if (tg) {
+                    push_project_undo(state, "Importar Vídeo");
+                    if (vid_job->replace_existing_photos && !tg->photo_ids.empty()) {
+                        std::unordered_set<std::string> doomed(tg->photo_ids.begin(), tg->photo_ids.end());
+                        state.project.photos.erase(
+                            std::remove_if(state.project.photos.begin(), state.project.photos.end(),
+                                           [&](const Photo& p) { return doomed.count(p.id) > 0; }),
+                            state.project.photos.end());
+                        tg->photo_ids.clear();
+                        tg->environment.points.clear();
+                        tg->environment.islands.clear();
+                        tg->environment.chunks.clear();
+                        tg->models.clear();
+                        state.selected_camera_idx = 0;
+                        state.selected_island_id.clear();
+                        state.layer_editor.cached_photo_id.clear();
+                        state.layer_editor.active_photo_id.clear();
+                        state.layer_editor.draft_polygon_uv.clear();
+                        state.tex_cache.clear();
+                    }
+                    tg->folder_path = path_to_utf8(vid_job->output_dir);
+                    import_photo_files_into_group(state, tg, vres.extracted_files);
+                    state.log("[Vídeo] Extraídos " + std::to_string(vres.extracted_files.size()) +
+                              " fotogramas nítidos (" + std::to_string(vres.video_width) + "x" +
+                              std::to_string(vres.video_height) + ", nitidez media " +
+                              std::to_string(static_cast<int>(vres.avg_sharpness)) + ", " +
+                              (vres.used_hardware_decode ? "HW" : "SW") +
+                              (vres.used_fast_seek ? "+Seek" : "+Seq") + ") de " +
+                              std::to_string(vres.total_frames_scanned) + " leídos.");
+                }
+            } else if (vres.cancelled) {
+                state.log("[Vídeo] Extracción cancelada.");
+            } else {
+                state.log("[Vídeo ERROR] " + vres.error);
             }
         }
         bool patask_mutated = false;
@@ -4693,7 +4753,9 @@ int main(int argc, char* argv[]) {
                                 ? ImVec4(0.95f, 0.74f, 0.22f, 1.0f)
                                 : (sfm_prog.job_kind == ComputeJobKind::AiSegmentGroup || sfm_prog.job_kind == ComputeJobKind::AiModelDownload)
                                     ? ImVec4(0.92f, 0.42f, 0.72f, 1.0f)
-                                    : ImVec4(0.24f, 0.78f, 0.44f, 1.0f);
+                                    : (sfm_prog.job_kind == ComputeJobKind::VideoImport)
+                                        ? ImVec4(0.24f, 0.78f, 0.90f, 1.0f)
+                                        : ImVec4(0.24f, 0.78f, 0.44f, 1.0f);
                 const char* job_tag = (sfm_prog.job_kind == ComputeJobKind::DenseMvs)
                     ? "MVS"
                     : (sfm_prog.job_kind == ComputeJobKind::MeshReconstruct)
@@ -4706,7 +4768,9 @@ int main(int argc, char* argv[]) {
                                     ? "IA Capas"
                                     : (sfm_prog.job_kind == ComputeJobKind::AiModelDownload)
                                         ? "Descarga IA"
-                                        : "SfM";
+                                        : (sfm_prog.job_kind == ComputeJobKind::VideoImport)
+                                            ? "Vídeo"
+                                            : "SfM";
                 ImGui::PushStyleColor(ImGuiCol_PlotHistogram, bar_col);
                 char pbuf[64];
                 std::snprintf(pbuf, sizeof(pbuf), "%s %.0f%%", job_tag, sfm_prog.fraction * 100.0f);
@@ -5186,13 +5250,49 @@ int main(int argc, char* argv[]) {
         }
         if (ImGui::BeginPopupModal("Importar Vídeo (Fotogramas más nítidos)", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::Text("Vídeo: %s", path_to_utf8(state.pending_video_path.filename()).c_str());
-            ImGui::TextDisabled("Extrae el fotograma más nítido (sin desenfoque de movimiento) de cada ventana temporal.");
+            if (state.pending_video_meta.ok) {
+                const int tot_s = static_cast<int>(std::round(state.pending_video_meta.duration_seconds));
+                const int mins = tot_s / 60;
+                const int secs = tot_s % 60;
+                ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.96f, 1.0f),
+                                   "%dx%d px  |  Duración: %d:%02d  |  ~%.0f fps",
+                                   state.pending_video_meta.width,
+                                   state.pending_video_meta.height,
+                                   mins,
+                                   secs,
+                                   state.pending_video_meta.approx_fps);
+            }
+            ImGui::TextDisabled("Se ejecuta en segundo plano (sin congelar) eligiendo el frame más nítido de cada ventana.");
             ImGui::Separator();
-            ImGui::SliderInt("Fotogramas objetivo", &state.video_target_frames, 8, 180);
+
+            ImGui::SliderInt("Fotogramas objetivo", &state.video_target_frames, 8, 600);
+            if (state.pending_video_meta.ok && state.pending_video_meta.duration_seconds > 0.5 && state.video_target_frames > 0) {
+                const double sec_per_frame = state.pending_video_meta.duration_seconds / static_cast<double>(state.video_target_frames);
+                ImGui::TextDisabled("Intervalo estimado: ~1 fotograma cada %.2f s (ideal 0.8 - 1.8 s para evitar islas)", sec_per_frame);
+            }
+            ImGui::TextDisabled("Presets:");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("80"))  state.video_target_frames = 80;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("150")) state.video_target_frames = 150;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("240")) state.video_target_frames = 240;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("360")) state.video_target_frames = 360;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("480")) state.video_target_frames = 480;
+
+            ImGui::Checkbox("Salto rápido por ventanas (10-20x más rápido en vídeos largos)", &state.video_fast_seek);
+            if (state.video_fast_seek) {
+                ImGui::SliderInt("Ráfaga anti-desenfoque / ventana", &state.video_burst_frames, 3, 16);
+            }
             ImGui::DragFloat("Nitidez mínima", &state.video_min_sharpness, 1.0f, 0.0f, 150.0f, "%.0f");
+            if (Group* tg_preview = resolve_editable_atomic_group(state); tg_preview && !tg_preview->photo_ids.empty()) {
+                ImGui::Checkbox("Reemplazar las fotos existentes del grupo actual", &state.video_replace_group);
+            }
             ImGui::Separator();
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.62f, 0.34f, 1.0f));
-            if (ImGui::Button("Extraer e Importar", ImVec2(150.0f, 0.0f))) {
+            if (ImGui::Button("Extraer e Importar", ImVec2(165.0f, 0.0f))) {
                 if (Group* tg = resolve_editable_atomic_group(state)) {
                     std::filesystem::path base_dir = !state.current_project_path.empty()
                         ? state.current_project_path.parent_path()
@@ -5200,21 +5300,19 @@ int main(int argc, char* argv[]) {
                             ? path_from_utf8(state.project.root_directory)
                             : state.pending_video_path.parent_path());
                     const std::filesystem::path out_dir = base_dir /
-                        ("video_frames_" + sanitize_filename_component(path_to_utf8(state.pending_video_path.stem())));
+                        ("video_frames_" + sanitize_filename_component(path_to_utf8(state.pending_video_path.stem())) +
+                         "_" + std::to_string(state.video_target_frames) + "f");
                     VideoImportOptions vopts;
                     vopts.target_frames = state.video_target_frames;
                     vopts.min_sharpness = static_cast<double>(state.video_min_sharpness);
-                    const auto vres = extract_sharp_frames_from_video(state.pending_video_path, out_dir, vopts);
-                    if (vres.ok && !vres.extracted_files.empty()) {
-                        tg->folder_path = path_to_utf8(out_dir);
-                        import_photo_files_into_group(state, tg, vres.extracted_files);
-                        state.log("[Vídeo] Extraídos " + std::to_string(vres.extracted_files.size()) +
-                                  " fotogramas nítidos (" + std::to_string(vres.video_width) + "x" +
-                                  std::to_string(vres.video_height) + ", nitidez media " +
-                                  std::to_string(static_cast<int>(vres.avg_sharpness)) + ") de " +
-                                  std::to_string(vres.total_frames_scanned) + " analizados.");
+                    vopts.fast_seek = state.video_fast_seek;
+                    vopts.burst_frames = state.video_burst_frames;
+                    if (state.sfm_runner.start_video_import(
+                            tg->id, state.pending_video_path, out_dir, vopts, state.video_replace_group)) {
+                        state.log("[Vídeo] Iniciando extracción en segundo plano (" +
+                                  std::to_string(vopts.target_frames) + " fotogramas objetivo)...");
                     } else {
-                        state.log("[Vídeo ERROR] " + vres.error);
+                        state.log("[Vídeo] Ya hay otro proceso en ejecución.");
                     }
                 }
                 ImGui::CloseCurrentPopup();

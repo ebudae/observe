@@ -5,6 +5,7 @@
 #include <stb_image_write.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -30,6 +31,10 @@ namespace observe::app {
 
 namespace {
 
+inline bool is_cancelled(const std::atomic<bool>* flag) noexcept {
+    return flag != nullptr && flag->load(std::memory_order_acquire);
+}
+
 #ifdef _WIN32
 
 template <typename T>
@@ -54,29 +59,90 @@ struct ComPtr {
     explicit operator bool() const { return ptr != nullptr; }
 };
 
-double compute_bgra_sharpness(const std::uint8_t* base,
-                              int width,
-                              int height,
-                              int stride_bytes,
-                              bool bottom_up) {
-    if (!base || width < 8 || height < 8) return 0.0;
-    const int cw = std::min(width, 384);
-    const int ch = std::min(height, 384);
-    const int ox = (width - cw) / 2;
-    const int oy = (height - ch) / 2;
+struct MfScopeGuard {
+    bool co_init = false;
+    bool mf_init = false;
+    ~MfScopeGuard() {
+        if (mf_init) MFShutdown();
+        if (co_init) CoUninitialize();
+    }
+};
 
-    std::vector<std::uint8_t> gray(static_cast<std::size_t>(cw) * static_cast<std::size_t>(ch));
+bool init_mf_scope(MfScopeGuard& guard, std::string& err_out) {
+    const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
+    // RPC_E_CHANGED_MODE is fine if thread already initialized COM in another apartment
+    guard.co_init = SUCCEEDED(hr_co);
+    const HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    if (FAILED(hr_mf)) {
+        if (guard.co_init) {
+            CoUninitialize();
+            guard.co_init = false;
+        }
+        err_out = "No se pudo inicializar Windows Media Foundation.";
+        return false;
+    }
+    guard.mf_init = true;
+    return true;
+}
+
+bool create_rgb32_reader(const std::filesystem::path& video_path,
+                         bool enable_hw_transforms,
+                         ComPtr<IMFSourceReader>& out_reader) {
+    ComPtr<IMFAttributes> attrs;
+    if (FAILED(MFCreateAttributes(attrs.put(), 3))) return false;
+    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    if (enable_hw_transforms) {
+        attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    }
+
+    ComPtr<IMFSourceReader> reader;
+    const std::wstring wpath = video_path.wstring();
+    if (FAILED(MFCreateSourceReaderFromURL(wpath.c_str(), attrs.ptr, reader.put())) || !reader) {
+        return false;
+    }
+
+    reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    if (FAILED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE))) {
+        return false;
+    }
+
+    ComPtr<IMFMediaType> out_type;
+    if (FAILED(MFCreateMediaType(out_type.put()))) return false;
+    out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    if (FAILED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                                           nullptr, out_type.ptr))) {
+        return false;
+    }
+
+    out_reader.reset();
+    out_reader.ptr = reader.ptr;
+    reader.ptr = nullptr;
+    return true;
+}
+
+double compute_patch_laplacian_var(const std::uint8_t* base,
+                                   int height,
+                                   int stride_bytes,
+                                   bool bottom_up,
+                                   int ox,
+                                   int oy,
+                                   int cw,
+                                   int ch,
+                                   std::vector<std::uint8_t>& gray_scratch) {
+    if (cw < 8 || ch < 8) return 0.0;
+    gray_scratch.resize(static_cast<std::size_t>(cw) * static_cast<std::size_t>(ch));
     for (int y = 0; y < ch; ++y) {
         const int src_y = bottom_up ? (height - 1 - (oy + y)) : (oy + y);
         const std::uint8_t* row = base + static_cast<std::size_t>(src_y) * static_cast<std::size_t>(stride_bytes);
+        std::uint8_t* dst = gray_scratch.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(cw);
         for (int x = 0; x < cw; ++x) {
             const std::size_t si = static_cast<std::size_t>(ox + x) * 4u;
             // MFVideoFormat_RGB32 memory layout on little-endian Windows is B, G, R, X
             const int b = row[si + 0];
             const int g = row[si + 1];
             const int r = row[si + 2];
-            gray[static_cast<std::size_t>(y) * static_cast<std::size_t>(cw) + static_cast<std::size_t>(x)] =
-                static_cast<std::uint8_t>((77 * r + 150 * g + 29 * b) >> 8);
+            dst[x] = static_cast<std::uint8_t>((77 * r + 150 * g + 29 * b) >> 8);
         }
     }
 
@@ -84,13 +150,15 @@ double compute_bgra_sharpness(const std::uint8_t* base,
     double sum_sq = 0.0;
     std::size_t n = 0;
     for (int y = 1; y + 1 < ch; ++y) {
+        const std::uint8_t* r_up = gray_scratch.data() + static_cast<std::size_t>(y - 1) * static_cast<std::size_t>(cw);
+        const std::uint8_t* r_mid = gray_scratch.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(cw);
+        const std::uint8_t* r_dn = gray_scratch.data() + static_cast<std::size_t>(y + 1) * static_cast<std::size_t>(cw);
         for (int x = 1; x + 1 < cw; ++x) {
-            const std::size_t i = static_cast<std::size_t>(y) * static_cast<std::size_t>(cw) + static_cast<std::size_t>(x);
-            const double lap = 4.0 * static_cast<double>(gray[i])
-                             - static_cast<double>(gray[i - 1])
-                             - static_cast<double>(gray[i + 1])
-                             - static_cast<double>(gray[i - static_cast<std::size_t>(cw)])
-                             - static_cast<double>(gray[i + static_cast<std::size_t>(cw)]);
+            const double lap = 4.0 * static_cast<double>(r_mid[x])
+                             - static_cast<double>(r_mid[x - 1])
+                             - static_cast<double>(r_mid[x + 1])
+                             - static_cast<double>(r_up[x])
+                             - static_cast<double>(r_dn[x]);
             sum += lap;
             sum_sq += lap * lap;
             ++n;
@@ -99,6 +167,44 @@ double compute_bgra_sharpness(const std::uint8_t* base,
     if (n == 0) return 0.0;
     const double mean = sum / static_cast<double>(n);
     return std::max(0.0, (sum_sq / static_cast<double>(n)) - mean * mean);
+}
+
+// Evaluates native 1:1 Laplacian variance across 5 zones (center + 4 quadrants) so flat center surfaces
+// (e.g. desk mats or walls) never fool anti-motion-blur frame selection.
+double compute_bgra_sharpness_5zone(const std::uint8_t* base,
+                                    int width,
+                                    int height,
+                                    int stride_bytes,
+                                    bool bottom_up,
+                                    std::vector<std::uint8_t>& gray_scratch) {
+    if (!base || width < 16 || height < 16) return 0.0;
+    const int pw = std::clamp(width / 5, 64, 192);
+    const int ph = std::clamp(height / 5, 64, 192);
+    if (pw > width || ph > height) {
+        return compute_patch_laplacian_var(base, height, stride_bytes, bottom_up, 0, 0, width, height, gray_scratch);
+    }
+
+    const int cx = (width - pw) / 2;
+    const int cy = (height - ph) / 2;
+    const int lx = std::clamp(width / 6 - pw / 2, 0, width - pw);
+    const int rx = std::clamp((width * 5) / 6 - pw / 2, 0, width - pw);
+    const int ty = std::clamp(height / 6 - ph / 2, 0, height - ph);
+    const int by = std::clamp((height * 5) / 6 - ph / 2, 0, height - ph);
+
+    const std::array<std::pair<int, int>, 5> origins = {{
+        {cx, cy}, {lx, ty}, {rx, ty}, {lx, by}, {rx, by}
+    }};
+
+    double acc = 0.0;
+    double best_zone = 0.0;
+    for (const auto& [ox, oy] : origins) {
+        const double v = compute_patch_laplacian_var(
+            base, height, stride_bytes, bottom_up, ox, oy, pw, ph, gray_scratch);
+        acc += v;
+        if (v > best_zone) best_zone = v;
+    }
+    // Blend mean across all 5 zones with strongest textured zone so both global focus and local edges count
+    return 0.65 * (acc / 5.0) + 0.35 * best_zone;
 }
 
 void convert_bgra_to_rgb_oriented(const std::uint8_t* base,
@@ -170,20 +276,103 @@ bool write_rgb_jpeg_file(const std::filesystem::path& path,
     return ofs.good();
 }
 
+void query_video_stream_info(IMFSourceReader* reader,
+                             UINT32& frame_w,
+                             UINT32& frame_h,
+                             UINT32& rotation_deg,
+                             LONGLONG& duration_100ns,
+                             double& approx_fps) {
+    frame_w = 0;
+    frame_h = 0;
+    rotation_deg = 0;
+    duration_100ns = 0;
+    approx_fps = 30.0;
+
+    ComPtr<IMFMediaType> native_type;
+    if (SUCCEEDED(reader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                                             0, native_type.put())) && native_type) {
+        MFGetAttributeSize(native_type.ptr, MF_MT_FRAME_SIZE, &frame_w, &frame_h);
+        native_type->GetUINT32(MF_MT_VIDEO_ROTATION, &rotation_deg);
+        UINT32 fps_num = 0, fps_den = 0;
+        if (SUCCEEDED(MFGetAttributeRatio(native_type.ptr, MF_MT_FRAME_RATE, &fps_num, &fps_den)) &&
+            fps_num > 0 && fps_den > 0) {
+            approx_fps = static_cast<double>(fps_num) / static_cast<double>(fps_den);
+        }
+    }
+    if (rotation_deg != 90u && rotation_deg != 180u && rotation_deg != 270u) {
+        rotation_deg = 0u;
+    }
+
+    PROPVARIANT var_dur;
+    PropVariantInit(&var_dur);
+    if (SUCCEEDED(reader->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE),
+                                                   MF_PD_DURATION, &var_dur))) {
+        if (var_dur.vt == VT_UI8) {
+            duration_100ns = static_cast<LONGLONG>(var_dur.uhVal.QuadPart);
+        } else if (var_dur.vt == VT_I8) {
+            duration_100ns = var_dur.hVal.QuadPart;
+        }
+        PropVariantClear(&var_dur);
+    }
+}
+
 #endif // _WIN32
 
 } // namespace
+
+VideoMetadata probe_video_metadata(const std::filesystem::path& video_path) {
+    VideoMetadata meta;
+#ifndef _WIN32
+    (void)video_path;
+    meta.error = "Requiere Windows Media Foundation.";
+    return meta;
+#else
+    std::error_code ec;
+    if (video_path.empty() || !std::filesystem::exists(video_path, ec) || ec) {
+        meta.error = "El archivo de video no existe.";
+        return meta;
+    }
+
+    MfScopeGuard guard;
+    if (!init_mf_scope(guard, meta.error)) return meta;
+
+    ComPtr<IMFSourceReader> reader;
+    const std::wstring wpath = video_path.wstring();
+    if (FAILED(MFCreateSourceReaderFromURL(wpath.c_str(), nullptr, reader.put())) || !reader) {
+        meta.error = "No se pudo abrir el video con Media Foundation.";
+        return meta;
+    }
+
+    UINT32 frame_w = 0, frame_h = 0, rotation_deg = 0;
+    LONGLONG duration_100ns = 0;
+    double approx_fps = 30.0;
+    query_video_stream_info(reader.ptr, frame_w, frame_h, rotation_deg, duration_100ns, approx_fps);
+    if (frame_w == 0 || frame_h == 0) {
+        meta.error = "No se detecto pista de video valida.";
+        return meta;
+    }
+    const bool swap_wh = (rotation_deg == 90u || rotation_deg == 270u);
+    meta.width = swap_wh ? static_cast<int>(frame_h) : static_cast<int>(frame_w);
+    meta.height = swap_wh ? static_cast<int>(frame_w) : static_cast<int>(frame_h);
+    meta.duration_seconds = static_cast<double>(duration_100ns) * 1e-7;
+    meta.approx_fps = approx_fps;
+    meta.ok = true;
+    return meta;
+#endif
+}
 
 VideoImportResult extract_sharp_frames_from_video(
     const std::filesystem::path& video_path,
     const std::filesystem::path& output_dir,
     const VideoImportOptions& options,
+    const std::atomic<bool>* cancel_flag,
     const std::function<void(float, const std::string&)>& progress_cb) {
     VideoImportResult result;
 #ifndef _WIN32
     (void)video_path;
     (void)output_dir;
     (void)options;
+    (void)cancel_flag;
     (void)progress_cb;
     result.error = "La importacion nativa de video requiere Windows Media Foundation.";
     return result;
@@ -200,62 +389,23 @@ VideoImportResult extract_sharp_frames_from_video(
         return result;
     }
 
-    const int target_frames = std::clamp(options.target_frames, 4, 250);
+    const int target_frames = std::clamp(options.target_frames, 4, 600);
+    const int burst_limit = std::clamp(options.burst_frames, 2, 24);
 
-    const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    const bool did_co_init = SUCCEEDED(hr_co);
-    const HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-    if (FAILED(hr_mf)) {
-        if (did_co_init) CoUninitialize();
-        result.error = "No se pudo inicializar Windows Media Foundation.";
-        return result;
-    }
+    MfScopeGuard guard;
+    if (!init_mf_scope(guard, result.error)) return result;
 
-    struct MfGuard {
-        bool co_init = false;
-        ~MfGuard() {
-            MFShutdown();
-            if (co_init) CoUninitialize();
-        }
-    } guard{did_co_init};
-
-    ComPtr<IMFAttributes> attrs;
-    if (FAILED(MFCreateAttributes(attrs.put(), 2))) {
-        result.error = "Error creando atributos de Media Foundation.";
-        return result;
-    }
-    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-
+    // Prefer GPU hardware video decoder (NVDEC / AMD VCN / Intel QuickSync), auto-fallback to software
     ComPtr<IMFSourceReader> reader;
-    const std::wstring wpath = video_path.wstring();
-    if (FAILED(MFCreateSourceReaderFromURL(wpath.c_str(), attrs.ptr, reader.put())) || !reader) {
-        result.error = "No se pudo abrir el video con Media Foundation (formato o codec no soportado): " +
+    if (create_rgb32_reader(video_path, true, reader)) {
+        result.used_hardware_decode = true;
+    } else if (!create_rgb32_reader(video_path, false, reader)) {
+        result.error = "No se pudo abrir o decodificar el video con Media Foundation (formato o codec no soportado; "
+                       "si es H.265/HEVC instala la extension de video HEVC de Windows): " +
                        observe::core::path_to_utf8(video_path);
         return result;
     }
 
-    // Deselect all streams except the first video stream for maximum decoding throughput
-    reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
-    if (FAILED(reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE))) {
-        result.error = "El archivo no contiene una pista de video valida.";
-        return result;
-    }
-
-    // Request RGB32 (uncompressed BGRA) output so Media Foundation handles YUV->RGB conversion
-    ComPtr<IMFMediaType> out_type;
-    if (FAILED(MFCreateMediaType(out_type.put()))) {
-        result.error = "Error creando MediaType RGB32.";
-        return result;
-    }
-    out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-    if (FAILED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
-                                           nullptr, out_type.ptr))) {
-        result.error = "Media Foundation no pudo decodificar el video a RGB32.";
-        return result;
-    }
-
-    // Query negotiated dimensions, stride and optional rotation tag (smartphone portrait videos)
     ComPtr<IMFMediaType> cur_type;
     if (FAILED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
                                            cur_type.put())) || !cur_type) {
@@ -279,50 +429,62 @@ VideoImportResult extract_sharp_frames_from_video(
     const int default_stride_abs = std::max<int>(static_cast<int>(frame_w * 4u),
                                                  std::abs(static_cast<int>(signed_stride)));
 
-    UINT32 rotation_deg = 0;
-    ComPtr<IMFMediaType> native_type;
-    if (SUCCEEDED(reader->GetNativeMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
-                                             0, native_type.put())) && native_type) {
-        native_type->GetUINT32(MF_MT_VIDEO_ROTATION, &rotation_deg);
-    }
-    if (rotation_deg != 90u && rotation_deg != 180u && rotation_deg != 270u) {
-        rotation_deg = 0u;
-    }
-
-    // Query total clip duration in 100-nanosecond ticks
+    UINT32 native_w = 0, native_h = 0, rotation_deg = 0;
     LONGLONG duration_100ns = 0;
-    PROPVARIANT var_dur;
-    PropVariantInit(&var_dur);
-    if (SUCCEEDED(reader->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE),
-                                                   MF_PD_DURATION, &var_dur))) {
-        if (var_dur.vt == VT_UI8) {
-            duration_100ns = static_cast<LONGLONG>(var_dur.uhVal.QuadPart);
-        } else if (var_dur.vt == VT_I8) {
-            duration_100ns = var_dur.hVal.QuadPart;
-        }
-        PropVariantClear(&var_dur);
-    }
+    double approx_fps = 30.0;
+    query_video_stream_info(reader.ptr, native_w, native_h, rotation_deg, duration_100ns, approx_fps);
 
     const bool swap_wh = (rotation_deg == 90u || rotation_deg == 270u);
     result.video_width = swap_wh ? static_cast<int>(frame_h) : static_cast<int>(frame_w);
     result.video_height = swap_wh ? static_cast<int>(frame_w) : static_cast<int>(frame_h);
     result.duration_seconds = static_cast<double>(duration_100ns) * 1e-7;
 
-    // Partition video duration into `target_frames` uniform time buckets and keep ONLY the sharpest frame per bucket.
     const LONGLONG bucket_100ns = (duration_100ns > 0)
         ? std::max<LONGLONG>(1, duration_100ns / static_cast<LONGLONG>(target_frames))
         : 0;
+    const std::size_t needed_bytes = static_cast<std::size_t>(default_stride_abs) * static_cast<std::size_t>(frame_h);
 
-    int active_bucket = -1;
-    double best_sharpness = -1.0;
+    std::vector<std::uint8_t> gray_scratch;
     std::vector<std::uint8_t> best_rgb;
     int best_w = 0, best_h = 0;
+    double best_sharpness = -1.0;
     double sum_saved_sharpness = 0.0;
     int saved_index = 0;
 
+    auto eval_sample_if_sharpest = [&](IMFSample* sample) {
+        if (!sample) return;
+        ComPtr<IMFMediaBuffer> buf;
+        if (FAILED(sample->ConvertToContiguousBuffer(buf.put())) || !buf) return;
+        BYTE* data_ptr = nullptr;
+        DWORD max_len = 0, cur_len = 0;
+        if (FAILED(buf->Lock(&data_ptr, &max_len, &cur_len)) || !data_ptr) return;
+        if (cur_len >= needed_bytes) {
+            const double sharp = compute_bgra_sharpness_5zone(
+                data_ptr,
+                static_cast<int>(frame_w),
+                static_cast<int>(frame_h),
+                default_stride_abs,
+                default_bottom_up,
+                gray_scratch);
+            if (sharp > best_sharpness) {
+                best_sharpness = sharp;
+                convert_bgra_to_rgb_oriented(
+                    data_ptr,
+                    static_cast<int>(frame_w),
+                    static_cast<int>(frame_h),
+                    default_stride_abs,
+                    default_bottom_up,
+                    rotation_deg,
+                    best_rgb,
+                    best_w,
+                    best_h);
+            }
+        }
+        buf->Unlock();
+    };
+
     auto flush_bucket = [&]() {
         if (best_rgb.empty() || best_w <= 0 || best_h <= 0) return;
-        // Always save the sharpest frame in the bucket unless completely blank (sharpness == 0)
         if (best_sharpness <= 0.0 && options.min_sharpness > 0.0) {
             best_rgb.clear();
             best_sharpness = -1.0;
@@ -340,73 +502,144 @@ VideoImportResult extract_sharp_frames_from_video(
         best_sharpness = -1.0;
     };
 
-    // Fallback frame stride when container duration metadata is missing
-    const int fallback_bucket_frames = 10;
+    // High-speed temporal burst mode: jumps directly to each time window via SetCurrentPosition (when > 1.2s away)
+    // and evaluates only a tight `burst_limit`-frame burst around each window center (~10-20x faster on multi-GB clips!).
+    const bool use_fast_seek = options.fast_seek && duration_100ns > 0 && bucket_100ns >= 3500000LL; // >= 0.35s/bucket
+    if (use_fast_seek) {
+        result.used_fast_seek = true;
+        bool seek_supported = true;
+        LONGLONG last_ts = -1;
+        bool hit_eof = false;
+        const int eval_stride = (approx_fps > 45.0) ? 2 : 1; // At 60fps, inspect every 2nd frame for wider anti-blur span
+        const LONGLONG pre_roll_100ns = std::min<LONGLONG>(bucket_100ns / 3, 1500000LL); // 0.15 s
 
-    for (;;) {
-        DWORD stream_idx = 0;
-        DWORD flags = 0;
-        LONGLONG timestamp_100ns = 0;
-        ComPtr<IMFSample> sample;
-        const HRESULT hr = reader->ReadSample(
-            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
-            0, &stream_idx, &flags, &timestamp_100ns, sample.put());
-        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
-            break;
-        }
-        if (!sample) continue;
+        for (int b = 0; b < target_frames && !hit_eof; ++b) {
+            if (is_cancelled(cancel_flag)) {
+                result.cancelled = true;
+                result.error = "Extraccion de video cancelada por el usuario.";
+                return result;
+            }
 
-        const int frame_idx = result.total_frames_scanned++;
-        const int bucket = (bucket_100ns > 0)
-            ? std::clamp(static_cast<int>(timestamp_100ns / bucket_100ns), 0, target_frames - 1)
-            : std::min(target_frames - 1, frame_idx / fallback_bucket_frames);
+            const LONGLONG t_center = bucket_100ns * static_cast<LONGLONG>(b) + bucket_100ns / 2;
+            const LONGLONG t_win_start = std::max<LONGLONG>(0, t_center - pre_roll_100ns);
+            const LONGLONG t_win_end = std::min<LONGLONG>(duration_100ns, bucket_100ns * static_cast<LONGLONG>(b + 1));
 
-        if (active_bucket >= 0 && bucket != active_bucket) {
+            // Only seek when jumping significantly forward (>1.2s), preventing redundant keyframe re-decodes
+            if (seek_supported && ((last_ts < 0 && t_win_start > 5000000LL) || (last_ts >= 0 && t_win_start > last_ts + 12000000LL))) {
+                PROPVARIANT var_pos;
+                PropVariantInit(&var_pos);
+                var_pos.vt = VT_I8;
+                var_pos.hVal.QuadPart = t_win_start;
+                const HRESULT hr_seek = reader->SetCurrentPosition(GUID_NULL, var_pos);
+                PropVariantClear(&var_pos);
+                if (FAILED(hr_seek)) {
+                    seek_supported = false;
+                } else {
+                    last_ts = -1;
+                }
+            }
+
+            best_rgb.clear();
+            best_sharpness = -1.0;
+            int evaluated_in_burst = 0;
+            int burst_seen = 0;
+            int skipped_before_win = 0;
+
+            for (;;) {
+                if (is_cancelled(cancel_flag)) {
+                    result.cancelled = true;
+                    result.error = "Extraccion de video cancelada por el usuario.";
+                    return result;
+                }
+                DWORD stream_idx = 0;
+                DWORD flags = 0;
+                LONGLONG ts = 0;
+                ComPtr<IMFSample> sample;
+                const HRESULT hr = reader->ReadSample(
+                    static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                    0, &stream_idx, &flags, &ts, sample.put());
+                if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+                    hit_eof = true;
+                    break;
+                }
+                if (!sample) continue;
+
+                ++result.total_frames_scanned;
+                last_ts = ts;
+
+                if (ts < t_win_start && skipped_before_win < 360) {
+                    ++skipped_before_win;
+                    continue;
+                }
+
+                // Evaluate this frame if within our anti-blur burst
+                if ((burst_seen % eval_stride == 0) || evaluated_in_burst == 0) {
+                    eval_sample_if_sharpest(sample.ptr);
+                    ++evaluated_in_burst;
+                }
+                ++burst_seen;
+
+                if (evaluated_in_burst >= burst_limit || ts >= t_win_end) {
+                    break;
+                }
+            }
+
             flush_bucket();
-        }
-        active_bucket = bucket;
 
-        if (progress_cb && (frame_idx % 8 == 0)) {
-            const float prog = (duration_100ns > 0)
-                ? std::clamp(static_cast<float>(timestamp_100ns) / static_cast<float>(duration_100ns), 0.0f, 0.99f)
-                : std::min(0.95f, static_cast<float>(saved_index) / static_cast<float>(target_frames));
-            progress_cb(prog, "Analizando nitidez del video (" + std::to_string(result.extracted_files.size()) +
-                              "/" + std::to_string(target_frames) + " frames)...");
-        }
-
-        ComPtr<IMFMediaBuffer> buf;
-        if (FAILED(sample->ConvertToContiguousBuffer(buf.put())) || !buf) continue;
-
-        BYTE* data_ptr = nullptr;
-        DWORD max_len = 0, cur_len = 0;
-        if (FAILED(buf->Lock(&data_ptr, &max_len, &cur_len)) || !data_ptr) continue;
-
-        const std::size_t needed_bytes = static_cast<std::size_t>(default_stride_abs) * static_cast<std::size_t>(frame_h);
-        if (cur_len >= needed_bytes) {
-            const double sharp = compute_bgra_sharpness(
-                data_ptr,
-                static_cast<int>(frame_w),
-                static_cast<int>(frame_h),
-                default_stride_abs,
-                default_bottom_up);
-            if (sharp > best_sharpness) {
-                best_sharpness = sharp;
-                convert_bgra_to_rgb_oriented(
-                    data_ptr,
-                    static_cast<int>(frame_w),
-                    static_cast<int>(frame_h),
-                    default_stride_abs,
-                    default_bottom_up,
-                    rotation_deg,
-                    best_rgb,
-                    best_w,
-                    best_h);
+            if (progress_cb) {
+                const float prog = std::clamp(static_cast<float>(b + 1) / static_cast<float>(target_frames), 0.0f, 0.99f);
+                progress_cb(prog, "Extrayendo video (" + std::to_string(result.extracted_files.size()) +
+                                  "/" + std::to_string(target_frames) + " frames nitidos)...");
             }
         }
-        buf->Unlock();
-    }
+    } else {
+        // Sequential full-clip scan (used for dense high-frame-count extraction or videos lacking duration metadata)
+        int active_bucket = -1;
+        const int fallback_bucket_frames = 10;
+        const int eval_stride = (approx_fps > 45.0) ? 2 : 1;
 
-    flush_bucket();
+        for (;;) {
+            if (is_cancelled(cancel_flag)) {
+                result.cancelled = true;
+                result.error = "Extraccion de video cancelada por el usuario.";
+                return result;
+            }
+            DWORD stream_idx = 0;
+            DWORD flags = 0;
+            LONGLONG timestamp_100ns = 0;
+            ComPtr<IMFSample> sample;
+            const HRESULT hr = reader->ReadSample(
+                static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                0, &stream_idx, &flags, &timestamp_100ns, sample.put());
+            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+                break;
+            }
+            if (!sample) continue;
+
+            const int frame_idx = result.total_frames_scanned++;
+            const int bucket = (bucket_100ns > 0)
+                ? std::clamp(static_cast<int>(timestamp_100ns / bucket_100ns), 0, target_frames - 1)
+                : std::min(target_frames - 1, frame_idx / fallback_bucket_frames);
+
+            if (active_bucket >= 0 && bucket != active_bucket) {
+                flush_bucket();
+            }
+            active_bucket = bucket;
+
+            if (progress_cb && (frame_idx % 8 == 0)) {
+                const float prog = (duration_100ns > 0)
+                    ? std::clamp(static_cast<float>(timestamp_100ns) / static_cast<float>(duration_100ns), 0.0f, 0.99f)
+                    : std::min(0.95f, static_cast<float>(saved_index) / static_cast<float>(target_frames));
+                progress_cb(prog, "Analizando nitidez del video (" + std::to_string(result.extracted_files.size()) +
+                                  "/" + std::to_string(target_frames) + " frames)...");
+            }
+
+            if (best_sharpness < 0.0 || (frame_idx % eval_stride == 0)) {
+                eval_sample_if_sharpest(sample.ptr);
+            }
+        }
+        flush_bucket();
+    }
 
     if (result.extracted_files.empty()) {
         result.error = "No se pudo extraer ningun fotograma valido del video.";

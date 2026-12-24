@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai_vision_engine.hpp"
+#include "video_importer.hpp"
 #include "observe/core/project.hpp"
 #include "observe/sfm/mesh_reconstructor.hpp"
 #include "observe/sfm/mvs_dense.hpp"
@@ -24,7 +25,15 @@ enum class ComputeJobKind {
     IslandStitchVisual = 4,
     TextureBake = 5,
     AiSegmentGroup = 6,
-    AiModelDownload = 7
+    AiModelDownload = 7,
+    VideoImport = 8
+};
+
+struct VideoImportJobResult {
+    std::string group_id;
+    std::filesystem::path output_dir;
+    bool replace_existing_photos = false;
+    VideoImportResult import_res;
 };
 
 struct AiBatchPhotoMaskUpdate {
@@ -138,6 +147,13 @@ public:
     // Launches an async WinHTTP download of missing MIT/Apache-2.0 ONNX vision models.
     bool start_ai_model_download();
 
+    // Launches an async native Windows Media Foundation video frame extraction job (Rule R-08).
+    bool start_video_import(std::string group_id,
+                            std::filesystem::path video_path,
+                            std::filesystem::path output_dir,
+                            VideoImportOptions options = {},
+                            bool replace_existing_photos = false);
+
     void request_cancel() noexcept;
     void cancel_and_join();
 
@@ -149,6 +165,7 @@ public:
     [[nodiscard]] std::optional<observe::sfm::TextureBakeResult> take_finished_texture_result();
     [[nodiscard]] std::optional<AiBatchSegmentResult> take_finished_ai_segment_result();
     [[nodiscard]] std::optional<AiDownloadJobResult> take_finished_ai_download_result();
+    [[nodiscard]] std::optional<VideoImportJobResult> take_finished_video_import_result();
 
 private:
     mutable std::mutex mtx_;
@@ -165,6 +182,7 @@ private:
     std::optional<observe::sfm::TextureBakeResult> texture_result_;
     std::optional<AiBatchSegmentResult> ai_segment_result_;
     std::optional<AiDownloadJobResult> ai_download_result_;
+    std::optional<VideoImportJobResult> video_import_result_;
 };
 
 } // namespace observe::app

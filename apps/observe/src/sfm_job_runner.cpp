@@ -586,6 +586,76 @@ bool SfmJobRunner::start_ai_model_download() {
     return true;
 }
 
+bool SfmJobRunner::start_video_import(std::string group_id,
+                                      std::filesystem::path video_path,
+                                      std::filesystem::path output_dir,
+                                      VideoImportOptions options,
+                                      bool replace_existing_photos) {
+    if (running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    cancel_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
+        stitch_result_.reset();
+        texture_result_.reset();
+        ai_segment_result_.reset();
+        ai_download_result_.reset();
+        video_import_result_.reset();
+        progress_.running = true;
+        progress_.job_kind = ComputeJobKind::VideoImport;
+        progress_.fraction = 0.0f;
+        progress_.stage = "Importando Video";
+        progress_.detail = "Abriendo decodificador hardware Media Foundation...";
+        progress_.group_id = group_id;
+    }
+    running_.store(true, std::memory_order_release);
+
+    worker_ = std::thread([this,
+                           gid = std::move(group_id),
+                           vpath = std::move(video_path),
+                           odir = std::move(output_dir),
+                           opts = options,
+                           replace = replace_existing_photos]() mutable {
+        VideoImportResult vres = extract_sharp_frames_from_video(
+            vpath,
+            odir,
+            opts,
+            &cancel_,
+            [this](float f, const std::string& detail) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                progress_.fraction = f;
+                progress_.stage = "Importando Video";
+                progress_.detail = detail;
+            });
+
+        VideoImportJobResult jres;
+        jres.group_id = std::move(gid);
+        jres.output_dir = std::move(odir);
+        jres.replace_existing_photos = replace;
+        jres.import_res = std::move(vres);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            video_import_result_ = std::move(jres);
+            progress_.running = false;
+            progress_.fraction = 1.0f;
+        }
+        running_.store(false, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::VideoImport), std::memory_order_release);
+    });
+
+    return true;
+}
+
 void SfmJobRunner::request_cancel() noexcept {
     cancel_.store(true, std::memory_order_release);
 }
@@ -605,6 +675,7 @@ void SfmJobRunner::cancel_and_join() {
     texture_result_.reset();
     ai_segment_result_.reset();
     ai_download_result_.reset();
+    video_import_result_.reset();
     progress_.running = false;
     progress_.job_kind = ComputeJobKind::None;
 }
@@ -704,6 +775,20 @@ std::optional<AiDownloadJobResult> SfmJobRunner::take_finished_ai_download_resul
     std::lock_guard<std::mutex> lk(mtx_);
     auto out = std::move(ai_download_result_);
     ai_download_result_.reset();
+    return out;
+}
+
+std::optional<VideoImportJobResult> SfmJobRunner::take_finished_video_import_result() {
+    if (finished_kind_.load(std::memory_order_acquire) != static_cast<int>(ComputeJobKind::VideoImport)) {
+        return std::nullopt;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto out = std::move(video_import_result_);
+    video_import_result_.reset();
     return out;
 }
 
