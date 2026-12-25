@@ -55,8 +55,9 @@ std::uint32_t pack_visibility_bits(const std::array<bool, observe::core::kSemant
     return bits;
 }
 
-// Rebuilds the RGBA GL_NEAREST overlay texture from the panoptic bitmap mask (class_map + instance_map).
-// Draws crisp 1px contour outlines wherever adjacent labels differ.
+// Rebuilds the RGBA GL_NEAREST overlay texture from the 64-bit Orthogonal Multi-Layer Bit-Tensor.
+// Supports independent per-bit visibility AND crisp 45-deg diagonal hatch stripes whenever a pixel has
+// BOTH a Base layer (e.g. Ground/Intermittent/Static) AND a stacked Modifier (Reflective/Repetitive/Identified).
 void update_overlay_texture(const observe::core::Project& project,
                             const observe::core::Photo& photo,
                             PhotoLayerEditorState& state) {
@@ -78,13 +79,11 @@ void update_overlay_texture(const observe::core::Project& project,
     const int h = mask.height();
     std::vector<unsigned char> rgba(static_cast<std::size_t>(w) * h * 4, 0);
 
-    // Precompute color lookup table for classes 1..9
-    std::array<glm::vec3, kSemanticClassCount + 1> class_colors{};
+    std::array<glm::vec3, kSemanticClassCount> class_colors{};
     for (std::size_t i = 0; i < kSemanticClassCount; ++i) {
-        class_colors[i + 1] = default_color_for(static_cast<SemanticClass>(i));
+        class_colors[i] = default_color_for(static_cast<SemanticClass>(i));
     }
 
-    // Precompute instance color overrides from project catalog
     const auto& palette = mask.instance_palette();
     std::vector<std::optional<glm::vec3>> inst_colors(palette.size(), std::nullopt);
     for (std::size_t i = 1; i < palette.size(); ++i) {
@@ -93,40 +92,71 @@ void update_overlay_texture(const observe::core::Project& project,
         }
     }
 
-    const auto& cmap = mask.class_map();
+    const auto& lbits = mask.layer_bits();
     const auto& imap = mask.instance_map();
+    const LayerBits vis_mask = static_cast<LayerBits>(vis_bits) & kAllSemanticClassBitMask;
     const unsigned char fill_a = static_cast<unsigned char>(std::clamp(state.overlay_opacity, 0.05f, 0.90f) * 255.0f);
     const unsigned char edge_a = static_cast<unsigned char>(std::clamp(state.overlay_opacity + 0.45f, 0.35f, 0.98f) * 255.0f);
+
+    constexpr SemanticClass kBaseOrder[7] = {
+        SemanticClass::Person, SemanticClass::Dynamic, SemanticClass::Sky,
+        SemanticClass::Intermittent, SemanticClass::Ground, SemanticClass::Tree, SemanticClass::Static
+    };
+    constexpr SemanticClass kModOrder[3] = {
+        SemanticClass::Reflective, SemanticClass::Repetitive, SemanticClass::Identified
+    };
 
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             const std::size_t idx = static_cast<std::size_t>(y) * w + x;
-            const std::uint8_t lbl = cmap[idx];
-            if (lbl == kUnassignedLabel || lbl > static_cast<std::uint8_t>(kSemanticClassCount)) {
-                continue;
+            const LayerBits active = lbits[idx] & vis_mask;
+            if (active == 0) continue;
+
+            int base_c = -1;
+            for (SemanticClass c : kBaseOrder) {
+                if ((active & semantic_class_bit(c)) != 0) {
+                    base_c = static_cast<int>(c);
+                    break;
+                }
             }
-            if (!state.layer_visible[lbl - 1]) {
-                continue;
+            int mod_c = -1;
+            for (SemanticClass c : kModOrder) {
+                if ((active & semantic_class_bit(c)) != 0) {
+                    mod_c = static_cast<int>(c);
+                    break;
+                }
             }
 
-            glm::vec3 col = class_colors[lbl];
+            glm::vec3 col(0.8f);
+            bool hatched_mod = false;
+            if (base_c >= 0 && mod_c >= 0) {
+                // Crisp 45-degree hatch stripe showing Base + stacked Modifier simultaneously!
+                const bool stripe = (((x + y) % 6) < 2);
+                col = stripe ? class_colors[static_cast<std::size_t>(mod_c)]
+                             : class_colors[static_cast<std::size_t>(base_c)];
+                hatched_mod = stripe;
+            } else if (base_c >= 0) {
+                col = class_colors[static_cast<std::size_t>(base_c)];
+            } else if (mod_c >= 0) {
+                col = class_colors[static_cast<std::size_t>(mod_c)];
+            }
+
             const std::uint16_t inst_idx = imap[idx];
-            if (inst_idx > 0 && inst_idx < inst_colors.size() && inst_colors[inst_idx].has_value()) {
+            if (!hatched_mod && inst_idx > 0 && inst_idx < inst_colors.size() && inst_colors[inst_idx].has_value()) {
                 col = *inst_colors[inst_idx];
             }
 
-            // Detect boundary pixels for crisp segmentation contour
             bool is_edge = false;
-            if (x > 0 && cmap[idx - 1] != lbl) is_edge = true;
-            else if (x + 1 < w && cmap[idx + 1] != lbl) is_edge = true;
-            else if (y > 0 && cmap[idx - w] != lbl) is_edge = true;
-            else if (y + 1 < h && cmap[idx + w] != lbl) is_edge = true;
+            if (x > 0 && (lbits[idx - 1] & vis_mask) != active) is_edge = true;
+            else if (x + 1 < w && (lbits[idx + 1] & vis_mask) != active) is_edge = true;
+            else if (y > 0 && (lbits[idx - w] & vis_mask) != active) is_edge = true;
+            else if (y + 1 < h && (lbits[idx + w] & vis_mask) != active) is_edge = true;
 
             const std::size_t o = idx * 4;
             rgba[o + 0] = static_cast<unsigned char>(std::clamp(col.r, 0.0f, 1.0f) * 255.0f);
             rgba[o + 1] = static_cast<unsigned char>(std::clamp(col.g, 0.0f, 1.0f) * 255.0f);
             rgba[o + 2] = static_cast<unsigned char>(std::clamp(col.b, 0.0f, 1.0f) * 255.0f);
-            rgba[o + 3] = is_edge ? edge_a : fill_a;
+            rgba[o + 3] = is_edge ? edge_a : (hatched_mod ? static_cast<unsigned char>(std::min<int>(245, fill_a + 55)) : fill_a);
         }
     }
 
@@ -528,10 +558,27 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     }
 
     ImGui::SameLine();
+    {
+        const char* mode_names[4] = {"Auto (Base+Mod)", "Sumar bit (OR)", "Quitar capa (AND~)", "Exclusivo"};
+        int m_idx = static_cast<int>(state.paint_mode);
+        ImGui::SetNextItemWidth(132.0f);
+        if (ImGui::Combo("##bit_paint_mode", &m_idx, mode_names, 4)) {
+            state.paint_mode = static_cast<MaskPaintMode>(std::clamp(m_idx, 0, 3));
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Modo Tensor de Bits (64 planos):\n"
+                              "- Auto (Base+Mod): Base sustituye Base sin borrar Modificadores; Reflejo/Repetitivo/Con ID se apilan (OR) encima.\n"
+                              "- Sumar bit (OR): acumula cualquier capa sobre las existentes.\n"
+                              "- Quitar capa (AND~): borra SOLO la capa activa dejando las demas intactas.\n"
+                              "- Exclusivo: sobrescribe todas las capas del pixel.");
+        }
+    }
+
+    ImGui::SameLine();
     if (ImGui::SmallButton("Rellenar todo")) {
         const std::uint8_t lbl = encode_semantic_label(state.active_class);
         const std::uint16_t inst = (state.active_instance_id[0] != '\0') ? mask.intern_instance_id(state.active_instance_id) : 0;
-        mask.fill_all(lbl, inst, state.protect_assigned);
+        mask.fill_all(lbl, inst, state.protect_assigned, state.paint_mode);
         modified = true;
         status_out = std::string("Foto rellenada con ") + class_label_es_utf8(state.active_class);
     }
@@ -607,6 +654,20 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     ImGui::EndDisabled();
 
     ImGui::SameLine();
+    if (ImGui::SmallButton("Limpiar IA")) {
+        const std::size_t cleared = mask.clear_ai_only();
+        if (cleared > 0) {
+            modified = true;
+            status_out = "Limpiados " + std::to_string(cleared) + " pixeles de IA (trazos manuales intactos).";
+        } else {
+            status_out = "No habia pixeles exclusivos de IA en esta foto.";
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Elimina SOLO los pixeles generados por IA (ADE20K) sin tocar ninguno de tus trazos manuales.");
+    }
+
+    ImGui::SameLine();
     if (ImGui::SmallButton("Limpiar (0)")) {
         mask.clear_all();
         modified = true;
@@ -660,7 +721,7 @@ bool draw_photo_layer_editor(observe::core::Project& project,
                                                  default_color_for(state.active_class), "Creado en mapa de bits 2D"});
                 }
                 mask.push_undo_snapshot();
-                mask.paint_polygon_uv(state.draft_polygon_uv, lbl, inst, state.protect_assigned);
+                mask.paint_polygon_uv(state.draft_polygon_uv, lbl, inst, state.protect_assigned, state.paint_mode);
                 state.draft_polygon_uv.clear();
                 modified = true;
                 status_out = std::string("Polígono rasterizado en capa ") + class_label_es_utf8(state.active_class);
@@ -775,10 +836,14 @@ bool draw_photo_layer_editor(observe::core::Project& project,
 
     ImGui::PopStyleVar();
 
-    // Row 3: Quick layer visibility toggle chips [1..9]
+    // Row 3: Quick layer visibility toggle chips [1..7 Base | +8..10 Stackable Modifiers]
     for (std::size_t i = 0; i < kSemanticClassCount; ++i) {
         if (i > 0) ImGui::SameLine();
         const auto cls = static_cast<SemanticClass>(i);
+        if (i == static_cast<std::size_t>(SemanticClass::Identified)) {
+            ImGui::TextDisabled("| +Mod:");
+            ImGui::SameLine();
+        }
         const glm::vec3 c = default_color_for(cls);
         const bool vis = state.layer_visible[i];
         ImGui::PushStyleColor(ImGuiCol_Button, vis ? ImVec4(c.r * 0.45f, c.g * 0.45f, c.b * 0.45f, 0.95f)
@@ -786,7 +851,8 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         ImGui::PushStyleColor(ImGuiCol_Text, vis ? ImVec4(0.96f, 0.97f, 0.99f, 1.0f)
                                                  : ImVec4(0.55f, 0.57f, 0.62f, 1.0f));
         char btn_label[48];
-        std::snprintf(btn_label, sizeof(btn_label), "%zu:%s##chip%zu", i + 1, class_label_es_utf8(cls), i);
+        std::snprintf(btn_label, sizeof(btn_label), "%s%zu:%s##chip%zu",
+                      is_modifier_class(cls) ? "+" : "", i + 1, class_label_es_utf8(cls), i);
         if (ImGui::SmallButton(btn_label)) {
             state.layer_visible[i] = !state.layer_visible[i];
         }
@@ -939,8 +1005,10 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             ? glm::vec3(0.95f, 0.95f, 0.95f)
             : default_color_for(state.active_class);
 
-        // ---- Tool 1 & 2: Brush & Eraser (Right-click in Brush mode acts as quick temporary Eraser) ----
+        // ---- Tool 1 & 2: Brush & Eraser (Right-click in Brush mode removes ONLY active modifier bit if modifier is selected, or erases all) ----
         if (state.tool == BitmapPaintTool::Brush || state.tool == BitmapPaintTool::Eraser) {
+            const bool right_removes_single = (state.paint_mode == MaskPaintMode::AutoOrthogonal && is_modifier_class(state.active_class)) ||
+                                              (state.paint_mode == MaskPaintMode::AdditiveOr);
             if (in_image && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 mask.push_undo_snapshot();
                 state.stroke_active = true;
@@ -948,7 +1016,7 @@ bool draw_photo_layer_editor(observe::core::Project& project,
                 state.last_mask_pos = screen_to_mask(mp);
                 const std::uint16_t inst = resolve_active_instance();
                 mask.paint_disc(state.last_mask_pos.x, state.last_mask_pos.y, state.brush_radius_px,
-                                active_label, inst, state.protect_assigned);
+                                active_label, inst, state.protect_assigned, state.paint_mode);
                 modified = true;
             }
             if (state.tool == BitmapPaintTool::Brush && in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
@@ -956,8 +1024,11 @@ bool draw_photo_layer_editor(observe::core::Project& project,
                 state.stroke_active = true;
                 state.right_erase_active = true;
                 state.last_mask_pos = screen_to_mask(mp);
+                const std::uint8_t rlbl = right_removes_single ? active_label : kUnassignedLabel;
+                const std::uint16_t rinst = right_removes_single ? mask.find_instance_index(state.active_instance_id) : 0;
+                const MaskPaintMode rmode = right_removes_single ? MaskPaintMode::RemoveLayerBit : MaskPaintMode::Exclusive;
                 mask.paint_disc(state.last_mask_pos.x, state.last_mask_pos.y, state.brush_radius_px,
-                                kUnassignedLabel, 0, false);
+                                rlbl, rinst, false, rmode);
                 modified = true;
             }
             const bool active_btn_down = state.right_erase_active
@@ -966,11 +1037,19 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             if (state.stroke_active && active_btn_down) {
                 const glm::vec2 cur_m = screen_to_mask(mp);
                 if (glm::length(cur_m - state.last_mask_pos) >= 0.5f) {
-                    const std::uint8_t stroke_lbl = state.right_erase_active ? kUnassignedLabel : active_label;
-                    const std::uint16_t inst = state.right_erase_active ? 0 : resolve_active_instance();
+                    const std::uint8_t stroke_lbl = state.right_erase_active
+                        ? (right_removes_single ? active_label : kUnassignedLabel)
+                        : active_label;
+                    const std::uint16_t inst = state.right_erase_active
+                        ? (right_removes_single ? mask.find_instance_index(state.active_instance_id) : 0)
+                        : resolve_active_instance();
+                    const MaskPaintMode smode = state.right_erase_active
+                        ? (right_removes_single ? MaskPaintMode::RemoveLayerBit : MaskPaintMode::Exclusive)
+                        : state.paint_mode;
                     mask.paint_stroke(state.last_mask_pos.x, state.last_mask_pos.y, cur_m.x, cur_m.y,
                                       state.brush_radius_px, stroke_lbl, inst,
-                                      state.right_erase_active ? false : state.protect_assigned);
+                                      state.right_erase_active ? false : state.protect_assigned,
+                                      smode);
                     state.last_mask_pos = cur_m;
                     modified = true;
                 }
@@ -1011,13 +1090,13 @@ bool draw_photo_layer_editor(observe::core::Project& project,
                     if (state.tool == BitmapPaintTool::Line) {
                         mask.paint_stroke(state.shape_start_mask.x, state.shape_start_mask.y,
                                           cur_m.x, cur_m.y, state.brush_radius_px,
-                                          active_label, inst, state.protect_assigned);
+                                          active_label, inst, state.protect_assigned, state.paint_mode);
                     } else {
                         mask.paint_rect(static_cast<int>(state.shape_start_mask.x),
                                         static_cast<int>(state.shape_start_mask.y),
                                         static_cast<int>(cur_m.x),
                                         static_cast<int>(cur_m.y),
-                                        active_label, inst, state.protect_assigned);
+                                        active_label, inst, state.protect_assigned, state.paint_mode);
                     }
                     state.shape_dragging = false;
                     modified = true;
@@ -1032,7 +1111,7 @@ bool draw_photo_layer_editor(observe::core::Project& project,
             if (in_image && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && state.draft_polygon_uv.size() >= 3) {
                 mask.push_undo_snapshot();
                 const std::uint16_t inst = resolve_active_instance();
-                mask.paint_polygon_uv(state.draft_polygon_uv, active_label, inst, state.protect_assigned);
+                mask.paint_polygon_uv(state.draft_polygon_uv, active_label, inst, state.protect_assigned, state.paint_mode);
                 state.draft_polygon_uv.clear();
                 modified = true;
                 status_out = std::string("Polígono pintado en capa ") + class_label_es_utf8(state.active_class);
@@ -1061,14 +1140,13 @@ bool draw_photo_layer_editor(observe::core::Project& project,
         else if (state.tool == BitmapPaintTool::Fill) {
             if (in_image && !io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 const std::uint16_t inst = resolve_active_instance();
-                const std::uint16_t final_inst = (active_label == kUnassignedLabel) ? 0 : inst;
-                if (mask.label_at(hover_mx, hover_my) != active_label || mask.instance_index_at(hover_mx, hover_my) != final_inst) {
-                    mask.push_undo_snapshot();
-                    const std::size_t filled = mask.flood_fill(hover_mx, hover_my, active_label, inst);
-                    if (filled > 0) {
-                        modified = true;
-                        status_out = "Relleno aplicado: " + std::to_string(filled) + " píxeles.";
-                    }
+                mask.push_undo_snapshot();
+                const std::size_t filled = mask.flood_fill(hover_mx, hover_my, active_label, inst, state.paint_mode);
+                if (filled > 0) {
+                    modified = true;
+                    status_out = "Relleno aplicado: " + std::to_string(filled) + " píxeles.";
+                } else {
+                    mask.undo();
                 }
             }
         }
@@ -1188,7 +1266,8 @@ bool draw_photo_layer_editor(observe::core::Project& project,
                             state.sam_prompts);
                         if (sam_res.ok && !sam_res.pixel_indices.empty()) {
                             const std::uint16_t inst = resolve_active_instance();
-                            const std::size_t painted = mask.paint_pixel_indices(sam_res.pixel_indices, active_label, inst, state.protect_assigned);
+                            const std::size_t painted = mask.paint_pixel_indices(
+                                sam_res.pixel_indices, active_label, inst, state.protect_assigned, state.paint_mode, false);
                             state.sam_last_stroke_applied = (painted > 0);
                             if (painted > 0) {
                                 modified = true;
@@ -1208,7 +1287,8 @@ bool draw_photo_layer_editor(observe::core::Project& project,
                                                                 mask.width(), mask.height(),
                                                                 hover_mx, hover_my, state.smart_tolerance);
                         const std::uint16_t inst = resolve_active_instance();
-                        const std::size_t painted = mask.paint_pixel_indices(pix, active_label, inst, state.protect_assigned);
+                        const std::size_t painted = mask.paint_pixel_indices(
+                            pix, active_label, inst, state.protect_assigned, state.paint_mode, false);
                         if (painted > 0) {
                             modified = true;
                             status_out = "Pincel IA (bordes): pintados " + std::to_string(painted) + " pixeles (Tol=" +
@@ -1424,19 +1504,19 @@ bool draw_photo_layer_editor(observe::core::Project& project,
     }
     ImGui::EndChild();
 
-    // ==================== Live Pixel Inspector Footer ====================
+    // ==================== Live Multi-Layer Bit-Tensor Pixel Inspector Footer ====================
     const std::string base_name = class_label_es_utf8(project.default_unassigned_class);
     if (hover_mx >= 0 && hover_my >= 0) {
-        const std::uint8_t lbl = mask.label_at(hover_mx, hover_my);
-        const auto cls_opt = decode_semantic_label(lbl);
-        const auto inst_sv = mask.instance_id_for_index(mask.instance_index_at(hover_mx, hover_my));
-        std::string cls_desc = cls_opt.has_value()
-            ? (std::to_string(lbl) + ": " + class_label_es_utf8(*cls_opt))
+        const LayerBits pbits = mask.layer_bits_at(hover_mx, hover_my);
+        std::string cls_desc = ((pbits & kAllSemanticClassBitMask) != 0)
+            ? format_layer_bits_es(pbits)
             : ("0: Base (" + base_name + ")");
-        if (!inst_sv.empty()) {
-            cls_desc += " #" + std::string(inst_sv);
+        const auto inst_list = mask.instance_ids_at(hover_mx, hover_my);
+        if (!inst_list.empty()) {
+            cls_desc += " | IDs:";
+            for (const auto& sid : inst_list) cls_desc += " #" + sid;
         }
-        ImGui::TextDisabled("Mapa %dx%d | (%d,%d) -> [%s] | Zoom %.0f%% (Rueda: zoom, Shift+Rueda: tam, Espacio/Medio: mover)",
+        ImGui::TextDisabled("Tensor %dx%d | (%d,%d) -> [%s] | Zoom %.0f%% (Rueda: zoom, Shift+Rueda: tam, Espacio/Medio: mover)",
                             mask.width(), mask.height(), hover_mx, hover_my, cls_desc.c_str(), state.zoom * 100.0f);
     } else {
         ImGui::TextDisabled("%s (%dx%d) | Zoom %.0f%% | Teclas: B/W(IA)/E/T(TP)/L/R/P/G/V/H/F, Inicio=100%%, Enter=OK",

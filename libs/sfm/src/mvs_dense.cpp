@@ -432,19 +432,37 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
 
             SemanticClass cls = def_cls;
             std::string iid;
+            bool allow_mesh = cls_allowed[static_cast<std::size_t>(def_cls)];
             if (!photo.bitmap_mask.empty()) {
-                if (auto co = photo.bitmap_mask.class_at_uv(u_uv, v_uv)) cls = *co;
+                const LayerBits lbits = photo.bitmap_mask.layer_bits_at_uv(u_uv, v_uv);
+                if (lbits != 0) {
+                    const SemanticClassPolicy pol = project.effective_policy_for_bits(group_id, lbits);
+                    allow_mesh = pol.include_in_mesh;
+                    if (pol.environment_role == EnvironmentRole::GroundPlane) {
+                        cls = SemanticClass::Ground;
+                    } else if (auto co = photo.bitmap_mask.class_at_uv(u_uv, v_uv)) {
+                        cls = *co;
+                    }
+                }
                 iid = std::string(photo.bitmap_mask.instance_id_at_uv(u_uv, v_uv));
             } else if (!photo.regions.empty()) {
+                LayerBits rbits = 0;
                 for (const auto& reg : photo.regions) {
                     if (point_in_poly_uv(reg.polygon_uv, u_uv, v_uv)) {
                         cls = reg.semantic_class;
-                        iid = reg.instance_id;
+                        if (is_modifier_class(reg.semantic_class)) rbits |= semantic_class_bit(reg.semantic_class);
+                        else rbits = (rbits & ~kBaseClassBitMask) | semantic_class_bit(reg.semantic_class);
+                        if (!reg.instance_id.empty()) iid = reg.instance_id;
                     }
+                }
+                if (rbits != 0) {
+                    const SemanticClassPolicy pol = project.effective_policy_for_bits(group_id, rbits);
+                    allow_mesh = pol.include_in_mesh;
+                    if (pol.environment_role == EnvironmentRole::GroundPlane) cls = SemanticClass::Ground;
                 }
             }
             view.sem_map[oi] = cls;
-            view.valid_mask[oi] = cls_allowed[static_cast<std::size_t>(cls)] ? 1 : 0;
+            view.valid_mask[oi] = allow_mesh ? 1 : 0;
             if (!iid.empty()) view.inst_map[oi] = intern_inst(iid);
         }
     }

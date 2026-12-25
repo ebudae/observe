@@ -255,19 +255,34 @@ TexView build_tex_view_from_rgba(const unsigned char* rgba,
             v.rgb[oi * 3 + 1] = static_cast<std::uint8_t>(std::clamp(std::lround(col.g), 0L, 255L));
             v.rgb[oi * 3 + 2] = static_cast<std::uint8_t>(std::clamp(std::lround(col.b), 0L, 255L));
 
-            SemanticClass cls = def_cls;
+            bool tex_ok = cls_tex_ok[static_cast<std::size_t>(def_cls)];
+            bool is_refl = (def_cls == SemanticClass::Reflective);
             if (has_mask) {
                 const float u_uv = (static_cast<float>(x) + 0.5f) / static_cast<float>(v.w);
                 if (!photo.bitmap_mask.empty()) {
-                    if (auto co = photo.bitmap_mask.class_at_uv(u_uv, v_uv)) cls = *co;
+                    const LayerBits lbits = photo.bitmap_mask.layer_bits_at_uv(u_uv, v_uv);
+                    if (lbits != 0) {
+                        const SemanticClassPolicy pol = project.effective_policy_for_bits(group_id, lbits);
+                        tex_ok = pol.include_in_texture;
+                        is_refl = pol.compensate_reflections;
+                    }
                 } else {
+                    LayerBits rbits = 0;
                     for (const auto& reg : photo.regions) {
-                        if (point_in_poly_uv(reg.polygon_uv, u_uv, v_uv)) cls = reg.semantic_class;
+                        if (point_in_poly_uv(reg.polygon_uv, u_uv, v_uv)) {
+                            if (is_modifier_class(reg.semantic_class)) rbits |= semantic_class_bit(reg.semantic_class);
+                            else rbits = (rbits & ~kBaseClassBitMask) | semantic_class_bit(reg.semantic_class);
+                        }
+                    }
+                    if (rbits != 0) {
+                        const SemanticClassPolicy pol = project.effective_policy_for_bits(group_id, rbits);
+                        tex_ok = pol.include_in_texture;
+                        is_refl = pol.compensate_reflections;
                     }
                 }
             }
-            v.valid_mask[oi] = cls_tex_ok[static_cast<std::size_t>(cls)] ? 1 : 0;
-            v.reflective[oi] = (cls == SemanticClass::Reflective) ? 1 : 0;
+            v.valid_mask[oi] = tex_ok ? 1 : 0;
+            v.reflective[oi] = is_refl ? 1 : 0;
         }
     }
 

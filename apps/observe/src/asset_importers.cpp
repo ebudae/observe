@@ -229,6 +229,54 @@ bool save_class_mask_png(const observe::core::SemanticBitmapMask& mask,
     } else {
         std::filesystem::remove(inst_path, ec);
     }
+
+    // Persist compact RLE-compressed 64-bit Orthogonal Multi-Layer Bit-Tensor (.obits, magic "OBT1")
+    // whenever any pixel carries multi-layer bits, Manual/AI provenance, overrides, or multi-instance bits.
+    std::filesystem::path bits_path = output_path;
+    bits_path.replace_extension(".obits");
+    if (mask.has_extended_bit_tensor_data()) {
+        std::ofstream bofs(bits_path, std::ios::binary | std::ios::trunc);
+        if (bofs.is_open()) {
+            auto write_rle_u64 = [&](const std::vector<std::uint64_t>& data) {
+                std::vector<std::pair<std::uint32_t, std::uint64_t>> runs;
+                runs.reserve(data.size() / 16u + 16u);
+                std::size_t i = 0;
+                while (i < data.size()) {
+                    const std::uint64_t v = data[i];
+                    std::uint32_t cnt = 1;
+                    while (i + cnt < data.size() && data[i + cnt] == v && cnt < 0xFFFFFFFFu) {
+                        ++cnt;
+                    }
+                    runs.emplace_back(cnt, v);
+                    i += cnt;
+                }
+                const std::uint32_t num_runs = static_cast<std::uint32_t>(runs.size());
+                bofs.write(reinterpret_cast<const char*>(&num_runs), sizeof(num_runs));
+                for (const auto& [cnt, v] : runs) {
+                    bofs.write(reinterpret_cast<const char*>(&cnt), sizeof(cnt));
+                    bofs.write(reinterpret_cast<const char*>(&v), sizeof(v));
+                }
+            };
+
+            const std::uint32_t magic = 0x3154424Fu; // "OBT1"
+            const std::int32_t w = mask.width();
+            const std::int32_t h = mask.height();
+            const std::uint32_t pal_count = static_cast<std::uint32_t>(palette.size());
+            bofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            bofs.write(reinterpret_cast<const char*>(&w), sizeof(w));
+            bofs.write(reinterpret_cast<const char*>(&h), sizeof(h));
+            bofs.write(reinterpret_cast<const char*>(&pal_count), sizeof(pal_count));
+            for (const auto& entry : palette) {
+                const std::uint32_t len = static_cast<std::uint32_t>(entry.size());
+                bofs.write(reinterpret_cast<const char*>(&len), sizeof(len));
+                if (len > 0) bofs.write(entry.data(), static_cast<std::streamsize>(len));
+            }
+            write_rle_u64(mask.layer_bits());
+            write_rle_u64(mask.instance_bits());
+        }
+    } else {
+        std::filesystem::remove(bits_path, ec);
+    }
     return true;
 }
 
@@ -298,6 +346,57 @@ bool load_class_mask_png(observe::core::SemanticBitmapMask& mask,
                               static_cast<std::streamsize>(imap.size() * sizeof(std::uint16_t)));
                     if (iifs) {
                         mask.load_instance_buffer(w, h, imap.data(), palette);
+                    }
+                }
+            }
+        }
+
+        // Load companion 64-bit RLE Bit-Tensor (.obits) if present (restores all orthogonal layers + multi-instances!)
+        std::filesystem::path bits_path = input_path;
+        bits_path.replace_extension(".obits");
+        std::ifstream bifs(bits_path, std::ios::binary);
+        if (bifs.is_open()) {
+            std::uint32_t magic = 0;
+            std::int32_t bw = 0, bh = 0;
+            std::uint32_t pal_count = 0;
+            bifs.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+            bifs.read(reinterpret_cast<char*>(&bw), sizeof(bw));
+            bifs.read(reinterpret_cast<char*>(&bh), sizeof(bh));
+            bifs.read(reinterpret_cast<char*>(&pal_count), sizeof(pal_count));
+            if (bifs && magic == 0x3154424Fu && bw == w && bh == h && pal_count >= 1 && pal_count <= 65535u) {
+                std::vector<std::string> palette;
+                palette.reserve(pal_count);
+                bool pal_ok = true;
+                for (std::uint32_t i = 0; i < pal_count; ++i) {
+                    std::uint32_t len = 0;
+                    bifs.read(reinterpret_cast<char*>(&len), sizeof(len));
+                    if (!bifs || len > 1024u) { pal_ok = false; break; }
+                    std::string s(len, '\0');
+                    if (len > 0) bifs.read(s.data(), static_cast<std::streamsize>(len));
+                    if (!bifs) { pal_ok = false; break; }
+                    palette.push_back(std::move(s));
+                }
+                const std::size_t npix = static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh);
+                auto read_rle_u64 = [&](std::vector<std::uint64_t>& out_vec) -> bool {
+                    std::uint32_t num_runs = 0;
+                    bifs.read(reinterpret_cast<char*>(&num_runs), sizeof(num_runs));
+                    if (!bifs || num_runs > npix) return false;
+                    out_vec.clear();
+                    out_vec.reserve(npix);
+                    for (std::uint32_t r = 0; r < num_runs; ++r) {
+                        std::uint32_t cnt = 0;
+                        std::uint64_t val = 0;
+                        bifs.read(reinterpret_cast<char*>(&cnt), sizeof(cnt));
+                        bifs.read(reinterpret_cast<char*>(&val), sizeof(val));
+                        if (!bifs || out_vec.size() + cnt > npix) return false;
+                        out_vec.insert(out_vec.end(), cnt, val);
+                    }
+                    return out_vec.size() == npix;
+                };
+                if (pal_ok) {
+                    std::vector<std::uint64_t> lbits, ibits;
+                    if (read_rle_u64(lbits) && read_rle_u64(ibits)) {
+                        mask.load_bit_tensor(bw, bh, lbits.data(), ibits.data(), palette);
                     }
                 }
             }

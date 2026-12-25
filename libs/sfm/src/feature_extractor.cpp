@@ -322,11 +322,14 @@ void query_photo_semantics_at_uv(const Project& project,
                                  float u,
                                  float v,
                                  SemanticClass& out_cls,
+                                 LayerBits& out_bits,
                                  std::string& out_inst) {
     out_cls = project.effective_default_class(group_id);
+    out_bits = 0;
     out_inst.clear();
 
     if (!photo.bitmap_mask.empty()) {
+        out_bits = photo.bitmap_mask.layer_bits_at_uv(u, v);
         if (const auto cls_opt = photo.bitmap_mask.class_at_uv(u, v)) {
             out_cls = *cls_opt;
         }
@@ -337,7 +340,12 @@ void query_photo_semantics_at_uv(const Project& project,
     for (const auto& reg : photo.regions) {
         if (point_in_polygon_uv(reg.polygon_uv, u, v)) {
             out_cls = reg.semantic_class;
-            out_inst = reg.instance_id;
+            if (is_modifier_class(reg.semantic_class)) {
+                out_bits |= semantic_class_bit(reg.semantic_class);
+            } else {
+                out_bits = (out_bits & ~kBaseClassBitMask) | semantic_class_bit(reg.semantic_class);
+            }
+            if (!reg.instance_id.empty()) out_inst = reg.instance_id;
         }
     }
 }
@@ -707,11 +715,12 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
                 const float v = (e.y * oct_scale + 0.5f) / static_cast<float>(base_h);
                 if (u <= 0.0f || u >= 1.0f || v <= 0.0f || v >= 1.0f) continue;
 
-                // Rule R-05: Query semantic mask & discard excluded classes right at extraction!
+                // Rule R-05: Query multi-layer bit-tensor & compose orthogonal policies (e.g. Ground|Reflective) right at extraction!
                 SemanticClass cls = SemanticClass::Static;
+                LayerBits lbits = 0;
                 std::string inst_id;
-                query_photo_semantics_at_uv(project, photo, group_id, u, v, cls, inst_id);
-                const auto pol = project.effective_policy(group_id, cls);
+                query_photo_semantics_at_uv(project, photo, group_id, u, v, cls, lbits, inst_id);
+                const auto pol = project.effective_policy_for_bits(group_id, lbits);
                 if (pol.sfm_intra_group == SfmUsage::Exclude) {
                     continue;
                 }

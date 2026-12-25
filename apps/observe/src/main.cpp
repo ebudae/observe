@@ -2212,7 +2212,14 @@ int main(int argc, char* argv[]) {
                     push_project_undo(state, "Auto-Segmentación IA Grupo");
                     for (const auto& upd : ai_res->updates) {
                         if (Photo* ph = state.project.find_photo(upd.photo_id)) {
-                            ph->bitmap_mask.load_class_buffer(upd.width, upd.height, upd.class_map.data());
+                            if (!upd.layer_bits.empty()) {
+                                ph->bitmap_mask.load_bit_tensor(
+                                    upd.width, upd.height, upd.layer_bits.data(),
+                                    upd.instance_bits.empty() ? nullptr : upd.instance_bits.data(),
+                                    upd.instance_palette);
+                            } else {
+                                ph->bitmap_mask.load_class_buffer(upd.width, upd.height, upd.class_map.data());
+                            }
                             ph->class_mask_file_path = upd.saved_mask_rel_path;
                             ph->mask_dirty = false;
                             if (ph->mask_review_state == MaskReviewState::Untouched) {

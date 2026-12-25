@@ -747,6 +747,103 @@ void test_qa_regressions_exif_json_unicode_and_default_class() {
     }
 }
 
+void test_orthogonal_bit_tensor_and_policy_composition() {
+    Project proj;
+    Group grp;
+    grp.id = "grp-bits";
+    grp.name = "BitTensor Group";
+    proj.groups.push_back(grp);
+
+    SemanticBitmapMask mask(32, 32);
+
+    // 1. Orthogonal Base + Modifier stacking (Ground | Reflective, e.g. shiny marble floor!)
+    mask.push_undo_snapshot();
+    mask.paint_rect(0, 0, 15, 15, encode_semantic_label(SemanticClass::Ground), 0, false, MaskPaintMode::AutoOrthogonal);
+    mask.paint_rect(4, 4, 12, 12, encode_semantic_label(SemanticClass::Reflective), 0, false, MaskPaintMode::AutoOrthogonal);
+    const LayerBits floor_refl = mask.layer_bits_at(8, 8);
+    CHECK((floor_refl & kBitGround) != 0);
+    CHECK((floor_refl & kBitReflective) != 0);
+    CHECK((floor_refl & kBitManual) != 0);
+    CHECK(mask.has_extended_bit_tensor_data());
+
+    // Lattice policy composition for Ground | Reflective:
+    //   - Excluded from raw SfM (no false mirror depth), INCLUDED in mesh as GroundPlane, reflection-compensated texture!
+    const SemanticClassPolicy pol_gr = proj.effective_policy_for_bits("grp-bits", floor_refl);
+    CHECK(pol_gr.sfm_intra_group == SfmUsage::Exclude);
+    CHECK(pol_gr.include_in_mesh == true);
+    CHECK(pol_gr.include_in_texture == true);
+    CHECK(pol_gr.compensate_reflections == true);
+    CHECK(pol_gr.environment_role == EnvironmentRole::GroundPlane);
+
+    // 2. Intermittent | Reflective (shiny parked car hood): excluded from mesh/texture AND excluded from SfM on reflection!
+    const SemanticClassPolicy pol_car_refl = proj.effective_policy_for_bits("grp-bits", kBitIntermittent | kBitReflective);
+    CHECK(pol_car_refl.sfm_intra_group == SfmUsage::Exclude);
+    CHECK(pol_car_refl.sfm_inter_group == SfmUsage::Exclude);
+    CHECK(pol_car_refl.include_in_mesh == false);
+    CHECK(pol_car_refl.include_in_texture == false);
+    CHECK(pol_car_refl.compensate_reflections == true);
+
+    // 3. Static | Repetitive | Identified: PriorGated SfM, included in mesh & texture, isolatable by #InstanceId!
+    const SemanticClassPolicy pol_fac = proj.effective_policy_for_bits("grp-bits", kBitStatic | kBitRepetitive | kBitIdentified);
+    CHECK(pol_fac.sfm_intra_group == SfmUsage::PriorGated);
+    CHECK(pol_fac.requires_prior_gating == true);
+    CHECK(pol_fac.include_in_mesh == true);
+    CHECK(pol_fac.isolate_submesh_by_id == true);
+
+    // 4. RemoveLayerBit (AND NOT): removing Reflective leaves Ground 100% intact underneath!
+    mask.paint_rect(4, 4, 12, 12, encode_semantic_label(SemanticClass::Reflective), 0, false, MaskPaintMode::RemoveLayerBit);
+    const LayerBits after_rm = mask.layer_bits_at(8, 8);
+    CHECK((after_rm & kBitGround) != 0);
+    CHECK((after_rm & kBitReflective) == 0);
+
+    // 5. Multi-Instance simultaneous membership (#mesa AND #teclado on the same pixel!)
+    const std::uint16_t idx_mesa = mask.intern_instance_id("mesa");
+    const std::uint16_t idx_tecl = mask.intern_instance_id("teclado");
+    mask.paint_rect(16, 16, 28, 28, encode_semantic_label(SemanticClass::Static), idx_mesa, false, MaskPaintMode::AutoOrthogonal);
+    mask.paint_rect(20, 20, 25, 25, encode_semantic_label(SemanticClass::Identified), idx_tecl, false, MaskPaintMode::AutoOrthogonal);
+    CHECK(mask.has_instance_at(22, 22, "mesa"));
+    CHECK(mask.has_instance_at(22, 22, "teclado"));
+    CHECK(mask.instance_ids_at(22, 22).size() == 2);
+    CHECK((mask.layer_bits_at(22, 22) & kBitStatic) != 0);
+    CHECK((mask.layer_bits_at(22, 22) & kBitIdentified) != 0);
+
+    // 6. Rule R-03 AI Provenance protection + 1-click clear_ai_only()!
+    std::vector<std::uint8_t> ai_sug(32u * 32u, encode_semantic_label(SemanticClass::Tree));
+    const std::size_t ai_painted = mask.apply_ai_class_suggestions(ai_sug.data(), ai_sug.size());
+    CHECK(ai_painted > 0);
+    // Manual Ground pixel at (8,8) must NOT be touched by AI
+    CHECK((mask.layer_bits_at(8, 8) & kBitGround) != 0);
+    CHECK((mask.layer_bits_at(8, 8) & kBitTree) == 0);
+    // Previously unassigned corner (30,0) received AI Tree + kBitAiPredicted
+    CHECK((mask.layer_bits_at(30, 0) & kBitTree) != 0);
+    CHECK((mask.layer_bits_at(30, 0) & kBitAiPredicted) != 0);
+    CHECK((mask.layer_bits_at(30, 0) & kBitManual) == 0);
+
+    // clear_ai_only() wipes (30,0) while preserving Manual pixels (8,8) and (22,22)
+    const std::size_t ai_cleared = mask.clear_ai_only();
+    CHECK(ai_cleared == ai_painted);
+    CHECK(mask.layer_bits_at(30, 0) == 0);
+    CHECK((mask.layer_bits_at(8, 8) & kBitGround) != 0);
+    CHECK(mask.has_instance_at(22, 22, "mesa"));
+    CHECK(mask.has_instance_at(22, 22, "teclado"));
+
+    // 7. Full bit-tensor reload round-trip preserves stacked bits + multi-instances
+    SemanticBitmapMask reloaded;
+    CHECK(reloaded.load_bit_tensor(mask.width(), mask.height(),
+                                   mask.layer_bits().data(), mask.instance_bits().data(),
+                                   mask.instance_palette()));
+    CHECK(reloaded.has_instance_at(22, 22, "mesa"));
+    CHECK(reloaded.has_instance_at(22, 22, "teclado"));
+    CHECK((reloaded.layer_bits_at(22, 22) & (kBitStatic | kBitIdentified)) == (kBitStatic | kBitIdentified));
+
+    // 8. Axis-4 direct pipeline overrides work on top of Static
+    const SemanticClassPolicy pol_ovr = proj.effective_policy_for_bits(
+        "grp-bits", kBitStatic | kBitForceExcludeSfM | kBitForceExcludeMVS | kBitForceExcludeTexture);
+    CHECK(pol_ovr.sfm_intra_group == SfmUsage::Exclude);
+    CHECK(pol_ovr.include_in_mesh == false);
+    CHECK(pol_ovr.include_in_texture == false);
+}
+
 } // namespace
 
 int main() {
@@ -762,6 +859,7 @@ int main() {
     test_structural_constraints_and_exif();
     test_proxy_guide_objects_and_roundtrip();
     test_qa_regressions_exif_json_unicode_and_default_class();
+    test_orthogonal_bit_tensor_and_policy_composition();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All Observe core tests passed!\n";

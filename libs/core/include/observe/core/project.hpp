@@ -196,6 +196,8 @@ struct Project {
     bool remove_control_point_observation(std::string_view cp_id, std::string_view photo_id);
 
     [[nodiscard]] SemanticClassPolicy effective_policy(std::string_view group_id, SemanticClass cls) const;
+    // Composes orthogonal active bit-planes (Base + Modifiers + Overrides) via exact lattice rules (O(1)).
+    [[nodiscard]] SemanticClassPolicy effective_policy_for_bits(std::string_view group_id, LayerBits bits) const;
     [[nodiscard]] SemanticClass effective_default_class(std::string_view group_id) const noexcept;
 
     // Non-destructive group merge operations (Rule R-04)

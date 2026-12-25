@@ -33,6 +33,7 @@ struct PhotoLayerEditorState {
 
     BitmapPaintTool tool = BitmapPaintTool::Brush;
     observe::core::SemanticClass active_class = observe::core::SemanticClass::Static;
+    observe::core::MaskPaintMode paint_mode = observe::core::MaskPaintMode::AutoOrthogonal;
     char active_instance_id[64] = "";
     float brush_radius_px = 18.0f;
     float smart_tolerance = 24.0f; // Color/edge tolerance for Sobel fallback SmartBrush

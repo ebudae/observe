@@ -492,6 +492,9 @@ bool SfmJobRunner::start_ai_segment_group(observe::core::Project project_snapsho
                         upd.width = mw;
                         upd.height = mh;
                         upd.class_map = ph->bitmap_mask.class_map();
+                        upd.layer_bits = ph->bitmap_mask.layer_bits();
+                        upd.instance_bits = ph->bitmap_mask.instance_bits();
+                        upd.instance_palette = ph->bitmap_mask.instance_palette();
                         upd.saved_mask_rel_path = rel_path;
                         bres.updates.push_back(std::move(upd));
                     }

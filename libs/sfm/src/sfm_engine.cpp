@@ -1419,12 +1419,17 @@ std::optional<glm::dvec2> compute_instance_uv_centroid_in_photo(const Photo& pho
             const int mw = photo.bitmap_mask.width();
             const int mh = photo.bitmap_mask.height();
             const auto& imap = photo.bitmap_mask.instance_map();
+            const auto& ibits = photo.bitmap_mask.instance_bits();
+            const std::uint64_t target_bit = (target_idx <= 64u) ? (std::uint64_t{1} << (target_idx - 1u)) : 0ULL;
             double sx = 0.0, sy = 0.0;
             std::size_t cnt = 0;
             for (int y = 0; y < mh; ++y) {
                 const std::size_t row = static_cast<std::size_t>(y) * mw;
                 for (int x = 0; x < mw; ++x) {
-                    if (imap[row + static_cast<std::size_t>(x)] == target_idx) {
+                    const std::size_t pidx = row + static_cast<std::size_t>(x);
+                    const bool match = (target_bit != 0ULL && (ibits[pidx] & target_bit) != 0ULL) ||
+                                       (imap[pidx] == target_idx);
+                    if (match) {
                         sx += static_cast<double>(x) + 0.5;
                         sy += static_cast<double>(y) + 0.5;
                         ++cnt;

@@ -2010,7 +2010,7 @@ MeshReconstructResult MeshReconstructor::extract_instance_submesh(
             ++vis;
 
             bool inside = false;
-            if (ic.has_bitmap_inst && ic.ph->bitmap_mask.instance_id_at_uv(u, v) == instance_id) {
+            if (ic.has_bitmap_inst && ic.ph->bitmap_mask.has_instance_at_uv(u, v, instance_id)) {
                 inside = true;
             }
             if (!inside) {

@@ -296,6 +296,85 @@ SemanticClassPolicy Project::effective_policy(std::string_view group_id, Semanti
     return policy_matrix.policy_for(cls);
 }
 
+SemanticClassPolicy Project::effective_policy_for_bits(std::string_view group_id, LayerBits bits) const {
+    const LayerBits sem = bits & kAllSemanticClassBitMask;
+    SemanticClassPolicy out{};
+    if (sem == 0) {
+        out = effective_policy(group_id, effective_default_class(group_id));
+    } else {
+        auto min_usage = [](SfmUsage a, SfmUsage b) noexcept -> SfmUsage {
+            return (static_cast<int>(a) <= static_cast<int>(b)) ? a : b;
+        };
+
+        bool first = true;
+        bool has_identified = false;
+        double identified_w = 1.5;
+        bool has_non_identified = false;
+        double min_non_id_w = 1e9;
+
+        for (std::size_t c = 0; c < kSemanticClassCount; ++c) {
+            if ((sem & (LayerBits{1} << c)) == 0) continue;
+            const auto cls = static_cast<SemanticClass>(c);
+            const SemanticClassPolicy p = effective_policy(group_id, cls);
+            if (cls == SemanticClass::Identified) {
+                has_identified = true;
+                identified_w = p.sfm_weight;
+            } else {
+                has_non_identified = true;
+                min_non_id_w = std::min(min_non_id_w, p.sfm_weight);
+            }
+
+            if (first) {
+                out = p;
+                first = false;
+            } else {
+                out.sfm_intra_group = min_usage(out.sfm_intra_group, p.sfm_intra_group);
+                out.sfm_inter_group = min_usage(out.sfm_inter_group, p.sfm_inter_group);
+                out.include_in_mesh = out.include_in_mesh && p.include_in_mesh;
+                out.include_in_texture = out.include_in_texture && p.include_in_texture;
+                out.separate_mesh_layer = out.separate_mesh_layer || p.separate_mesh_layer;
+                out.requires_prior_gating = out.requires_prior_gating || p.requires_prior_gating;
+                out.supports_instance_id = out.supports_instance_id || p.supports_instance_id;
+                out.isolate_submesh_by_id = out.isolate_submesh_by_id || p.isolate_submesh_by_id;
+                out.compensate_reflections = out.compensate_reflections || p.compensate_reflections;
+                if (p.environment_role == EnvironmentRole::SkyBackdrop) {
+                    out.environment_role = EnvironmentRole::SkyBackdrop;
+                } else if (p.environment_role == EnvironmentRole::GroundPlane &&
+                           out.environment_role == EnvironmentRole::None) {
+                    out.environment_role = EnvironmentRole::GroundPlane;
+                }
+            }
+        }
+
+        if (out.sfm_intra_group == SfmUsage::Exclude) {
+            out.sfm_weight = 0.0;
+        } else if (has_identified) {
+            out.sfm_weight = has_non_identified
+                ? ((min_non_id_w >= 1.0) ? std::max(min_non_id_w, identified_w) : min_non_id_w)
+                : identified_w;
+        } else if (has_non_identified) {
+            out.sfm_weight = min_non_id_w;
+        }
+    }
+
+    // Apply Axis-4 per-pixel pipeline override flags
+    if ((bits & kBitForceExcludeSfM) != 0) {
+        out.sfm_intra_group = SfmUsage::Exclude;
+        out.sfm_inter_group = SfmUsage::Exclude;
+        out.sfm_weight = 0.0;
+    }
+    if ((bits & kBitForceExcludeMVS) != 0) {
+        out.include_in_mesh = false;
+    }
+    if ((bits & kBitForceExcludeTexture) != 0) {
+        out.include_in_texture = false;
+    }
+    if ((bits & kBitAnchorHighWeight) != 0 && out.sfm_intra_group != SfmUsage::Exclude) {
+        out.sfm_weight = std::max(out.sfm_weight, 1.5);
+    }
+    return out;
+}
+
 SemanticClass Project::effective_default_class(std::string_view group_id) const noexcept {
     if (const Group* g = find_group(group_id)) {
         if (g->default_unassigned_class_override.has_value()) {

@@ -41,6 +41,9 @@ struct AiBatchPhotoMaskUpdate {
     int width = 0;
     int height = 0;
     std::vector<std::uint8_t> class_map;
+    std::vector<observe::core::LayerBits> layer_bits;
+    std::vector<std::uint64_t> instance_bits;
+    std::vector<std::string> instance_palette;
     std::string saved_mask_rel_path;
 };
 
