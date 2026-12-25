@@ -13,6 +13,7 @@ public:
     void end_viewport() override;
 
     void set_camera(const glm::mat4& view, const glm::mat4& proj) override;
+    void set_viewport_exposure(float exposure) override;
 
     void draw_grid(float half_extent, float step, const glm::vec3& color) override;
     void draw_axes(const glm::mat4& world_transform, float axis_length) override;
@@ -52,6 +53,9 @@ public:
                              const glm::vec3& color) override;
 
     void end_frame() override;
+
+private:
+    float exposure_ = 1.0f;
 };
 
 } // namespace observe::render

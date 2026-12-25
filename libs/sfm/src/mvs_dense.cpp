@@ -1448,6 +1448,8 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             float inv_z = 0.0f;
             float z = 0.0f;
             float w = 1.0f;
+            float x = 0.0f;
+            float y = 0.0f;
         };
         std::vector<DepthAnchor> anchors;
         std::vector<float> rel_errs;
@@ -1503,7 +1505,9 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                 if (!ref.valid_mask[uidx] || sd < ref.d_min || sd > ref.d_max) continue;
                 const float pv = ai_disp[uidx];
                 if (!std::isfinite(pv)) continue;
-                anchors.push_back({pv, 1.0f / sd, sd, 2.0f});
+                const float ax = static_cast<float>(pidx % ref.w);
+                const float ay = static_cast<float>(pidx / ref.w);
+                anchors.push_back({pv, 1.0f / sd, sd, 2.0f, ax, ay});
             }
             const int a_step = std::max(2, std::min(ref.w, ref.h) / 56);
             for (int y = border; y < ref.h - border; y += a_step) {
@@ -1516,7 +1520,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                     if (z < ref.d_min || z > ref.d_max) continue;
                     const float pv = ai_disp[idx];
                     if (!std::isfinite(pv)) continue;
-                    anchors.push_back({pv, 1.0f / z, z, ref.score[idx]});
+                    anchors.push_back({pv, 1.0f / z, z, ref.score[idx], static_cast<float>(x), static_cast<float>(y)});
                 }
             }
 
@@ -1665,20 +1669,89 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                             const bool nontrivial_slope = (a_fit >= 0.03 * static_cast<double>(invz_mean_all));
 
                             if (med_rel <= 0.14f && r2 >= 0.42 && nontrivial_slope && (beats_const || r2 >= 0.55)) {
+                                // Smooth 8x8 Laplacian-regularized local residual field in 1/Z space:
+                                // Eliminates low-frequency monocular spatial warp so large holes (monitors, tabletops, walls)
+                                // snap seamlessly to surrounding MVS/SfM anchors and agree tightly across views!
+                                constexpr int kG = 8;
+                                std::array<double, kG * kG> g_rsum{};
+                                std::array<double, kG * kG> g_wsum{};
+                                std::array<double, kG * kG> g_res{};
+                                const double max_local_r = 0.22 * static_cast<double>(invz_mean_all);
+                                const double sx_g = static_cast<double>(kG - 1) / static_cast<double>(std::max(1, ref.w - 1));
+                                const double sy_g = static_cast<double>(kG - 1) / static_cast<double>(std::max(1, ref.h - 1));
+
+                                for (const auto& anc : anchors) {
+                                    const double pn = static_cast<double>((anc.p - p_mean) * inv_p_std);
+                                    const double pred = a_fit * pn + b_fit;
+                                    if (pred <= 1e-5) continue;
+                                    const double rel = std::abs((1.0 / pred) - static_cast<double>(anc.z)) / static_cast<double>(anc.z);
+                                    if (rel > 0.16) continue;
+                                    const double r = std::clamp(static_cast<double>(anc.inv_z) - pred, -max_local_r, max_local_r);
+                                    const double gx = std::clamp(static_cast<double>(anc.x) * sx_g, 0.0, static_cast<double>(kG - 1));
+                                    const double gy = std::clamp(static_cast<double>(anc.y) * sy_g, 0.0, static_cast<double>(kG - 1));
+                                    const int x0 = std::min(kG - 2, static_cast<int>(gx));
+                                    const int y0 = std::min(kG - 2, static_cast<int>(gy));
+                                    const double fx = gx - static_cast<double>(x0);
+                                    const double fy = gy - static_cast<double>(y0);
+                                    const double wb[4] = {(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy};
+                                    const int idx4[4] = {y0 * kG + x0, y0 * kG + x0 + 1, (y0 + 1) * kG + x0, (y0 + 1) * kG + x0 + 1};
+                                    for (int c = 0; c < 4; ++c) {
+                                        const double wc = static_cast<double>(anc.w) * wb[c];
+                                        g_rsum[static_cast<std::size_t>(idx4[c])] += wc * r;
+                                        g_wsum[static_cast<std::size_t>(idx4[c])] += wc;
+                                    }
+                                }
+
+                                // 20 Gauss-Seidel passes solve the strongly regularized 8x8 smooth residual field (~5 us)
+                                constexpr double kLamSmooth = 3.5;
+                                constexpr double kLamZero = 1.2;
+                                for (int gs = 0; gs < 20; ++gs) {
+                                    for (int gy = 0; gy < kG; ++gy) {
+                                        for (int gx = 0; gx < kG; ++gx) {
+                                            const std::size_t gi = static_cast<std::size_t>(gy * kG + gx);
+                                            double nb_sum = 0.0;
+                                            int nb_cnt = 0;
+                                            if (gx > 0)      { nb_sum += g_res[gi - 1]; ++nb_cnt; }
+                                            if (gx + 1 < kG) { nb_sum += g_res[gi + 1]; ++nb_cnt; }
+                                            if (gy > 0)      { nb_sum += g_res[gi - kG]; ++nb_cnt; }
+                                            if (gy + 1 < kG) { nb_sum += g_res[gi + kG]; ++nb_cnt; }
+                                            const double num = g_rsum[gi] + kLamSmooth * nb_sum;
+                                            const double den = g_wsum[gi] + kLamZero + kLamSmooth * static_cast<double>(nb_cnt);
+                                            g_res[gi] = std::clamp(num / std::max(den, 1e-6), -max_local_r, max_local_r);
+                                        }
+                                    }
+                                }
+
                                 // Calibrated metric depth map for hole-filling (guarded against extrapolation!)
                                 const float p_span = std::max(p_std, p_inl_max - p_inl_min);
                                 const float p_lo = p_inl_min - 0.35f * p_span;
                                 const float p_hi = p_inl_max + 0.35f * p_span;
 
                                 ai_z.assign(npix, 0.0f);
-                                for (std::size_t i = 0; i < npix; ++i) {
-                                    const float pv = ai_disp[i];
-                                    if (!std::isfinite(pv) || pv < p_lo || pv > p_hi) continue;
-                                    const double pred_invz = a_fit * static_cast<double>((pv - p_mean) * inv_p_std) + b_fit;
-                                    if (pred_invz <= 1e-5) continue;
-                                    const float z = static_cast<float>(1.0 / pred_invz);
-                                    if (z >= ref.d_min && z <= ref.d_max) {
-                                        ai_z[i] = z;
+                                for (int y = 0; y < ref.h; ++y) {
+                                    const double gy = std::clamp(static_cast<double>(y) * sy_g, 0.0, static_cast<double>(kG - 1));
+                                    const int y0 = std::min(kG - 2, static_cast<int>(gy));
+                                    const double fy = gy - static_cast<double>(y0);
+                                    const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.w);
+                                    for (int x = 0; x < ref.w; ++x) {
+                                        const std::size_t i = row + static_cast<std::size_t>(x);
+                                        const float pv = ai_disp[i];
+                                        if (!std::isfinite(pv) || pv < p_lo || pv > p_hi) continue;
+                                        const double gx = std::clamp(static_cast<double>(x) * sx_g, 0.0, static_cast<double>(kG - 1));
+                                        const int x0 = std::min(kG - 2, static_cast<int>(gx));
+                                        const double fx = gx - static_cast<double>(x0);
+                                        const double r00 = g_res[static_cast<std::size_t>(y0 * kG + x0)];
+                                        const double r10 = g_res[static_cast<std::size_t>(y0 * kG + x0 + 1)];
+                                        const double r01 = g_res[static_cast<std::size_t>((y0 + 1) * kG + x0)];
+                                        const double r11 = g_res[static_cast<std::size_t>((y0 + 1) * kG + x0 + 1)];
+                                        const double local_r = (r00 * (1.0 - fx) + r10 * fx) * (1.0 - fy) +
+                                                               (r01 * (1.0 - fx) + r11 * fx) * fy;
+                                        const double pred_invz = a_fit * static_cast<double>((pv - p_mean) * inv_p_std) + b_fit + local_r;
+                                        if (pred_invz <= 1e-5) continue;
+                                        const float z = static_cast<float>(1.0 / pred_invz);
+                                        if (z >= ref.d_min && z <= ref.d_max) {
+                                            ai_z[i] = z;
+                                        }
                                     }
                                 }
 

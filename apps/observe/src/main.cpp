@@ -175,6 +175,7 @@ struct AppState {
     bool show_grid = true;
     bool model_only_filter = false;
     bool hide_excluded_in_3d = true;
+    float viewport_exposure = 1.0f; // Real-time 3D preview exposure boost (0.5x..3.2x for low-light scans)
 
     // Mesh, MVS & UV Texture quality controls (Inspector -> Modelos)
     int mvs_quality_preset = 1; // 0 = Rápido (400px/140k), 1 = Alto (540px/240k), 2 = Ultra (720px/350k)
@@ -3611,6 +3612,15 @@ int main(int argc, char* argv[]) {
                     ImGui::Checkbox("Textura fotográfica UV", &state.show_mesh_texture);
                     ImGui::Checkbox("Alambre (wireframe)", &state.show_models_wireframe);
                     ImGui::Checkbox("Solo Modelo (ocultar fondo)", &state.model_only_filter);
+                    ImGui::SetNextItemWidth(135.0f);
+                    ImGui::SliderFloat("Brillo 3D", &state.viewport_exposure, 0.5f, 3.2f, "%.2fx");
+                    if (std::abs(state.viewport_exposure - 1.0f) > 0.02f) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("1x")) state.viewport_exposure = 1.0f;
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Sube el brillo solo en el visor 3D (ideal para escaneos nocturnos o interiores oscuros).\nNo altera los archivos exportados.");
+                    }
                     ImGui::EndPopup();
                 }
 
@@ -5524,6 +5534,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 if (state.show_point_cloud) {
+                    renderer.set_viewport_exposure(state.viewport_exposure);
                     std::vector<RenderPoint> gpu_points;
                     gpu_points.reserve(scene.environment_points.size());
                     for (const auto& pt : scene.environment_points) {
@@ -5536,6 +5547,7 @@ int main(int argc, char* argv[]) {
                     }
                     const float pt_sz = (gpu_points.size() > 15000) ? 2.8f : 4.5f;
                     renderer.draw_point_cloud(gpu_points, pt_sz);
+                    renderer.set_viewport_exposure(1.0f);
                 }
 
                 // Draw distinct colored bounding boxes for SfM islands + 3D Gizmo on selected island
@@ -5597,6 +5609,7 @@ int main(int argc, char* argv[]) {
                                          m.asset.preview.uvs.size() == m.asset.preview.vertices.size() &&
                                          !m.asset.preview.texture_path.empty());
                     if (state.show_models_solid) {
+                        renderer.set_viewport_exposure(state.viewport_exposure);
                         const LoadedTexture* mesh_tex = (state.show_mesh_texture && has_uv)
                             ? state.tex_cache.get_mesh_texture(m.asset.preview.texture_path, proj_root_3d)
                             : nullptr;
@@ -5610,6 +5623,7 @@ int main(int argc, char* argv[]) {
                         } else {
                             renderer.draw_mesh_shaded(m.asset.preview.vertices, m.asset.preview.indices, world_m, base_col, 0.32f);
                         }
+                        renderer.set_viewport_exposure(1.0f);
                     }
                     if (state.show_models_wireframe) {
                         renderer.draw_mesh_wireframe(m.asset.preview.vertices, m.asset.preview.indices, world_m, base_col);

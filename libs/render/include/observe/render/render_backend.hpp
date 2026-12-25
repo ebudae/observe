@@ -38,6 +38,7 @@ public:
     virtual void end_viewport() = 0;
 
     virtual void set_camera(const glm::mat4& view, const glm::mat4& proj) = 0;
+    virtual void set_viewport_exposure(float exposure) { (void)exposure; }
 
     virtual void draw_grid(float half_extent, float step, const glm::vec3& color) = 0;
     virtual void draw_axes(const glm::mat4& world_transform, float axis_length) = 0;

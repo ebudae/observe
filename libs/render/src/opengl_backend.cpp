@@ -228,6 +228,30 @@ void OpenGLRenderBackend::draw_scale_gizmo(const glm::vec3& origin,
     glEnable(GL_DEPTH_TEST);
 }
 
+// OpenGL 1.3 texture-env combine constants (not always defined in Windows SDK GL/gl.h)
+#ifndef GL_COMBINE
+#define GL_COMBINE 0x8570
+#endif
+#ifndef GL_COMBINE_RGB
+#define GL_COMBINE_RGB 0x8571
+#endif
+#ifndef GL_RGB_SCALE
+#define GL_RGB_SCALE 0x8573
+#endif
+#ifndef GL_SOURCE0_RGB
+#define GL_SOURCE0_RGB 0x8580
+#endif
+#ifndef GL_SOURCE1_RGB
+#define GL_SOURCE1_RGB 0x8581
+#endif
+#ifndef GL_PRIMARY_COLOR
+#define GL_PRIMARY_COLOR 0x8577
+#endif
+
+void OpenGLRenderBackend::set_viewport_exposure(float exposure) {
+    exposure_ = std::clamp(exposure, 0.35f, 3.8f);
+}
+
 void OpenGLRenderBackend::draw_point_cloud(const std::vector<RenderPoint>& points, float point_size) {
     if (points.empty()) return;
 
@@ -235,9 +259,20 @@ void OpenGLRenderBackend::draw_point_cloud(const std::vector<RenderPoint>& point
     glEnableClientState(GL_VERTEX_ARRAY);
     glEnableClientState(GL_COLOR_ARRAY);
 
-    glVertexPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderPoint)), &points[0].position);
-    glColorPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderPoint)), &points[0].color);
-    glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(points.size()));
+    if (std::abs(exposure_ - 1.0f) > 0.01f) {
+        std::vector<RenderPoint> boosted;
+        boosted.reserve(points.size());
+        for (const auto& p : points) {
+            boosted.push_back({p.position, glm::clamp(p.color * exposure_, glm::vec3(0.0f), glm::vec3(1.0f))});
+        }
+        glVertexPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderPoint)), &boosted[0].position);
+        glColorPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderPoint)), &boosted[0].color);
+        glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(boosted.size()));
+    } else {
+        glVertexPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderPoint)), &points[0].position);
+        glColorPointer(3, GL_FLOAT, static_cast<GLsizei>(sizeof(RenderPoint)), &points[0].color);
+        glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(points.size()));
+    }
 
     glDisableClientState(GL_COLOR_ARRAY);
     glDisableClientState(GL_VERTEX_ARRAY);
@@ -408,7 +443,7 @@ void OpenGLRenderBackend::draw_mesh_colored(const std::vector<glm::vec3>& vertic
         const float key = std::max(0.0f, kd) + 0.18f * std::max(0.0f, -kd);
         const float fill = std::max(0.0f, fd) + 0.12f * std::max(0.0f, -fd);
         const float hemi = 0.5f + 0.5f * wn.y;
-        const float shade = std::clamp(0.46f + 0.42f * key + 0.14f * fill + 0.12f * hemi, 0.42f, 1.08f);
+        const float shade = std::clamp(0.46f + 0.42f * key + 0.14f * fill + 0.12f * hemi, 0.42f, 1.08f) * exposure_;
         const glm::vec3 c = glm::clamp(colors[i] * shade, glm::vec3(0.0f), glm::vec3(1.0f));
         shaded_rgba[i] = glm::vec4(c, alpha);
     }
@@ -482,7 +517,10 @@ void OpenGLRenderBackend::draw_mesh_textured(const std::vector<glm::vec3>& verti
         n_ptr = &smooth_n;
     }
 
-    // Gentle studio lighting modulation so photographic albedo detail stays true and crisp
+    // Gentle studio lighting modulation + hardware GL_RGB_SCALE exposure boost (up to 4x for low-light scans)
+    const bool use_hw_scale = (exposure_ > 1.01f);
+    const float hw_scale = use_hw_scale ? 4.0f : 1.0f;
+    const float exp_factor = exposure_ / hw_scale;
     std::vector<glm::vec4> light_rgba(nv);
     for (std::size_t i = 0; i < nv; ++i) {
         glm::vec3 wn = normal_mat * (*n_ptr)[i];
@@ -493,7 +531,9 @@ void OpenGLRenderBackend::draw_mesh_textured(const std::vector<glm::vec3>& verti
         const float key = std::max(0.0f, kd) + 0.25f * std::max(0.0f, -kd);
         const float fill = std::max(0.0f, fd) + 0.18f * std::max(0.0f, -fd);
         const float hemi = 0.5f + 0.5f * wn.y;
-        const float shade = std::clamp(0.70f + 0.24f * key + 0.08f * fill + 0.06f * hemi, 0.66f, 1.05f);
+        const float shade = std::clamp(
+            std::clamp(0.70f + 0.24f * key + 0.08f * fill + 0.06f * hemi, 0.66f, 1.05f) * exp_factor,
+            0.0f, 1.0f);
         light_rgba[i] = glm::vec4(shade, shade, shade, alpha);
     }
 
@@ -506,7 +546,15 @@ void OpenGLRenderBackend::draw_mesh_textured(const std::vector<glm::vec3>& verti
     glPolygonOffset(1.0f, 1.0f);
     glEnable(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture_id));
-    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    if (use_hw_scale) {
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PRIMARY_COLOR);
+        glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, hw_scale);
+    } else {
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    }
 
     glPushMatrix();
     glMultMatrixf(glm::value_ptr(world_transform));
@@ -524,6 +572,10 @@ void OpenGLRenderBackend::draw_mesh_textured(const std::vector<glm::vec3>& verti
     glDisableClientState(GL_VERTEX_ARRAY);
     glPopMatrix();
 
+    if (use_hw_scale) {
+        glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    }
     glBindTexture(GL_TEXTURE_2D, 0);
     glDisable(GL_TEXTURE_2D);
     glDisable(GL_POLYGON_OFFSET_FILL);
