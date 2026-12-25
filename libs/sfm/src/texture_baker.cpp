@@ -610,12 +610,11 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
     edge_tris.clear();
 
     // 3. Potts-Model Gauss-Seidel MRF view-label smoothing (RealityCapture/OpenMVS style):
-    // Alternates forward/backward sweeps so sharp well-angled views grow into large seamless charts
-    // even when 100+ dense handheld cameras overlap the same surfaces!
+    // Stronger spatial smoothness consolidates 100-200 video frames into large, seamless single-photo charts!
     const std::vector<float> tri_max_score = tri_score;
-    const int potts_iters = (opts.label_smooth_iters <= 0) ? 0 : std::clamp(opts.label_smooth_iters * 3, 4, 8);
+    const int potts_iters = (opts.label_smooth_iters <= 0) ? 0 : std::clamp(opts.label_smooth_iters * 4, 6, 10);
     for (int it = 0; it < potts_iters; ++it) {
-        const float smooth_w = 0.60f + 0.14f * static_cast<float>(it);
+        const float smooth_w = 0.80f + 0.22f * static_cast<float>(it);
         const bool rev = (it & 1) != 0;
         for (std::size_t step = 0; step < nf; ++step) {
             const std::size_t f = rev ? (nf - 1 - step) : step;
@@ -657,7 +656,7 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                     ? tri_score[f]
                     : score_tri_view(f, static_cast<std::size_t>(cv), false);
                 if (data_sc <= 0.0f) continue;
-                if (tri_view[f] >= 0 && cv != tri_view[f] && data_sc < ref_max * 0.30f) continue;
+                if (tri_view[f] >= 0 && cv != tri_view[f] && data_sc < ref_max * 0.22f) continue;
 
                 const float E = data_sc + smooth_w * (static_cast<float>(same_nb) / 3.0f) * ref_max;
                 if (E > best_E) {
@@ -673,12 +672,85 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
         }
     }
 
-    // 3.5. Small-chart absorption: merge isolated tiny same-view islands (< 96 tris) into their
-    // dominant visible neighbor view to eliminate narrow ribbons and boost atlas texel density!
-    for (int ap = 0; ap < 4; ++ap) {
+    // Helper: relaxed projection check (FOV + bounds + front-facing + valid mask, immune to 2mm Z-buffer micro-bump self-occlusion)
+    // Used ONLY to heal micro-holes & absorb tiny sliver charts into their exact neighboring real photo!
+    auto tri_projects_in_neighbor_view = [&](std::size_t f, std::size_t vi) noexcept -> bool {
+        const TexView& v = views[vi];
+        const glm::dvec3 to_cam = v.center - face_center[f];
+        const double dist = glm::length(to_cam);
+        if (dist < 1e-4) return false;
+        if (glm::dot(face_norm[f], to_cam / dist) <= 0.05) return false;
+
+        const glm::dvec3 cc = v.ext.world_to_cam(face_center[f]);
+        if (!v.K.is_in_fov_cam(cc, v.w, v.h, 1.25)) return false;
+        const glm::dvec2 pc = v.K.project_cam(cc);
+        if (pc.x < 1.0 || pc.x >= static_cast<double>(v.w) - 1.0 ||
+            pc.y < 1.0 || pc.y >= static_cast<double>(v.h) - 1.0) return false;
+        const int ix = std::clamp(static_cast<int>(pc.x), 0, v.w - 1);
+        const int iy = std::clamp(static_cast<int>(pc.y), 0, v.h - 1);
+        if (!v.valid_mask[static_cast<std::size_t>(iy) * v.w + ix]) return false;
+
+        // Still verify centroid is not deeply behind another wall (generous 8% depth margin eliminates false 2mm self-occlusion)
+        const int zx = std::clamp(static_cast<int>(pc.x * v.z_scale_x), 0, v.zw - 1);
+        const int zy = std::clamp(static_cast<int>(pc.y * v.z_scale_y), 0, v.zh - 1);
+        float z_near = v.zbuf[static_cast<std::size_t>(zy) * v.zw + zx];
+        for (int dy = -1; dy <= 1; ++dy) {
+            const int ny = std::clamp(zy + dy, 0, v.zh - 1);
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int nx = std::clamp(zx + dx, 0, v.zw - 1);
+                z_near = std::max(z_near, v.zbuf[static_cast<std::size_t>(ny) * v.zw + nx]);
+            }
+        }
+        if (std::isfinite(z_near) && (-cc.z) > static_cast<double>(z_near) * 1.08 + 0.06) return false;
+
+        for (int k = 0; k < 3; ++k) {
+            const auto vid = input_mesh.indices[f * 3 + static_cast<std::size_t>(k)];
+            const glm::dvec3 cv_cam = v.ext.world_to_cam(glm::dvec3(input_mesh.vertices[vid]));
+            if (!v.K.is_in_fov_cam(cv_cam, v.w, v.h, 1.25)) return false;
+            const glm::dvec2 pv = v.K.project_cam(cv_cam);
+            if (pv.x < 0.0 || pv.x >= v.w || pv.y < 0.0 || pv.y >= v.h) return false;
+        }
+        return true;
+    };
+
+    // 3.3. Heal unseen micro-holes (tri_view < 0) seamlessly from adjacent photo-textured triangles (eliminates flat-color specks!)
+    for (int hp = 0; hp < 4; ++hp) {
+        std::size_t healed = 0;
+        for (std::size_t f = 0; f < nf; ++f) {
+            if (tri_view[f] >= 0) continue;
+            int best_nb = -1;
+            int best_cnt = 0;
+            for (int e = 0; e < 3; ++e) {
+                const int nb = tri_adj[f][static_cast<std::size_t>(e)];
+                if (nb < 0) continue;
+                const int nv_id = tri_view[static_cast<std::size_t>(nb)];
+                if (nv_id < 0) continue;
+                int c = 1;
+                for (int e2 = e + 1; e2 < 3; ++e2) {
+                    const int nb2 = tri_adj[f][static_cast<std::size_t>(e2)];
+                    if (nb2 >= 0 && tri_view[static_cast<std::size_t>(nb2)] == nv_id) ++c;
+                }
+                if (c > best_cnt && tri_projects_in_neighbor_view(f, static_cast<std::size_t>(nv_id))) {
+                    best_cnt = c;
+                    best_nb = nv_id;
+                }
+            }
+            if (best_nb >= 0) {
+                tri_view[f] = best_nb;
+                tri_score[f] = std::max(0.05f, score_tri_view(f, static_cast<std::size_t>(best_nb), false));
+                ++healed;
+            }
+        }
+        if (healed == 0) break;
+    }
+
+    // 3.5. Small-chart absorption: merge isolated small same-view islands (< 160 tris) into their
+    // dominant visible neighbor view to eliminate narrow ribbons, patchwork seams & boost atlas sharpness!
+    for (int ap = 0; ap < 6; ++ap) {
         std::vector<std::uint8_t> vis_a(nf, 0);
         std::vector<std::size_t> comp;
         std::queue<std::size_t> q;
+        std::size_t absorbed_islands = 0;
         for (std::size_t f = 0; f < nf; ++f) {
             if (vis_a[f]) continue;
             const int vi = tri_view[f];
@@ -698,7 +770,7 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                     }
                 }
             }
-            if (comp.size() >= 96) continue;
+            if (comp.size() >= 160) continue;
             std::unordered_map<int, int> nb_votes;
             for (std::size_t cf : comp) {
                 for (int e = 0; e < 3; ++e) {
@@ -710,20 +782,21 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                 }
             }
             if (nb_votes.empty()) continue;
-            // Pick the single dominant neighbor view; absorb when it cleanly sees >= 50% of the island
-            // (never splits a small chart into multiple smaller fragments!)
             int best1 = -1, cnt1 = 0;
             for (const auto& [vid, cnt] : nb_votes) {
                 if (cnt > cnt1) { best1 = vid; cnt1 = cnt; }
             }
             if (best1 < 0) continue;
+            const bool tiny_island = (comp.size() <= 24u);
             std::vector<std::pair<std::size_t, float>> absorbable;
             absorbable.reserve(comp.size());
             for (std::size_t cf : comp) {
-                const float min_req = tri_max_score[cf] * 0.12f;
+                const float min_req = tri_max_score[cf] * 0.10f;
                 const float sc1 = score_tri_view(cf, static_cast<std::size_t>(best1), false);
                 if (sc1 > 0.0f && sc1 >= min_req) {
                     absorbable.emplace_back(cf, sc1);
+                } else if (tiny_island && tri_projects_in_neighbor_view(cf, static_cast<std::size_t>(best1))) {
+                    absorbable.emplace_back(cf, std::max(0.05f, sc1));
                 }
             }
             if (absorbable.size() * 2 >= comp.size()) {
@@ -731,8 +804,10 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                     tri_view[cf] = best1;
                     tri_score[cf] = sc1;
                 }
+                ++absorbed_islands;
             }
         }
+        if (absorbed_islands == 0) break;
     }
 
     // 3.7. Cross-seam per-view exposure & white-balance equalization:
@@ -902,14 +977,13 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
         charts.push_back(std::move(ch));
     }
 
-    // Atlas Budget Protection: when a noisy mesh produces >2000 micro-charts, route tiny sliver charts
-    // (<=14 tris and small projected area) to the compact 512-color swatch palette so real surfaces keep 2-4x sharper UVs!
-    if (charts.size() > 2000) {
+    // Atlas Budget Protection: only route detached 1-2 triangle micro-shards when chart count is extreme (>3500),
+    // never downgrading real visible surface patches into flat solid swatches!
+    if (charts.size() > 3500) {
         std::vector<Chart> kept_charts;
         kept_charts.reserve(charts.size());
         for (auto& ch : charts) {
-            const bool tiny_sliver = (ch.faces.size() <= 4u) ||
-                                     (ch.faces.size() <= 14u && (ch.raw_w * ch.raw_h) < 120.0f);
+            const bool tiny_sliver = (ch.faces.size() <= 2u);
             if (tiny_sliver) {
                 unseen_faces.insert(unseen_faces.end(), ch.faces.begin(), ch.faces.end());
             } else {
@@ -923,10 +997,11 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
 
     res.textured_triangles = nf - unseen_faces.size();
 
-    // Optional compact 128x64 fallback RGB swatch palette (8x8x8 = 512 solid 4x4 cells) for completely unseen triangles
+    // Smooth 128x128 fallback RGB swatch palette (16x16x16 = 4096 solid 2x2 cells, zero bilinear bleed)
+    // for completely occluded back-faces — 8x finer color steps than 3-bit 8x8x8!
     const bool need_palette = !unseen_faces.empty();
     constexpr int kPalW = 128;
-    constexpr int kPalH = 64;
+    constexpr int kPalH = 128;
     if (need_palette) {
         Chart pal;
         pal.view_idx = -1;
@@ -1015,20 +1090,20 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
     for (std::size_t ci = 0; ci < charts.size(); ++ci) {
         const Chart& ch = charts[ci];
         if (ch.view_idx < 0) {
-            // Paint the 8x8x8 RGB swatch palette into its packed box & emit UVs for unseen fallback triangles
+            // Paint the 16x16x16 (4096-color) smooth RGB swatch palette (64x64 cells of 2x2 px) into its 128x128 box
             const int ox = ch.pack_x + gutter;
             const int oy = ch.pack_y + gutter;
-            for (int rb = 0; rb < 8; ++rb) {
-                for (int gb = 0; gb < 8; ++gb) {
-                    for (int bb = 0; bb < 8; ++bb) {
-                        const int cell = (rb << 6) | (gb << 3) | bb;
-                        const int cx_cell = (cell % 32) * 4;
-                        const int cy_cell = (cell / 32) * 4;
-                        const auto r8 = static_cast<std::uint8_t>((rb * 255 + 3) / 7);
-                        const auto g8 = static_cast<std::uint8_t>((gb * 255 + 3) / 7);
-                        const auto b8 = static_cast<std::uint8_t>((bb * 255 + 3) / 7);
-                        for (int dy = 0; dy < 4; ++dy) {
-                            for (int dx = 0; dx < 4; ++dx) {
+            for (int rb = 0; rb < 16; ++rb) {
+                for (int gb = 0; gb < 16; ++gb) {
+                    for (int bb = 0; bb < 16; ++bb) {
+                        const int cell = (rb << 8) | (gb << 4) | bb;
+                        const int cx_cell = (cell % 64) * 2;
+                        const int cy_cell = (cell / 64) * 2;
+                        const auto r8 = static_cast<std::uint8_t>((rb * 255 + 7) / 15);
+                        const auto g8 = static_cast<std::uint8_t>((gb * 255 + 7) / 15);
+                        const auto b8 = static_cast<std::uint8_t>((bb * 255 + 7) / 15);
+                        for (int dy = 0; dy < 2; ++dy) {
+                            for (int dx = 0; dx < 2; ++dx) {
                                 const int px = std::clamp(ox + cx_cell + dx, 0, atlas_sz - 1);
                                 const int py = std::clamp(oy + cy_cell + dy, 0, atlas_sz - 1);
                                 const std::size_t o = static_cast<std::size_t>(py) * atlas_sz + px;
@@ -1047,13 +1122,14 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                 const auto i2 = input_mesh.indices[f * 3 + 2];
                 glm::vec3 avg_c(0.55f);
                 if (has_in_col) avg_c = (input_mesh.colors[i0] + input_mesh.colors[i1] + input_mesh.colors[i2]) * (1.0f / 3.0f);
-                const int rb = std::clamp(static_cast<int>(std::round(avg_c.r * 7.0f)), 0, 7);
-                const int gb = std::clamp(static_cast<int>(std::round(avg_c.g * 7.0f)), 0, 7);
-                const int bb = std::clamp(static_cast<int>(std::round(avg_c.b * 7.0f)), 0, 7);
-                const int cell = (rb << 6) | (gb << 3) | bb;
+                const int rb = std::clamp(static_cast<int>(std::round(avg_c.r * 15.0f)), 0, 15);
+                const int gb = std::clamp(static_cast<int>(std::round(avg_c.g * 15.0f)), 0, 15);
+                const int bb = std::clamp(static_cast<int>(std::round(avg_c.b * 15.0f)), 0, 15);
+                const int cell = (rb << 8) | (gb << 4) | bb;
+                // Sample exact center (+1.0, +1.0) of the 2x2 cell so bilinear filtering has 0% neighbor bleed!
                 const glm::vec2 uv(
-                    (static_cast<float>(ox + (cell % 32) * 4) + 2.0f) * inv_atlas,
-                    (static_cast<float>(oy + (cell / 32) * 4) + 2.0f) * inv_atlas);
+                    (static_cast<float>(ox + (cell % 64) * 2) + 1.0f) * inv_atlas,
+                    (static_cast<float>(oy + (cell / 64) * 2) + 1.0f) * inv_atlas);
                 const std::uint32_t old_ids[3] = {i0, i1, i2};
                 for (int k = 0; k < 3; ++k) {
                     const auto new_v = static_cast<std::uint32_t>(out_mesh.vertices.size());

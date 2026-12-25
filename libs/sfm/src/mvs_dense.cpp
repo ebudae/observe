@@ -157,11 +157,14 @@ struct MvsView {
     std::vector<std::size_t> src_views;
     std::vector<std::size_t> fusion_views;
 
-    // Estimated per-pixel depth, front-facing camera-space normal (nz > 0), ZNCC score [-1..1], and AI hole-fill flag
+    // Estimated per-pixel depth, front-facing camera-space normal (nz > 0), ZNCC score [-1..1]
     std::vector<float> depth;
     std::vector<glm::vec3> normal;
     std::vector<float> score;
-    std::vector<std::uint8_t> ai_filled; // 0 = classical PatchMatch MVS, 1 = metric-calibrated AI depth hole-fill (Observe 1.3)
+    // Separate calibrated monocular AI depth hole-fill buffers (keeps classical MVS 100% untouched — Rule R-03!)
+    std::vector<float> ai_depth;
+    std::vector<glm::vec3> ai_normal;
+    std::vector<float> ai_score;
 };
 
 inline float sample_gray_bilinear(const MvsView& v, float x, float y) noexcept {
@@ -477,7 +480,7 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
     if (sky_excluded_policy && !user_painted_sky && view.w >= 64 && view.h >= 64) {
         const int vw = view.w;
         const int vh = view.h;
-        const int y_lim = static_cast<int>(static_cast<float>(vh) * 0.62f);
+        const int y_lim = static_cast<int>(static_cast<float>(vh) * 0.50f);
 
         auto is_sky_pixel = [&](int x, int y, bool seed) noexcept -> bool {
             const std::size_t idx = static_cast<std::size_t>(y) * vw + x;
@@ -485,16 +488,18 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
             const float mx = std::max({c.r, c.g, c.b});
             const float mn = std::min({c.r, c.g, c.b});
             const float lum = 0.299f * c.r + 0.587f * c.g + 0.114f * c.b;
-            const bool overcast = seed ? (mn >= 0.84f && (mx - mn) <= 0.14f)
-                                       : (mn >= 0.78f && (mx - mn) <= 0.18f);
-            const bool clear_blue = seed ? (c.b >= 0.62f && (c.b - c.r) >= 0.08f && lum >= 0.55f)
-                                         : (c.b >= 0.54f && (c.b - c.r) >= 0.06f && lum >= 0.48f);
+            // Strictly classify unmistakable outdoor sky (never indoor white walls, ceilings, or white objects!):
+            // Overcast outdoor sky must be near-clipped bright neutral white (>=0.96 seed, >=0.93 flood).
+            const bool overcast = seed ? (mn >= 0.96f && mx >= 0.98f && (mx - mn) <= 0.05f)
+                                       : (mn >= 0.93f && (mx - mn) <= 0.08f);
+            const bool clear_blue = seed ? (c.b >= 0.62f && (c.b - c.r) >= 0.10f && lum >= 0.55f)
+                                         : (c.b >= 0.54f && (c.b - c.r) >= 0.07f && lum >= 0.48f);
             if (!overcast && !clear_blue) return false;
             // Local smoothness check (real sky has very low local intensity gradient vs bright textured walls)
             if (x > 0 && x + 1 < vw && y > 0 && y + 1 < vh) {
                 const float gx = std::abs(view.gray[idx + 1] - view.gray[idx - 1]);
                 const float gy = std::abs(view.gray[idx + vw] - view.gray[idx - vw]);
-                if (gx + gy > (seed ? 16.0f : 26.0f)) return false;
+                if (gx + gy > (seed ? 12.0f : 20.0f)) return false;
             }
             return true;
         };
@@ -1454,7 +1459,9 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         std::vector<DepthAnchor> anchors;
         std::vector<float> rel_errs;
 
-        const float min_mvs_keep = static_cast<float>(opts.min_zncc * 0.82);
+        // Fill every hole where classical MVS will NOT emit (score < min_zncc) into separate ai_depth/ai_normal
+        // buffers so classical MVS verification neighbors (0.82 * min_zncc) remain 100% untouched AND zero dead-zone exists!
+        const float min_mvs_emit = static_cast<float>(opts.min_zncc);
         const float min_anchor_sc = std::max(0.50f, static_cast<float>(opts.min_zncc + 0.04));
 
         for (std::size_t vi = 0; vi < views.size(); ++vi) {
@@ -1465,7 +1472,9 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             }
             MvsView& ref = views[vi];
             const std::size_t npix = static_cast<std::size_t>(ref.w) * static_cast<std::size_t>(ref.h);
-            ref.ai_filled.assign(npix, 0);
+            ref.ai_depth.clear();
+            ref.ai_normal.clear();
+            ref.ai_score.clear();
             if (ref.src_views.empty() || ref.w < 32 || ref.h < 32) continue;
 
             const int p_stride = (std::max(ref.w, ref.h) >= 480 && patch_rad >= 2) ? 2 : 1;
@@ -1481,7 +1490,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                     if (!ref.valid_mask[idx]) continue;
                     ++valid_cnt;
                     const float min_sc_px = (ref.sem_map[idx] == SemanticClass::Reflective)
-                        ? std::max(0.62f, min_mvs_keep) : min_mvs_keep;
+                        ? std::max(0.62f, min_mvs_emit) : min_mvs_emit;
                     if (ref.depth[idx] <= 0.0f || ref.score[idx] < min_sc_px) {
                         ++hole_cnt;
                     }
@@ -1794,6 +1803,10 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                                     return {zz * xn, zz * yn, -zz};
                                 };
 
+                                ref.ai_depth.assign(npix, 0.0f);
+                                ref.ai_normal.assign(npix, glm::vec3(0.0f, 0.0f, 1.0f));
+                                ref.ai_score.assign(npix, 0.0f);
+
                                 std::size_t filled_here = 0;
                                 for (int y = fill_border; y < ref.h - fill_border; ++y) {
                                     const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.w);
@@ -1801,9 +1814,9 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                                         const std::size_t idx = row + static_cast<std::size_t>(x);
                                         if (!ref.valid_mask[idx]) continue;
 
-                                        // Rule R-03: NEVER overwrite crisp classical PatchMatch MVS pixels!
+                                        // Rule R-03: Only fill pixels where classical MVS did NOT emit (eliminates 0.377..0.459 dead zone!)
                                         const float min_sc_px = (ref.sem_map[idx] == SemanticClass::Reflective)
-                                            ? std::max(0.62f, min_mvs_keep) : min_mvs_keep;
+                                            ? std::max(0.62f, min_mvs_emit) : min_mvs_emit;
                                         if (ref.depth[idx] > 0.0f && ref.score[idx] >= min_sc_px) continue;
 
                                         const float z = ai_z_smooth[idx];
@@ -1815,8 +1828,8 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                                         const float zd = ai_z[idx + static_cast<std::size_t>(ref.w)];
                                         if (zl <= 0.0f || zr <= 0.0f || zu <= 0.0f || zd <= 0.0f) continue;
 
-                                        // Reject flying silhouette depth discontinuities (prevents rubber webs between foreground & background!)
-                                        const float edge_tol1 = 0.055f * z;
+                                        // Reject flying silhouette depth discontinuities (keeps small foreground roofs/objects while blocking rubber webs!)
+                                        const float edge_tol1 = 0.075f * z;
                                         if (std::abs(zl - z) > edge_tol1 || std::abs(zr - z) > edge_tol1 ||
                                             std::abs(zu - z) > edge_tol1 || std::abs(zd - z) > edge_tol1) {
                                             continue;
@@ -1825,7 +1838,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                                         const float zr2 = ai_z[idx + 2];
                                         const float zu2 = ai_z[idx - static_cast<std::size_t>(ref.w) * 2u];
                                         const float zd2 = ai_z[idx + static_cast<std::size_t>(ref.w) * 2u];
-                                        const float edge_tol2 = 0.11f * z;
+                                        const float edge_tol2 = 0.145f * z;
                                         if (zl2 <= 0.0f || zr2 <= 0.0f || zu2 <= 0.0f || zd2 <= 0.0f ||
                                             std::abs(zl2 - z) > edge_tol2 || std::abs(zr2 - z) > edge_tol2 ||
                                             std::abs(zu2 - z) > edge_tol2 || std::abs(zd2 - z) > edge_tol2) {
@@ -1853,12 +1866,11 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                                         n /= nl;
                                         if (n.z < 0.0f) n = -n;
                                         const glm::vec3 to_cam = glm::normalize(-pc);
-                                        if (glm::dot(n, to_cam) < 0.22f) continue;
+                                        if (glm::dot(n, to_cam) < 0.20f) continue;
 
-                                        ref.depth[idx] = z;
-                                        ref.normal[idx] = n;
-                                        ref.score[idx] = ai_conf;
-                                        ref.ai_filled[idx] = 1;
+                                        ref.ai_depth[idx] = z;
+                                        ref.ai_normal[idx] = n;
+                                        ref.ai_score[idx] = ai_conf;
                                         ++filled_here;
                                     }
                                 }
@@ -1866,6 +1878,10 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                                 if (filled_here > 0) {
                                     ++ai_views_calibrated;
                                     ai_pixels_filled_total += filled_here;
+                                } else {
+                                    ref.ai_depth.clear();
+                                    ref.ai_normal.clear();
+                                    ref.ai_score.clear();
                                 }
                             }
                         }
@@ -1991,34 +2007,40 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                     const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
                     if (!ref.valid_mask[idx]) continue;
 
-                    const bool is_ai = (!ref.ai_filled.empty() && ref.ai_filled[idx] != 0);
                     const SemanticClass cls = ref.sem_map[idx];
-                    const float sc = ref.score[idx];
-                    if (!is_ai) {
-                        const double min_sc = (cls == SemanticClass::Reflective) ? std::max(0.62, opts.min_zncc) : opts.min_zncc;
-                        if (sc < static_cast<float>(min_sc)) continue;
-                    } else if (sc <= 0.1f) {
-                        continue;
-                    }
+                    const double min_sc = (cls == SemanticClass::Reflective) ? std::max(0.62, opts.min_zncc) : opts.min_zncc;
+                    bool is_ai = false;
+                    float sc = ref.score[idx];
+                    float d = ref.depth[idx];
+                    glm::vec3 ref_n_cam = ref.normal[idx];
 
-                    const float d = ref.depth[idx];
+                    if (sc < static_cast<float>(min_sc) || d < ref.d_min || d > ref.d_max) {
+                        if (!ref.ai_depth.empty() && ref.ai_depth[idx] > 0.0f && ref.ai_score[idx] > 0.1f) {
+                            is_ai = true;
+                            d = ref.ai_depth[idx];
+                            ref_n_cam = ref.ai_normal[idx];
+                            sc = ref.ai_score[idx];
+                        } else {
+                            continue;
+                        }
+                    }
                     if (d < ref.d_min || d > ref.d_max) continue;
 
                     const glm::dvec2 px_ref(static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5);
                     const glm::dvec2 nrm = ref.K.pixel_to_norm(px_ref);
                     const glm::dvec3 Xc(static_cast<double>(d) * nrm.x, static_cast<double>(d) * nrm.y, -static_cast<double>(d));
                     const glm::dvec3 Xw = ref.ext.cam_to_world(Xc);
-                    const glm::dvec3 Nw = glm::normalize(R_ref_T * glm::dvec3(ref.normal[idx]));
+                    const glm::dvec3 Nw = glm::normalize(R_ref_T * glm::dvec3(ref_n_cam));
                     const glm::dvec3 to_cam = glm::normalize(ref.center - Xw);
                     const double view_dot = glm::dot(Nw, to_cam);
-                    if (view_dot <= (is_ai ? 0.22 : 0.12)) continue;
+                    if (view_dot <= (is_ai ? 0.20 : 0.12)) continue;
 
                     int consistent = 0;
                     glm::dvec3 Xw_acc = Xw;
                     glm::dvec3 Nw_acc = Nw;
                     const double dep_tol = is_ai ? ai_depth_tol : opts.depth_consistency_rel;
                     const double rep_tol = is_ai ? ai_reproj_tol : opts.reproj_consistency_px;
-                    const double min_ndot = is_ai ? 0.48 : 0.45;
+                    const double min_ndot = is_ai ? 0.45 : 0.45;
                     const glm::vec3& ref_col = ref.rgb[idx];
 
                     for (std::size_t si : check_views) {
@@ -2032,13 +2054,24 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                         const std::size_t sidx = static_cast<std::size_t>(sy) * sv.w + sx;
                         if (!sv.valid_mask[sidx]) continue;
 
-                        const bool sv_is_ai = (!sv.ai_filled.empty() && sv.ai_filled[sidx] != 0);
+                        double d_src0 = 0.0;
+                        glm::dvec3 ns_cam(0.0, 0.0, 1.0);
                         if (!is_ai) {
                             // Classical MVS points stay strictly verified by classical MVS neighbors only!
-                            if (sv_is_ai || sv.score[sidx] < static_cast<float>(opts.min_zncc * 0.82)) continue;
+                            if (sv.score[sidx] < static_cast<float>(opts.min_zncc * 0.82)) continue;
+                            d_src0 = static_cast<double>(sv.depth[sidx]);
+                            ns_cam = glm::dvec3(sv.normal[sidx]);
                         } else {
-                            if (sv.depth[sidx] <= 0.0f) continue;
-                            if (!sv_is_ai && sv.score[sidx] < static_cast<float>(opts.min_zncc * 0.82)) continue;
+                            // AI hole-fill verifies against crisp classical MVS OR calibrated AI depth in neighbor view
+                            if (sv.score[sidx] >= static_cast<float>(opts.min_zncc * 0.82) && sv.depth[sidx] > 0.0f) {
+                                d_src0 = static_cast<double>(sv.depth[sidx]);
+                                ns_cam = glm::dvec3(sv.normal[sidx]);
+                            } else if (!sv.ai_depth.empty() && sv.ai_depth[sidx] > 0.0f) {
+                                d_src0 = static_cast<double>(sv.ai_depth[sidx]);
+                                ns_cam = glm::dvec3(sv.ai_normal[sidx]);
+                            } else {
+                                continue;
+                            }
                             // Photometric color check blocks occlusion leaks across foreground/background silhouettes!
                             const glm::vec3& sc_col = sv.rgb[sidx];
                             const float cdiff = std::abs(ref_col.r - sc_col.r) +
@@ -2047,14 +2080,12 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                             if (cdiff > 0.30f) continue;
                         }
 
-                        const glm::dvec3 Nw_s = glm::normalize(glm::transpose(sv.ext.R) * glm::dvec3(sv.normal[sidx]));
+                        const glm::dvec3 Nw_s = glm::normalize(glm::transpose(sv.ext.R) * ns_cam);
                         if (glm::dot(Nw, Nw_s) < min_ndot) continue;
 
                         // Plane-interpolate d_src onto exact continuous subpixel ps to remove integer-rounding error!
-                        const double d_src0 = static_cast<double>(sv.depth[sidx]);
                         const glm::dvec2 snrm0 = sv.K.pixel_to_norm({static_cast<double>(sx) + 0.5, static_cast<double>(sy) + 0.5});
                         const glm::dvec2 snrm = sv.K.pixel_to_norm(ps);
-                        const glm::dvec3 ns_cam(sv.normal[sidx]);
                         const double p_num = d_src0 * (ns_cam.x * snrm0.x + ns_cam.y * snrm0.y - ns_cam.z);
                         const double p_den = ns_cam.x * snrm.x + ns_cam.y * snrm.y - ns_cam.z;
                         const double d_src = (p_den < -1e-4)
