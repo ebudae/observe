@@ -326,6 +326,454 @@ void prune_outliers(std::vector<Track3D>& tracks,
     }
 }
 
+// Analytical 3x3 symmetric positive-definite inverse (returns false if near-singular)
+bool invert_sym_3x3(const double A[3][3], double inv[3][3]) noexcept {
+    const double c00 = A[1][1] * A[2][2] - A[1][2] * A[2][1];
+    const double c01 = -(A[1][0] * A[2][2] - A[1][2] * A[2][0]);
+    const double c02 = A[1][0] * A[2][1] - A[1][1] * A[2][0];
+    const double det = A[0][0] * c00 + A[0][1] * c01 + A[0][2] * c02;
+    if (!std::isfinite(det) || det <= 1e-18) return false;
+    const double id = 1.0 / det;
+    inv[0][0] = c00 * id;
+    inv[0][1] = c01 * id;
+    inv[0][2] = c02 * id;
+    inv[1][0] = c01 * id;
+    inv[1][1] = (A[0][0] * A[2][2] - A[0][2] * A[2][0]) * id;
+    inv[1][2] = -(A[0][0] * A[2][1] - A[0][1] * A[2][0]) * id;
+    inv[2][0] = c02 * id;
+    inv[2][1] = inv[1][2];
+    inv[2][2] = (A[0][0] * A[1][1] - A[0][1] * A[1][0]) * id;
+    return true;
+}
+
+// 6x6 Cholesky factorization L*L^T = A (stored row-major lower triangular) for Block-Jacobi PCG preconditioner
+bool cholesky_6x6(const double A[36], double L[36]) noexcept {
+    std::fill(L, L + 36, 0.0);
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double sum = A[i * 6 + j];
+            for (int k = 0; k < j; ++k) sum -= L[i * 6 + k] * L[j * 6 + k];
+            if (i == j) {
+                if (!std::isfinite(sum) || sum <= 1e-12) return false;
+                L[i * 6 + j] = std::sqrt(sum);
+            } else {
+                L[i * 6 + j] = sum / L[j * 6 + j];
+            }
+        }
+    }
+    return true;
+}
+
+void solve_cholesky_6x6(const double L[36], const double b[6], double x[6]) noexcept {
+    double y[6];
+    for (int i = 0; i < 6; ++i) {
+        double sum = b[i];
+        for (int k = 0; k < i; ++k) sum -= L[i * 6 + k] * y[k];
+        y[i] = sum / L[i * 6 + i];
+    }
+    for (int i = 5; i >= 0; --i) {
+        double sum = y[i];
+        for (int k = i + 1; k < 6; ++k) sum -= L[k * 6 + i] * x[k];
+        x[i] = sum / L[i * 6 + i];
+    }
+}
+
+// Matrix-Free Implicit Schur-Complement PCG Joint Bundle Adjustment (Agarwal et al., Ceres/COLMAP formulation).
+// Moves ALL free cameras and ALL 3D points simultaneously per LM step, eliminating sequential drift in long
+// video sequences (150-600 frames) in <1s without ever allocating a dense O(N^2) camera Hessian!
+void run_joint_schur_pcg_ba(std::vector<Extrinsics>& cams,
+                            const std::vector<IntrinsicsMatrix>& Ks,
+                            std::vector<Track3D>& tracks,
+                            const std::vector<ImageFeatures>& features,
+                            const std::vector<bool>& registered,
+                            const std::vector<bool>& locked_cams,
+                            int gauge_cam,
+                            double reproj_thresh_px,
+                            int lm_steps,
+                            int max_threads,
+                            const std::atomic<bool>* cancel_flag) {
+    (void)max_threads;
+    const std::size_t N = cams.size();
+    std::vector<int> cam_to_free(N, -1);
+    std::vector<std::size_t> free_to_cam;
+    free_to_cam.reserve(N);
+    for (std::size_t i = 0; i < N; ++i) {
+        if (registered[i] && static_cast<int>(i) != gauge_cam && !locked_cams[i]) {
+            cam_to_free[i] = static_cast<int>(free_to_cam.size());
+            free_to_cam.push_back(i);
+        }
+    }
+    const std::size_t M = free_to_cam.size();
+    if (M < 2) return;
+
+    const double huber_delta = std::max(2.0, reproj_thresh_px * 0.40);
+
+    // Collect valid track indices with >= 2 registered observations
+    std::vector<std::size_t> active_tids;
+    active_tids.reserve(tracks.size());
+    for (std::size_t tid = 0; tid < tracks.size(); ++tid) {
+        if (!tracks[tid].valid || tracks[tid].obs.size() < 2) continue;
+        int cnt = 0;
+        for (const auto& [pi, _kpi] : tracks[tid].obs) {
+            if (registered[static_cast<std::size_t>(pi)]) ++cnt;
+        }
+        if (cnt >= 2) active_tids.push_back(tid);
+    }
+    const std::size_t P = active_tids.size();
+    if (P < 8) return;
+
+    auto eval_total_huber = [&](const std::vector<Extrinsics>& ec,
+                                const std::vector<Track3D>& et) -> double {
+        double total = 0.0;
+        for (std::size_t tid : active_tids) {
+            const glm::dvec3& Xw = et[tid].xyz;
+            for (const auto& [pi, kpi] : et[tid].obs) {
+                const std::size_t ci = static_cast<std::size_t>(pi);
+                if (!registered[ci]) continue;
+                const glm::dvec3 Xc = ec[ci].world_to_cam(Xw);
+                if (Xc.z >= -1e-4) {
+                    total += 1e4;
+                    continue;
+                }
+                const glm::dvec2 r = Ks[ci].project_cam(Xc) - features[ci].keypoints[kpi].px;
+                const double e = glm::length(r);
+                total += (e <= huber_delta) ? (0.5 * e * e) : (huber_delta * (e - 0.5 * huber_delta));
+            }
+        }
+        return total;
+    };
+
+    struct TrackBlock {
+        std::size_t tid = 0;
+        bool ok = false;
+        double V_inv[3][3]{};
+        double g_p[3]{};
+        std::size_t w_begin = 0;
+        std::size_t w_end = 0;
+    };
+    struct CamPtBlock {
+        int free_cam = -1;
+        double W[18]{}; // 6x3 row-major: W[a*3 + b]
+    };
+
+    double cur_cost = eval_total_huber(cams, tracks);
+    if (!std::isfinite(cur_cost)) return;
+    double lambda = 1e-2;
+
+    std::vector<std::array<double, 36>> U_d(M);
+    std::vector<std::array<double, 36>> S_diag(M);
+    std::vector<std::array<double, 36>> precond_L(M);
+    std::vector<bool> precond_ok(M, false);
+    std::vector<double> g_c(M * 6, 0.0);
+    std::vector<double> b_schur(M * 6, 0.0);
+    std::vector<TrackBlock> tblocks(P);
+    std::vector<CamPtBlock> wblocks;
+    wblocks.reserve(P * 5);
+
+    std::vector<double> dx_c(M * 6, 0.0);
+    std::vector<double> r_vec(M * 6, 0.0);
+    std::vector<double> z_vec(M * 6, 0.0);
+    std::vector<double> p_vec(M * 6, 0.0);
+    std::vector<double> Ap_vec(M * 6, 0.0);
+
+    for (int step = 0; step < lm_steps; ++step) {
+        if (is_cancelled(cancel_flag)) return;
+
+        for (std::size_t i = 0; i < M; ++i) U_d[i].fill(0.0);
+        std::fill(g_c.begin(), g_c.end(), 0.0);
+        wblocks.clear();
+
+        // 1. Assemble camera blocks U_i, point blocks V_k (damped & inverted), and sparse cross-blocks W_{i,k}
+        for (std::size_t tk = 0; tk < P; ++tk) {
+            const std::size_t tid = active_tids[tk];
+            const Track3D& tr = tracks[tid];
+            TrackBlock& tb = tblocks[tk];
+            tb.tid = tid;
+            tb.ok = false;
+            tb.w_begin = wblocks.size();
+
+            double V[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+            double gp[3] = {0, 0, 0};
+            int valid_obs = 0;
+
+            for (const auto& [pi, kpi] : tr.obs) {
+                const std::size_t ci = static_cast<std::size_t>(pi);
+                if (!registered[ci]) continue;
+                const Extrinsics& cam = cams[ci];
+                const IntrinsicsMatrix& K = Ks[ci];
+                const glm::dvec3 Xc = cam.world_to_cam(tr.xyz);
+                if (Xc.z >= -1e-4) continue;
+
+                const glm::dvec2 r = K.project_cam(Xc) - features[ci].keypoints[kpi].px;
+                const double e = glm::length(r);
+                const double w = (e > huber_delta && e > 1e-9) ? (huber_delta / e) : 1.0;
+
+                double Jp[2][3];
+                K.project_jacobian_cam(Xc, Jp);
+
+                double Jx[2][3];
+                for (int c = 0; c < 3; ++c) {
+                    Jx[0][c] = Jp[0][0] * cam.R[c][0] + Jp[0][1] * cam.R[c][1] + Jp[0][2] * cam.R[c][2];
+                    Jx[1][c] = Jp[1][0] * cam.R[c][0] + Jp[1][1] * cam.R[c][1] + Jp[1][2] * cam.R[c][2];
+                }
+
+                for (int a = 0; a < 3; ++a) {
+                    gp[a] += w * (Jx[0][a] * r.x + Jx[1][a] * r.y);
+                    for (int b = 0; b < 3; ++b) {
+                        V[a][b] += w * (Jx[0][a] * Jx[0][b] + Jx[1][a] * Jx[1][b]);
+                    }
+                }
+                ++valid_obs;
+
+                const int fc = cam_to_free[ci];
+                if (fc >= 0) {
+                    const double skew[3][3] = {
+                        {0.0, Xc.z, -Xc.y},
+                        {-Xc.z, 0.0, Xc.x},
+                        {Xc.y, -Xc.x, 0.0}
+                    };
+                    double Jc[2][6];
+                    for (int row = 0; row < 2; ++row) {
+                        for (int col = 0; col < 3; ++col) {
+                            Jc[row][col] = Jp[row][0] * skew[0][col] + Jp[row][1] * skew[1][col] + Jp[row][2] * skew[2][col];
+                            Jc[row][col + 3] = Jp[row][col];
+                        }
+                    }
+
+                    auto& Ui = U_d[static_cast<std::size_t>(fc)];
+                    const std::size_t goff = static_cast<std::size_t>(fc) * 6u;
+                    for (int a = 0; a < 6; ++a) {
+                        g_c[goff + static_cast<std::size_t>(a)] += w * (Jc[0][a] * r.x + Jc[1][a] * r.y);
+                        for (int b = 0; b < 6; ++b) {
+                            Ui[static_cast<std::size_t>(a * 6 + b)] += w * (Jc[0][a] * Jc[0][b] + Jc[1][a] * Jc[1][b]);
+                        }
+                    }
+
+                    CamPtBlock wb;
+                    wb.free_cam = fc;
+                    for (int a = 0; a < 6; ++a) {
+                        for (int b = 0; b < 3; ++b) {
+                            wb.W[a * 3 + b] = w * (Jc[0][a] * Jx[0][b] + Jc[1][a] * Jx[1][b]);
+                        }
+                    }
+                    wblocks.push_back(wb);
+                }
+            }
+            tb.w_end = wblocks.size();
+            if (valid_obs < 2) continue;
+
+            for (int a = 0; a < 3; ++a) {
+                V[a][a] += lambda * std::max(1.0, V[a][a]) + 1e-6;
+                tb.g_p[a] = gp[a];
+            }
+            if (invert_sym_3x3(V, tb.V_inv)) {
+                tb.ok = true;
+            }
+        }
+
+        // 2. Damp U_d, assemble exact Schur RHS `b_schur` and exact 6x6 diagonal blocks `S_diag` for Block-Jacobi PCG
+        for (std::size_t i = 0; i < M; ++i) {
+            for (int a = 0; a < 6; ++a) {
+                const double d = U_d[i][static_cast<std::size_t>(a * 6 + a)];
+                U_d[i][static_cast<std::size_t>(a * 6 + a)] = d + lambda * std::max(1.0, d) + 1e-6;
+                b_schur[i * 6u + static_cast<std::size_t>(a)] = -g_c[i * 6u + static_cast<std::size_t>(a)];
+            }
+            S_diag[i] = U_d[i];
+        }
+
+        for (const auto& tb : tblocks) {
+            if (!tb.ok) continue;
+            double vinv_gp[3] = {
+                tb.V_inv[0][0] * tb.g_p[0] + tb.V_inv[0][1] * tb.g_p[1] + tb.V_inv[0][2] * tb.g_p[2],
+                tb.V_inv[1][0] * tb.g_p[0] + tb.V_inv[1][1] * tb.g_p[1] + tb.V_inv[1][2] * tb.g_p[2],
+                tb.V_inv[2][0] * tb.g_p[0] + tb.V_inv[2][1] * tb.g_p[1] + tb.V_inv[2][2] * tb.g_p[2]
+            };
+            for (std::size_t wi = tb.w_begin; wi < tb.w_end; ++wi) {
+                const auto& wb = wblocks[wi];
+                const std::size_t fc = static_cast<std::size_t>(wb.free_cam);
+                double WVinv[18]; // 6x3
+                for (int a = 0; a < 6; ++a) {
+                    const double* wrow = wb.W + a * 3;
+                    b_schur[fc * 6u + static_cast<std::size_t>(a)] +=
+                        wrow[0] * vinv_gp[0] + wrow[1] * vinv_gp[1] + wrow[2] * vinv_gp[2];
+                    for (int b = 0; b < 3; ++b) {
+                        WVinv[a * 3 + b] = wrow[0] * tb.V_inv[0][b] + wrow[1] * tb.V_inv[1][b] + wrow[2] * tb.V_inv[2][b];
+                    }
+                }
+                auto& Sd = S_diag[fc];
+                for (int a = 0; a < 6; ++a) {
+                    for (int b = 0; b < 6; ++b) {
+                        Sd[static_cast<std::size_t>(a * 6 + b)] -=
+                            WVinv[a * 3 + 0] * wb.W[b * 3 + 0] +
+                            WVinv[a * 3 + 1] * wb.W[b * 3 + 1] +
+                            WVinv[a * 3 + 2] * wb.W[b * 3 + 2];
+                    }
+                }
+            }
+        }
+
+        for (std::size_t i = 0; i < M; ++i) {
+            precond_ok[i] = cholesky_6x6(S_diag[i].data(), precond_L[i].data());
+            if (!precond_ok[i]) {
+                precond_ok[i] = cholesky_6x6(U_d[i].data(), precond_L[i].data());
+            }
+        }
+
+        // 3. Matrix-free Schur operator y = (U_d - W * V_inv * W^T) * x
+        auto apply_S = [&](const std::vector<double>& x, std::vector<double>& y) {
+            for (std::size_t i = 0; i < M; ++i) {
+                const auto& Ui = U_d[i];
+                const double* xi = x.data() + i * 6u;
+                double* yi = y.data() + i * 6u;
+                for (int a = 0; a < 6; ++a) {
+                    const double* urow = Ui.data() + a * 6;
+                    yi[a] = urow[0] * xi[0] + urow[1] * xi[1] + urow[2] * xi[2] +
+                            urow[3] * xi[3] + urow[4] * xi[4] + urow[5] * xi[5];
+                }
+            }
+            for (const auto& tb : tblocks) {
+                if (!tb.ok) continue;
+                double tmp[3] = {0.0, 0.0, 0.0};
+                for (std::size_t wi = tb.w_begin; wi < tb.w_end; ++wi) {
+                    const auto& wb = wblocks[wi];
+                    const double* xi = x.data() + static_cast<std::size_t>(wb.free_cam) * 6u;
+                    for (int a = 0; a < 6; ++a) {
+                        const double xa = xi[a];
+                        tmp[0] += wb.W[a * 3 + 0] * xa;
+                        tmp[1] += wb.W[a * 3 + 1] * xa;
+                        tmp[2] += wb.W[a * 3 + 2] * xa;
+                    }
+                }
+                const double v[3] = {
+                    tb.V_inv[0][0] * tmp[0] + tb.V_inv[0][1] * tmp[1] + tb.V_inv[0][2] * tmp[2],
+                    tb.V_inv[1][0] * tmp[0] + tb.V_inv[1][1] * tmp[1] + tb.V_inv[1][2] * tmp[2],
+                    tb.V_inv[2][0] * tmp[0] + tb.V_inv[2][1] * tmp[1] + tb.V_inv[2][2] * tmp[2]
+                };
+                for (std::size_t wi = tb.w_begin; wi < tb.w_end; ++wi) {
+                    const auto& wb = wblocks[wi];
+                    double* yi = y.data() + static_cast<std::size_t>(wb.free_cam) * 6u;
+                    for (int a = 0; a < 6; ++a) {
+                        yi[a] -= wb.W[a * 3 + 0] * v[0] + wb.W[a * 3 + 1] * v[1] + wb.W[a * 3 + 2] * v[2];
+                    }
+                }
+            }
+        };
+
+        auto apply_precond = [&](const std::vector<double>& r, std::vector<double>& z) {
+            for (std::size_t i = 0; i < M; ++i) {
+                const double* ri = r.data() + i * 6u;
+                double* zi = z.data() + i * 6u;
+                if (precond_ok[i]) {
+                    solve_cholesky_6x6(precond_L[i].data(), ri, zi);
+                } else {
+                    for (int a = 0; a < 6; ++a) {
+                        zi[a] = ri[a] / std::max(1e-6, U_d[i][static_cast<std::size_t>(a * 6 + a)]);
+                    }
+                }
+            }
+        };
+
+        // 4. Solve S * dx_c = b_schur via Block-Jacobi PCG (max 64 iters)
+        std::fill(dx_c.begin(), dx_c.end(), 0.0);
+        r_vec = b_schur;
+        double b_norm2 = 0.0;
+        for (double v : b_schur) b_norm2 += v * v;
+        if (b_norm2 <= 1e-18) break;
+
+        apply_precond(r_vec, z_vec);
+        p_vec = z_vec;
+        double rz = 0.0;
+        for (std::size_t i = 0; i < M * 6u; ++i) rz += r_vec[i] * z_vec[i];
+        const double r_tol2 = b_norm2 * 1e-8;
+        const int max_pcg = std::clamp(static_cast<int>(M) * 2, 24, 72);
+
+        for (int pcg = 0; pcg < max_pcg; ++pcg) {
+            if (rz <= 1e-24 || !std::isfinite(rz)) break;
+            apply_S(p_vec, Ap_vec);
+            double pAp = 0.0;
+            for (std::size_t i = 0; i < M * 6u; ++i) pAp += p_vec[i] * Ap_vec[i];
+            if (pAp <= 1e-20 || !std::isfinite(pAp)) break;
+            const double alpha = rz / pAp;
+            double r_norm2 = 0.0;
+            for (std::size_t i = 0; i < M * 6u; ++i) {
+                dx_c[i] += alpha * p_vec[i];
+                r_vec[i] -= alpha * Ap_vec[i];
+                r_norm2 += r_vec[i] * r_vec[i];
+            }
+            if (r_norm2 <= r_tol2) break;
+            apply_precond(r_vec, z_vec);
+            double rz_new = 0.0;
+            for (std::size_t i = 0; i < M * 6u; ++i) rz_new += r_vec[i] * z_vec[i];
+            if (rz_new <= 1e-24 || !std::isfinite(rz_new)) break;
+            const double beta = rz_new / rz;
+            for (std::size_t i = 0; i < M * 6u; ++i) p_vec[i] = z_vec[i] + beta * p_vec[i];
+            rz = rz_new;
+        }
+
+        // 5. Build candidate cameras & back-substituted 3D points simultaneously
+        std::vector<Extrinsics> cand_cams = cams;
+        bool step_finite = true;
+        double max_rot_step = 0.0;
+        for (std::size_t i = 0; i < M; ++i) {
+            const glm::dvec3 dw(dx_c[i * 6u + 0], dx_c[i * 6u + 1], dx_c[i * 6u + 2]);
+            const glm::dvec3 dt(dx_c[i * 6u + 3], dx_c[i * 6u + 4], dx_c[i * 6u + 5]);
+            if (!is_finite_vec3(dw) || !is_finite_vec3(dt)) {
+                step_finite = false;
+                break;
+            }
+            max_rot_step = std::max(max_rot_step, glm::length(dw));
+            const std::size_t ci = free_to_cam[i];
+            const glm::dmat3 dR = so3_exp(dw);
+            glm::dmat3 Rn = dR * cams[ci].R;
+            // Re-orthonormalize columns on SO(3) to prevent floating-point drift across LM steps
+            const glm::dvec3 c0 = glm::normalize(Rn[0]);
+            const glm::dvec3 c1 = glm::normalize(Rn[1] - glm::dot(Rn[1], c0) * c0);
+            const glm::dvec3 c2 = glm::cross(c0, c1);
+            cand_cams[ci].R = glm::dmat3(c0, c1, c2);
+            cand_cams[ci].t = dR * cams[ci].t + dt;
+        }
+        if (!step_finite || max_rot_step > 0.75) {
+            lambda = std::min(1e5, lambda * 5.0);
+            continue;
+        }
+
+        std::vector<Track3D> cand_tracks = tracks;
+        for (const auto& tb : tblocks) {
+            if (!tb.ok) continue;
+            double rhs_p[3] = {tb.g_p[0], tb.g_p[1], tb.g_p[2]};
+            for (std::size_t wi = tb.w_begin; wi < tb.w_end; ++wi) {
+                const auto& wb = wblocks[wi];
+                const double* xi = dx_c.data() + static_cast<std::size_t>(wb.free_cam) * 6u;
+                for (int a = 0; a < 6; ++a) {
+                    const double xa = xi[a];
+                    rhs_p[0] += wb.W[a * 3 + 0] * xa;
+                    rhs_p[1] += wb.W[a * 3 + 1] * xa;
+                    rhs_p[2] += wb.W[a * 3 + 2] * xa;
+                }
+            }
+            const glm::dvec3 dx_p(
+                -(tb.V_inv[0][0] * rhs_p[0] + tb.V_inv[0][1] * rhs_p[1] + tb.V_inv[0][2] * rhs_p[2]),
+                -(tb.V_inv[1][0] * rhs_p[0] + tb.V_inv[1][1] * rhs_p[1] + tb.V_inv[1][2] * rhs_p[2]),
+                -(tb.V_inv[2][0] * rhs_p[0] + tb.V_inv[2][1] * rhs_p[1] + tb.V_inv[2][2] * rhs_p[2]));
+            if (is_finite_vec3(dx_p)) {
+                cand_tracks[tb.tid].xyz += dx_p;
+            }
+        }
+
+        const double cand_cost = eval_total_huber(cand_cams, cand_tracks);
+        if (std::isfinite(cand_cost) && cand_cost < cur_cost) {
+            const double rel_drop = (cur_cost - cand_cost) / std::max(1.0, cur_cost);
+            cams = std::move(cand_cams);
+            tracks = std::move(cand_tracks);
+            cur_cost = cand_cost;
+            lambda = std::max(1e-5, lambda * 0.35);
+            if (rel_drop < 1e-5) break;
+        } else {
+            lambda = std::min(1e5, lambda * 4.0);
+        }
+    }
+}
+
 void run_bundle_adjustment(std::vector<Extrinsics>& cams,
                            std::vector<IntrinsicsMatrix>& Ks,
                            const std::vector<double>& init_focals,
@@ -759,6 +1207,20 @@ void run_bundle_adjustment(std::vector<Extrinsics>& cams,
         if (iter == iterations / 2 || iter == iterations - 1) {
             prune_outliers(tracks, kp_to_track, cams, Ks, features, registered,
                            reproj_thresh_px * 1.25, min_angle_deg * 0.75);
+        }
+    }
+
+    // Joint Schur-Complement PCG Bundle Adjustment pass: simultaneously moves ALL cameras & 3D points
+    // to eliminate long-chain sequential drift on video & wide multi-view datasets!
+    if (!is_cancelled(cancel_flag) && reg_cam_indices.size() >= 4 && iterations >= 5) {
+        const int joint_steps = (iterations >= 12) ? 14 : (iterations >= 8 ? 10 : 5);
+        run_joint_schur_pcg_ba(cams, Ks, tracks, features, registered, locked_cams,
+                               gauge_cam, reproj_thresh_px, joint_steps, max_threads, cancel_flag);
+        if (iterations >= 12 && !is_cancelled(cancel_flag)) {
+            prune_outliers(tracks, kp_to_track, cams, Ks, features, registered,
+                           reproj_thresh_px * 1.15, min_angle_deg * 0.75);
+            run_joint_schur_pcg_ba(cams, Ks, tracks, features, registered, locked_cams,
+                                   gauge_cam, reproj_thresh_px, 6, max_threads, cancel_flag);
         }
     }
 }

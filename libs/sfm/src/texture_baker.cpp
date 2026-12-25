@@ -658,9 +658,9 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
         }
     }
 
-    // 3.5. Small-chart absorption: merge isolated tiny same-view islands (< 64 tris) into their
+    // 3.5. Small-chart absorption: merge isolated tiny same-view islands (< 96 tris) into their
     // dominant visible neighbor view to eliminate narrow ribbons and boost atlas texel density!
-    for (int ap = 0; ap < 3; ++ap) {
+    for (int ap = 0; ap < 4; ++ap) {
         std::vector<std::uint8_t> vis_a(nf, 0);
         std::vector<std::size_t> comp;
         std::queue<std::size_t> q;
@@ -683,7 +683,7 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                     }
                 }
             }
-            if (comp.size() >= 64) continue;
+            if (comp.size() >= 96) continue;
             std::unordered_map<int, int> nb_votes;
             for (std::size_t cf : comp) {
                 for (int e = 0; e < 3; ++e) {
@@ -695,7 +695,7 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                 }
             }
             if (nb_votes.empty()) continue;
-            // Pick the single dominant neighbor view; only absorb if it cleanly sees >= 60% of the island
+            // Pick the single dominant neighbor view; absorb when it cleanly sees >= 50% of the island
             // (never splits a small chart into multiple smaller fragments!)
             int best1 = -1, cnt1 = 0;
             for (const auto& [vid, cnt] : nb_votes) {
@@ -705,13 +705,13 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
             std::vector<std::pair<std::size_t, float>> absorbable;
             absorbable.reserve(comp.size());
             for (std::size_t cf : comp) {
-                const float min_req = tri_max_score[cf] * 0.14f;
+                const float min_req = tri_max_score[cf] * 0.12f;
                 const float sc1 = score_tri_view(cf, static_cast<std::size_t>(best1), false);
                 if (sc1 > 0.0f && sc1 >= min_req) {
                     absorbable.emplace_back(cf, sc1);
                 }
             }
-            if (absorbable.size() * 5 >= comp.size() * 3) {
+            if (absorbable.size() * 2 >= comp.size()) {
                 for (const auto& [cf, sc1] : absorbable) {
                     tri_view[cf] = best1;
                     tri_score[cf] = sc1;
@@ -885,6 +885,25 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
         ch.raw_w = std::max(2.0f, ch.u_max - ch.u_min);
         ch.raw_h = std::max(2.0f, ch.v_max - ch.v_min);
         charts.push_back(std::move(ch));
+    }
+
+    // Atlas Budget Protection: when a noisy mesh produces >2000 micro-charts, route tiny sliver charts
+    // (<=14 tris and small projected area) to the compact 512-color swatch palette so real surfaces keep 2-4x sharper UVs!
+    if (charts.size() > 2000) {
+        std::vector<Chart> kept_charts;
+        kept_charts.reserve(charts.size());
+        for (auto& ch : charts) {
+            const bool tiny_sliver = (ch.faces.size() <= 4u) ||
+                                     (ch.faces.size() <= 14u && (ch.raw_w * ch.raw_h) < 120.0f);
+            if (tiny_sliver) {
+                unseen_faces.insert(unseen_faces.end(), ch.faces.begin(), ch.faces.end());
+            } else {
+                kept_charts.push_back(std::move(ch));
+            }
+        }
+        if (!kept_charts.empty()) {
+            charts = std::move(kept_charts);
+        }
     }
 
     res.textured_triangles = nf - unseen_faces.size();

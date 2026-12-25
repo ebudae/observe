@@ -473,6 +473,16 @@ void prune_small_mesh_components(MeshPreview& mesh, std::vector<float>& vert_gro
         }
     }
     comp_tris.assign(static_cast<std::size_t>(next_comp), 0);
+    std::vector<glm::vec3> comp_min(static_cast<std::size_t>(next_comp), glm::vec3(1e30f));
+    std::vector<glm::vec3> comp_max(static_cast<std::size_t>(next_comp), glm::vec3(-1e30f));
+    for (std::size_t v = 0; v < nv; ++v) {
+        const int cid = vcomp[v];
+        if (cid >= 0) {
+            const std::size_t cu = static_cast<std::size_t>(cid);
+            comp_min[cu] = glm::min(comp_min[cu], mesh.vertices[v]);
+            comp_max[cu] = glm::max(comp_max[cu], mesh.vertices[v]);
+        }
+    }
     for (std::size_t f = 0; f < nf; ++f) {
         const std::uint32_t a = mesh.indices[f * 3 + 0];
         if (a < nv && vcomp[a] >= 0) {
@@ -481,15 +491,34 @@ void prune_small_mesh_components(MeshPreview& mesh, std::vector<float>& vert_gro
     }
 
     std::size_t max_tris = 0;
-    for (std::size_t tc : comp_tris) max_tris = std::max(max_tris, tc);
+    int largest_comp = 0;
+    float max_diag = 0.0f;
+    for (int c = 0; c < next_comp; ++c) {
+        const std::size_t cu = static_cast<std::size_t>(c);
+        const float diag = glm::length(comp_max[cu] - comp_min[cu]);
+        if (comp_tris[cu] > max_tris) {
+            max_tris = comp_tris[cu];
+            largest_comp = c;
+        }
+        if (diag > max_diag) max_diag = diag;
+    }
+
+    // Remove disconnected floating noise shards using both triangle-count and spatial-extent thresholds.
+    // Always keeps the largest component so single-object or small-island scans are never emptied.
     const std::size_t min_keep = (next_comp <= 1)
         ? 1u
-        : std::max<std::size_t>(12, std::min<std::size_t>(40, max_tris / 200));
+        : std::max<std::size_t>(48, std::min<std::size_t>(400, max_tris / 120));
+    const float min_diag_small = max_diag * 0.035f;
 
     std::vector<bool> keep_comp(static_cast<std::size_t>(next_comp), false);
     for (int c = 0; c < next_comp; ++c) {
-        if (comp_tris[static_cast<std::size_t>(c)] >= min_keep) {
-            keep_comp[static_cast<std::size_t>(c)] = true;
+        const std::size_t cu = static_cast<std::size_t>(c);
+        const std::size_t tc = comp_tris[cu];
+        const float diag = glm::length(comp_max[cu] - comp_min[cu]);
+        if (c == largest_comp) {
+            keep_comp[cu] = true;
+        } else if (tc >= min_keep && !(tc < 1200u && diag < min_diag_small)) {
+            keep_comp[cu] = true;
         }
     }
 

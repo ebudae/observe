@@ -119,6 +119,126 @@ std::vector<float> downsample_half(const std::vector<float>& src, int sw, int sh
     return dst;
 }
 
+// Adaptive Low-Light Shadow Lift + 8x8 Tile Clip-Limited CLAHE (matching luminance ONLY).
+// Auto-gates strictly on dark / heavy-shadow frames (mean < 95 or p25 < 35) so daylight scenes are untouched.
+void enhance_low_light_gray(std::vector<float>& gray, int w, int h) {
+    const std::size_t n = gray.size();
+    if (w < 32 || h < 32 || n != static_cast<std::size_t>(w) * static_cast<std::size_t>(h)) return;
+
+    std::array<std::uint32_t, 256> hist{};
+    double sum = 0.0;
+    for (float v : gray) {
+        const int b = std::clamp(static_cast<int>(v + 0.5f), 0, 255);
+        ++hist[static_cast<std::size_t>(b)];
+        sum += static_cast<double>(b);
+    }
+    const float mean = static_cast<float>(sum / static_cast<double>(n));
+    std::uint32_t acc = 0;
+    int p25 = 0;
+    const std::uint32_t q25 = static_cast<std::uint32_t>(n / 4u);
+    for (int b = 0; b < 256; ++b) {
+        acc += hist[static_cast<std::size_t>(b)];
+        if (acc >= q25) {
+            p25 = b;
+            break;
+        }
+    }
+    if (mean >= 95.0f && p25 >= 35) return; // Well-lit scene: leave 100% untouched
+
+    const float dark_factor = std::clamp((95.0f - mean) / 60.0f, 0.0f, 1.0f);
+    const float shadow_factor = std::clamp((35.0f - static_cast<float>(p25)) / 30.0f, 0.0f, 1.0f);
+    const float strength = std::clamp(std::max(dark_factor, 0.75f * shadow_factor), 0.25f, 0.92f);
+    const float gamma = 1.0f - 0.36f * strength; // [0.64 .. 0.91]
+
+    // Step 1: Noise-floor protected shadow lift (suppresses dead black ISO floor <= 4)
+    std::vector<std::uint8_t> lifted(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float v = std::clamp(gray[i], 0.0f, 255.0f);
+        if (v <= 4.0f) {
+            lifted[i] = static_cast<std::uint8_t>(v);
+        } else {
+            const float norm = (v - 4.0f) / 251.0f;
+            const float lv = 4.0f + 251.0f * std::pow(norm, gamma);
+            lifted[i] = static_cast<std::uint8_t>(std::clamp(lv + 0.5f, 0.0f, 255.0f));
+        }
+    }
+
+    // Step 2: 8x8 Tile CLAHE (clip limit 2.2) with smooth bilinear tile interpolation
+    constexpr int kTiles = 8;
+    constexpr int kBins = 64; // 64 bins = 4 gray levels/bin, super fast & naturally smooths low-light ISO grain!
+    std::array<std::array<float, kBins>, kTiles * kTiles> tile_cdf{};
+
+    for (int ty = 0; ty < kTiles; ++ty) {
+        const int y0 = (ty * h) / kTiles;
+        const int y1 = ((ty + 1) * h) / kTiles;
+        for (int tx = 0; tx < kTiles; ++tx) {
+            const int x0 = (tx * w) / kTiles;
+            const int x1 = ((tx + 1) * w) / kTiles;
+            std::array<int, kBins> th{};
+            int cnt = 0;
+            for (int y = y0; y < y1; ++y) {
+                const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+                for (int x = x0; x < x1; ++x) {
+                    ++th[static_cast<std::size_t>(lifted[row + static_cast<std::size_t>(x)] >> 2)];
+                    ++cnt;
+                }
+            }
+            if (cnt <= 0) continue;
+            const int clip = std::max(1, static_cast<int>(std::round(2.2 * static_cast<double>(cnt) / static_cast<double>(kBins))));
+            int excess = 0;
+            for (int b = 0; b < kBins; ++b) {
+                if (th[static_cast<std::size_t>(b)] > clip) {
+                    excess += th[static_cast<std::size_t>(b)] - clip;
+                    th[static_cast<std::size_t>(b)] = clip;
+                }
+            }
+            const int add_all = excess / kBins;
+            const int rem = excess - add_all * kBins;
+            for (int b = 0; b < kBins; ++b) {
+                th[static_cast<std::size_t>(b)] += add_all + (b < rem ? 1 : 0);
+            }
+            auto& cdf = tile_cdf[static_cast<std::size_t>(ty * kTiles + tx)];
+            int run = 0;
+            const float scale = 255.0f / static_cast<float>(cnt);
+            for (int b = 0; b < kBins; ++b) {
+                run += th[static_cast<std::size_t>(b)];
+                cdf[static_cast<std::size_t>(b)] = static_cast<float>(run) * scale;
+            }
+        }
+    }
+
+    const float tile_w = static_cast<float>(w) / static_cast<float>(kTiles);
+    const float tile_h = static_cast<float>(h) / static_cast<float>(kTiles);
+    for (int y = 0; y < h; ++y) {
+        const float fy = (static_cast<float>(y) + 0.5f) / tile_h - 0.5f;
+        const int ty0 = std::clamp(static_cast<int>(std::floor(fy)), 0, kTiles - 1);
+        const int ty1 = std::min(kTiles - 1, ty0 + 1);
+        const float wy = std::clamp(fy - static_cast<float>(ty0), 0.0f, 1.0f);
+        const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+
+        for (int x = 0; x < w; ++x) {
+            const float fx = (static_cast<float>(x) + 0.5f) / tile_w - 0.5f;
+            const int tx0 = std::clamp(static_cast<int>(std::floor(fx)), 0, kTiles - 1);
+            const int tx1 = std::min(kTiles - 1, tx0 + 1);
+            const float wx = std::clamp(fx - static_cast<float>(tx0), 0.0f, 1.0f);
+
+            const std::size_t idx = row + static_cast<std::size_t>(x);
+            const std::size_t bin = static_cast<std::size_t>(lifted[idx] >> 2);
+            const float c00 = tile_cdf[static_cast<std::size_t>(ty0 * kTiles + tx0)][bin];
+            const float c10 = tile_cdf[static_cast<std::size_t>(ty0 * kTiles + tx1)][bin];
+            const float c01 = tile_cdf[static_cast<std::size_t>(ty1 * kTiles + tx0)][bin];
+            const float c11 = tile_cdf[static_cast<std::size_t>(ty1 * kTiles + tx1)][bin];
+            const float eq = (c00 * (1.0f - wx) + c10 * wx) * (1.0f - wy) +
+                             (c01 * (1.0f - wx) + c11 * wx) * wy;
+            // Smoothly blend lifted+CLAHE with original lifted gray (preserves SNR in very dark pixels)
+            const float raw_l = static_cast<float>(lifted[idx]);
+            const float noise_gate = std::clamp((gray[idx] - 5.0f) / 14.0f, 0.0f, 1.0f);
+            const float blend = strength * 0.72f * noise_gate;
+            gray[idx] = std::clamp(raw_l * (1.0f - blend) + eq * blend, 0.0f, 255.0f);
+        }
+    }
+}
+
 // Anti-aliased area/box downsampling for shrinking high-res phone images without Moire aliasing
 std::vector<float> downsample_area_gray(const std::vector<float>& src, int sw, int sh, int dw, int dh) {
     std::vector<float> dst(static_cast<std::size_t>(dw) * dh, 0.0f);
@@ -423,6 +543,9 @@ ImageFeatures extract_features_from_rgba(const unsigned char* rgba,
     } else {
         base_gray = std::move(full_gray);
     }
+
+    // Rescue RootSIFT keypoints in dark/night interiors without altering daylight scenes
+    enhance_low_light_gray(base_gray, base_w, base_h);
 
     const int S = std::clamp(opts.scales_per_octave, 2, 4);
     const int num_octaves = std::clamp(opts.num_octaves, 1, 5);

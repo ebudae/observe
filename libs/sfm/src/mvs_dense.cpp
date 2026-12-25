@@ -196,6 +196,118 @@ inline glm::vec3 sample_rgba_bilinear(const unsigned char* rgba, int img_w, int 
     return glm::mix(glm::mix(c00, c10, tx), glm::mix(c01, c11, tx), ty);
 }
 
+// Adaptive Low-Light Shadow Lift + 8x8 Tile CLAHE applied ONLY to MVS matching luminance (`view.gray`),
+// never touching original RGB color (`view.rgb`). Auto-skips well-lit daylight frames.
+void enhance_mvs_low_light_gray(std::vector<float>& gray, int w, int h) {
+    const std::size_t n = gray.size();
+    if (w < 32 || h < 32 || n != static_cast<std::size_t>(w) * static_cast<std::size_t>(h)) return;
+
+    std::array<std::uint32_t, 256> hist{};
+    double sum = 0.0;
+    for (float v : gray) {
+        const int b = std::clamp(static_cast<int>(v + 0.5f), 0, 255);
+        ++hist[static_cast<std::size_t>(b)];
+        sum += static_cast<double>(b);
+    }
+    const float mean = static_cast<float>(sum / static_cast<double>(n));
+    std::uint32_t acc = 0;
+    int p25 = 0;
+    const std::uint32_t q25 = static_cast<std::uint32_t>(n / 4u);
+    for (int b = 0; b < 256; ++b) {
+        acc += hist[static_cast<std::size_t>(b)];
+        if (acc >= q25) {
+            p25 = b;
+            break;
+        }
+    }
+    if (mean >= 95.0f && p25 >= 35) return;
+
+    const float dark_factor = std::clamp((95.0f - mean) / 60.0f, 0.0f, 1.0f);
+    const float shadow_factor = std::clamp((35.0f - static_cast<float>(p25)) / 30.0f, 0.0f, 1.0f);
+    const float strength = std::clamp(std::max(dark_factor, 0.75f * shadow_factor), 0.25f, 0.90f);
+    const float gamma = 1.0f - 0.34f * strength;
+
+    std::vector<std::uint8_t> lifted(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float v = std::clamp(gray[i], 0.0f, 255.0f);
+        if (v <= 5.0f) {
+            lifted[i] = static_cast<std::uint8_t>(v);
+        } else {
+            const float norm = (v - 5.0f) / 250.0f;
+            const float lv = 5.0f + 250.0f * std::pow(norm, gamma);
+            lifted[i] = static_cast<std::uint8_t>(std::clamp(lv + 0.5f, 0.0f, 255.0f));
+        }
+    }
+
+    constexpr int kTiles = 8;
+    constexpr int kBins = 64;
+    std::array<std::array<float, kBins>, kTiles * kTiles> tile_cdf{};
+    for (int ty = 0; ty < kTiles; ++ty) {
+        const int y0 = (ty * h) / kTiles;
+        const int y1 = ((ty + 1) * h) / kTiles;
+        for (int tx = 0; tx < kTiles; ++tx) {
+            const int x0 = (tx * w) / kTiles;
+            const int x1 = ((tx + 1) * w) / kTiles;
+            std::array<int, kBins> th{};
+            int cnt = 0;
+            for (int y = y0; y < y1; ++y) {
+                const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+                for (int x = x0; x < x1; ++x) {
+                    ++th[static_cast<std::size_t>(lifted[row + static_cast<std::size_t>(x)] >> 2)];
+                    ++cnt;
+                }
+            }
+            if (cnt <= 0) continue;
+            const int clip = std::max(1, static_cast<int>(std::round(2.0 * static_cast<double>(cnt) / static_cast<double>(kBins))));
+            int excess = 0;
+            for (int b = 0; b < kBins; ++b) {
+                if (th[static_cast<std::size_t>(b)] > clip) {
+                    excess += th[static_cast<std::size_t>(b)] - clip;
+                    th[static_cast<std::size_t>(b)] = clip;
+                }
+            }
+            const int add_all = excess / kBins;
+            const int rem = excess - add_all * kBins;
+            for (int b = 0; b < kBins; ++b) th[static_cast<std::size_t>(b)] += add_all + (b < rem ? 1 : 0);
+            auto& cdf = tile_cdf[static_cast<std::size_t>(ty * kTiles + tx)];
+            int run = 0;
+            const float scale = 255.0f / static_cast<float>(cnt);
+            for (int b = 0; b < kBins; ++b) {
+                run += th[static_cast<std::size_t>(b)];
+                cdf[static_cast<std::size_t>(b)] = static_cast<float>(run) * scale;
+            }
+        }
+    }
+
+    const float tile_w = static_cast<float>(w) / static_cast<float>(kTiles);
+    const float tile_h = static_cast<float>(h) / static_cast<float>(kTiles);
+    for (int y = 0; y < h; ++y) {
+        const float fy = (static_cast<float>(y) + 0.5f) / tile_h - 0.5f;
+        const int ty0 = std::clamp(static_cast<int>(std::floor(fy)), 0, kTiles - 1);
+        const int ty1 = std::min(kTiles - 1, ty0 + 1);
+        const float wy = std::clamp(fy - static_cast<float>(ty0), 0.0f, 1.0f);
+        const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const float fx = (static_cast<float>(x) + 0.5f) / tile_w - 0.5f;
+            const int tx0 = std::clamp(static_cast<int>(std::floor(fx)), 0, kTiles - 1);
+            const int tx1 = std::min(kTiles - 1, tx0 + 1);
+            const float wx = std::clamp(fx - static_cast<float>(tx0), 0.0f, 1.0f);
+            const std::size_t idx = row + static_cast<std::size_t>(x);
+            const std::size_t bin = static_cast<std::size_t>(lifted[idx] >> 2);
+            const float c00 = tile_cdf[static_cast<std::size_t>(ty0 * kTiles + tx0)][bin];
+            const float c10 = tile_cdf[static_cast<std::size_t>(ty0 * kTiles + tx1)][bin];
+            const float c01 = tile_cdf[static_cast<std::size_t>(ty1 * kTiles + tx0)][bin];
+            const float c11 = tile_cdf[static_cast<std::size_t>(ty1 * kTiles + tx1)][bin];
+            const float eq = (c00 * (1.0f - wx) + c10 * wx) * (1.0f - wy) +
+                             (c01 * (1.0f - wx) + c11 * wx) * wy;
+            const float raw_l = static_cast<float>(lifted[idx]);
+            const float noise_gate = std::clamp((gray[idx] - 6.0f) / 16.0f, 0.0f, 1.0f);
+            const float blend = strength * 0.65f * noise_gate;
+            gray[idx] = std::clamp(raw_l * (1.0f - blend) + eq * blend, 0.0f, 255.0f);
+        }
+    }
+}
+
 MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
                                  int img_w,
                                  int img_h,
@@ -427,6 +539,9 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
             }
         }
     }
+
+    // Rescue PatchMatch ZNCC matching in low-light / dark interiors (original `view.rgb` stays untouched!)
+    enhance_mvs_low_light_gray(view.gray, view.w, view.h);
 
     return view;
 }
