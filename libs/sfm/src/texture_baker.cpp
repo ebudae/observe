@@ -1084,8 +1084,20 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
     struct AtlasTri {
         glm::vec2 a0, a1, a2;
         glm::dvec3 p0, p1, p2;
+        glm::vec3 d0{0.0f}, d1{0.0f}, d2{0.0f}; // Per-vertex harmonic seam color levelling offsets (Observe 1.4)
+        std::uint32_t lv0 = 0, lv1 = 0, lv2 = 0; // Local chart vertex indices for seam diffusion
     };
     std::vector<std::vector<AtlasTri>> chart_tris(charts.size());
+
+    // Step 4.9: Gather per-vertex multi-chart RGB consensus for seamless harmonic seam color levelling (Observe 1.4)
+    std::vector<glm::vec3> vert_seam_sum;
+    std::vector<std::uint16_t> vert_seam_cnt;
+    std::vector<std::vector<std::uint32_t>> chart_old_verts(charts.size());
+    std::vector<std::vector<glm::vec3>> chart_vert_rgb(charts.size());
+    if (opts.equalize_exposure && charts.size() >= 2) {
+        vert_seam_sum.assign(nv, glm::vec3(0.0f));
+        vert_seam_cnt.assign(nv, 0u);
+    }
 
     for (std::size_t ci = 0; ci < charts.size(); ++ci) {
         const Chart& ch = charts[ci];
@@ -1144,16 +1156,19 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
         }
 
         const TexView& v = views[static_cast<std::size_t>(ch.view_idx)];
+        const glm::vec3 v_gain = view_gain[static_cast<std::size_t>(ch.view_idx)];
         const float ox = static_cast<float>(ch.pack_x + gutter);
         const float oy = static_cast<float>(ch.pack_y + gutter);
         const float max_ax = static_cast<float>(ch.pack_x + ch.pack_w - gutter);
         const float max_ay = static_cast<float>(ch.pack_y + ch.pack_h - gutter);
 
         std::unordered_map<std::uint32_t, std::uint32_t> local_vmap;
+        std::unordered_map<std::uint32_t, std::uint32_t> local_cidx;
         local_vmap.reserve(ch.faces.size() * 2);
+        local_cidx.reserve(ch.faces.size() * 2);
         chart_tris[ci].reserve(ch.faces.size());
 
-        auto map_chart_vert = [&](std::uint32_t old_v, glm::vec2& out_apx) -> std::uint32_t {
+        auto map_chart_vert = [&](std::uint32_t old_v, glm::vec2& out_apx, std::uint32_t& out_lv) -> std::uint32_t {
             const glm::dvec3 Xc = v.ext.world_to_cam(glm::dvec3(input_mesh.vertices[old_v]));
             const glm::dvec2 p = (Xc.z < -1e-4) ? v.K.project_cam(Xc) : glm::dvec2(ch.u_min, ch.v_min);
             const float pu = std::clamp(static_cast<float>(p.x), ch.u_min, ch.u_max);
@@ -1162,13 +1177,28 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
             out_apx.y = std::clamp(oy + (pv - ch.v_min) * pack_scale, oy, max_ay);
 
             auto it = local_vmap.find(old_v);
-            if (it != local_vmap.end()) return it->second;
+            if (it != local_vmap.end()) {
+                out_lv = local_cidx[old_v];
+                return it->second;
+            }
             const auto new_v = static_cast<std::uint32_t>(out_mesh.vertices.size());
             out_mesh.vertices.push_back(input_mesh.vertices[old_v]);
             if (has_in_norm) out_mesh.normals.push_back(input_mesh.normals[old_v]);
             if (has_in_col) out_mesh.colors.push_back(input_mesh.colors[old_v]);
             out_mesh.uvs.emplace_back(out_apx.x * inv_atlas, out_apx.y * inv_atlas);
             local_vmap.emplace(old_v, new_v);
+
+            out_lv = static_cast<std::uint32_t>(chart_old_verts[ci].size());
+            local_cidx.emplace(old_v, out_lv);
+            if (!vert_seam_cnt.empty()) {
+                chart_old_verts[ci].push_back(old_v);
+                const glm::vec3 c_samp = glm::clamp(
+                    sample_view_rgb_bilinear(v, static_cast<float>(p.x), static_cast<float>(p.y)) * v_gain,
+                    glm::vec3(0.0f), glm::vec3(1.0f));
+                chart_vert_rgb[ci].push_back(c_samp);
+                vert_seam_sum[old_v] += c_samp;
+                if (vert_seam_cnt[old_v] < 65535u) ++vert_seam_cnt[old_v];
+            }
             return new_v;
         };
 
@@ -1177,15 +1207,75 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
             const auto i1 = input_mesh.indices[f * 3 + 1];
             const auto i2 = input_mesh.indices[f * 3 + 2];
             glm::vec2 a0, a1, a2;
-            const std::uint32_t n0 = map_chart_vert(i0, a0);
-            const std::uint32_t n1 = map_chart_vert(i1, a1);
-            const std::uint32_t n2 = map_chart_vert(i2, a2);
+            std::uint32_t lv0 = 0, lv1 = 0, lv2 = 0;
+            const std::uint32_t n0 = map_chart_vert(i0, a0, lv0);
+            const std::uint32_t n1 = map_chart_vert(i1, a1, lv1);
+            const std::uint32_t n2 = map_chart_vert(i2, a2, lv2);
             out_mesh.indices.push_back(n0);
             out_mesh.indices.push_back(n1);
             out_mesh.indices.push_back(n2);
-            chart_tris[ci].push_back({a0, a1, a2, glm::dvec3(input_mesh.vertices[i0]),
-                                      glm::dvec3(input_mesh.vertices[i1]), glm::dvec3(input_mesh.vertices[i2])});
+            AtlasTri at;
+            at.a0 = a0; at.a1 = a1; at.a2 = a2;
+            at.p0 = glm::dvec3(input_mesh.vertices[i0]);
+            at.p1 = glm::dvec3(input_mesh.vertices[i1]);
+            at.p2 = glm::dvec3(input_mesh.vertices[i2]);
+            at.lv0 = lv0; at.lv1 = lv1; at.lv2 = lv2;
+            chart_tris[ci].push_back(at);
         }
+    }
+
+    // Solve per-chart harmonic seam color levelling (eliminates brightness steps across chart borders while preserving 100% sharp photo detail!)
+    if (!vert_seam_cnt.empty()) {
+        parallel_for_tex(charts.size(), opts.max_threads, cancel_flag, [&](std::size_t ci) {
+            if (charts[ci].view_idx < 0 || chart_old_verts[ci].empty()) return;
+            const std::size_t nlv = chart_old_verts[ci].size();
+            std::vector<glm::vec3> delta(nlv, glm::vec3(0.0f));
+            std::vector<std::uint8_t> pinned(nlv, 0u);
+            bool any_seam = false;
+
+            for (std::size_t lv = 0; lv < nlv; ++lv) {
+                const std::uint32_t old_v = chart_old_verts[ci][lv];
+                if (vert_seam_cnt[old_v] < 2u) continue;
+                const glm::vec3 c_mean = vert_seam_sum[old_v] / static_cast<float>(vert_seam_cnt[old_v]);
+                const glm::vec3 diff = c_mean - chart_vert_rgb[ci][lv];
+                const float max_d = std::max({std::abs(diff.r), std::abs(diff.g), std::abs(diff.b)});
+                // Gate extreme shadow/occlusion mismatches (>0.38) softly so shadows never bleed across silhouettes
+                if (max_d <= 0.38f) {
+                    delta[lv] = glm::clamp(diff, glm::vec3(-0.20f), glm::vec3(0.20f));
+                    pinned[lv] = 1u;
+                    any_seam = true;
+                }
+            }
+
+            if (any_seam) {
+                std::vector<std::vector<std::uint32_t>> lv_adj(nlv);
+                for (const auto& at : chart_tris[ci]) {
+                    if (at.lv0 < nlv && at.lv1 < nlv && at.lv2 < nlv) {
+                        lv_adj[at.lv0].push_back(at.lv1); lv_adj[at.lv0].push_back(at.lv2);
+                        lv_adj[at.lv1].push_back(at.lv0); lv_adj[at.lv1].push_back(at.lv2);
+                        lv_adj[at.lv2].push_back(at.lv0); lv_adj[at.lv2].push_back(at.lv1);
+                    }
+                }
+                std::vector<glm::vec3> next_d = delta;
+                for (int pass = 0; pass < 8; ++pass) {
+                    for (std::size_t lv = 0; lv < nlv; ++lv) {
+                        if (pinned[lv] || lv_adj[lv].empty()) continue;
+                        glm::vec3 sum(0.0f);
+                        for (std::uint32_t nb : lv_adj[lv]) sum += delta[nb];
+                        next_d[lv] = (sum / static_cast<float>(lv_adj[lv].size())) * 0.84f;
+                    }
+                    delta.swap(next_d);
+                }
+            }
+
+            for (auto& at : chart_tris[ci]) {
+                at.d0 = (at.lv0 < nlv) ? delta[at.lv0] : glm::vec3(0.0f);
+                at.d1 = (at.lv1 < nlv) ? delta[at.lv1] : glm::vec3(0.0f);
+                at.d2 = (at.lv2 < nlv) ? delta[at.lv2] : glm::vec3(0.0f);
+            }
+            chart_old_verts[ci].clear();
+            chart_vert_rgb[ci].clear();
+        });
     }
 
     // Parallel lock-free rasterization per chart (each chart owns a strictly disjoint atlas rectangle!)
@@ -1238,9 +1328,10 @@ TextureBakeResult bake_mesh_texture_core(const std::string& group_id,
                     const glm::dvec3 Xc = v.ext.world_to_cam(P);
                     if (Xc.z >= -1e-4) continue;
                     const glm::dvec2 sp = v.K.project_cam(Xc);
+                    const glm::vec3 seam_delta = w0 * t.d0 + w1 * t.d1 + w2 * t.d2;
                     const glm::vec3 rgb = glm::clamp(
                         sample_view_rgb_bilinear(v, static_cast<float>(sp.x), static_cast<float>(sp.y)) *
-                            view_gain[static_cast<std::size_t>(ch.view_idx)],
+                            view_gain[static_cast<std::size_t>(ch.view_idx)] + seam_delta,
                         glm::vec3(0.0f), glm::vec3(1.0f));
                     const std::size_t o = row + static_cast<std::size_t>(px);
                     atlas_rgb[o * 3 + 0] = static_cast<std::uint8_t>(std::clamp(std::lround(rgb.r * 255.0f), 0L, 255L));

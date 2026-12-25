@@ -1781,6 +1781,9 @@ MeshReconstructResult MeshReconstructor::reconstruct_group_mesh(
         for (const auto& pid : isl.photo_ids) photo_island[pid] = isl.id;
     }
 
+    const glm::dvec3 roi_min_w = glm::min(opts.roi_min, opts.roi_max);
+    const glm::dvec3 roi_max_w = glm::max(opts.roi_min, opts.roi_max);
+
     // Partition points by island_id so each SfM island gets its OWN tight full-resolution TSDF volume!
     std::vector<std::string> island_order;
     std::unordered_map<std::string, std::vector<EnvironmentPoint>> pts_by_island;
@@ -1789,6 +1792,13 @@ MeshReconstructResult MeshReconstructor::reconstruct_group_mesh(
             if (pt.island_id != opts.target_island_id) continue;
         } else if (!pt.island_id.empty() && hidden_islands.count(pt.island_id)) {
             continue;
+        }
+        if (opts.use_roi_box) {
+            if (pt.position.x < roi_min_w.x || pt.position.x > roi_max_w.x ||
+                pt.position.y < roi_min_w.y || pt.position.y > roi_max_w.y ||
+                pt.position.z < roi_min_w.z || pt.position.z > roi_max_w.z) {
+                continue;
+            }
         }
         // Rule R-05: Honor semantic include_in_mesh policy
         if (!project.effective_policy(grp->id, pt.semantic_class).include_in_mesh) continue;

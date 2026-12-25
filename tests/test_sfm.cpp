@@ -561,6 +561,44 @@ void test_end_to_end_multiview_sfm_and_additive() {
               "Observe 1.3 calibration gate rejects noisy/uncalibrated monocular depth (cal=" +
               std::to_string(bad_mvs.ai_depth_views_calibrated) + ", ai_pts=" +
               std::to_string(bad_mvs.ai_filled_points) + ")");
+
+        // 3. Observe 1.4 3D Reconstruction Region (Focus Box ROI Optical Virtual Crop)
+        // Compute tight ROI box around central 40% of SfM sparse cloud in reconstructed frame
+        glm::dvec3 smin(1e30), smax(-1e30);
+        for (const auto& pt : proj.find_group("grp-desk")->environment.points) {
+            smin = glm::min(smin, pt.position);
+            smax = glm::max(smax, pt.position);
+        }
+        const glm::dvec3 scenter = 0.5 * (smin + smax);
+        const glm::dvec3 shalf = glm::max((smax - smin) * 0.28, glm::dvec3(0.25));
+        MvsDenseOptions roi_opts;
+        roi_opts.max_image_dim = 640; // Full native resolution inside optical virtual crop!
+        roi_opts.iterations = 3;
+        roi_opts.use_roi_box = true;
+        roi_opts.roi_min = scenter - shalf;
+        roi_opts.roi_max = scenter + shalf;
+        const MvsDenseResult roi_mvs = MvsDenseEngine::reconstruct_dense_from_rgba(proj, "grp-desk", views7, roi_opts);
+        bool roi_all_inside = !roi_mvs.dense_points.empty();
+        for (const auto& pt : roi_mvs.dense_points) {
+            if (pt.position.x < roi_opts.roi_min.x - 1e-4 || pt.position.x > roi_opts.roi_max.x + 1e-4 ||
+                pt.position.y < roi_opts.roi_min.y - 1e-4 || pt.position.y > roi_opts.roi_max.y + 1e-4 ||
+                pt.position.z < roi_opts.roi_min.z - 1e-4 || pt.position.z > roi_opts.roi_max.z + 1e-4) {
+                roi_all_inside = false;
+                break;
+            }
+        }
+        check(roi_mvs.success && roi_mvs.dense_points.size() >= 400 && roi_all_inside,
+              "Observe 1.4 ROI Optical Virtual Crop reconstructs strictly inside 3D box at native res (pts=" +
+              std::to_string(roi_mvs.dense_points.size()) + ")");
+
+        // Out-of-frustum ROI box skips all 7 cameras cleanly
+        MvsDenseOptions off_roi = roi_opts;
+        off_roi.roi_min = {500.0, 500.0, 500.0};
+        off_roi.roi_max = {502.0, 502.0, 502.0};
+        const MvsDenseResult off_res = MvsDenseEngine::reconstruct_dense_from_rgba(proj, "grp-desk", views7, off_roi);
+        check(!off_res.success && off_res.views_skipped_outside_roi == 7,
+              "Observe 1.4 ROI frustum filter cleanly skips all out-of-view cameras (skipped=" +
+              std::to_string(off_res.views_skipped_outside_roi) + "/7)");
     }
 
     apply_mvs_dense_to_project(proj, "grp-desk", mvs_res);

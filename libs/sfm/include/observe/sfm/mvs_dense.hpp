@@ -36,7 +36,10 @@ struct MvsDenseOptions {
     bool enable_coarse_to_fine = true;    // 2-level pyramid (0.5x -> 1.0x) fills smooth/low-texture walls & tabletops (Observe 1.1)
     bool enable_ai_depth_fill = true;     // Metric-calibrated monocular depth fills smooth/dark MVS holes (Observe 1.3)
     MonoDepthCallback mono_depth_cb;      // Optional callback (e.g. Depth Anything V2 Small Apache-2.0); nullptr = pure classical MVS
-    int max_threads = 0;              // 0 = auto (clamped 1..8)
+    bool use_roi_box = false;             // 3D Reconstruction Region / Focus Box (Observe 1.4 — native-res optical virtual crop!)
+    glm::dvec3 roi_min{-1e9, -1e9, -1e9}; // World-space AABB min when use_roi_box == true
+    glm::dvec3 roi_max{ 1e9,  1e9,  1e9}; // World-space AABB max when use_roi_box == true
+    int max_threads = 0;              // 0 = auto (clamped 1..16)
 };
 
 struct MvsDenseResult {
@@ -50,6 +53,7 @@ struct MvsDenseResult {
     // Oriented, semantic, full-RGB dense 3D point cloud (normals oriented toward observing cameras)
     std::vector<observe::core::EnvironmentPoint> dense_points;
     std::size_t views_processed = 0;
+    std::size_t views_skipped_outside_roi = 0;
     std::size_t ai_depth_views_calibrated = 0;
     std::size_t ai_filled_points = 0;
     double elapsed_seconds = 0.0;

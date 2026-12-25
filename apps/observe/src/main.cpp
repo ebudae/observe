@@ -178,10 +178,11 @@ struct AppState {
     float viewport_exposure = 1.0f; // Real-time 3D preview exposure boost (0.5x..3.2x for low-light scans)
 
     // Mesh, MVS & UV Texture quality controls (Inspector -> Modelos)
-    int mvs_quality_preset = 1; // 0 = Rápido (400px/140k), 1 = Alto (540px/240k), 2 = Ultra (720px/350k)
+    int mvs_quality_preset = 1; // 0 = Rápido (480px/200k), 1 = Alto (640px/500k), 2 = Ultra (960px/1M), 3 = Estudio (1440px/2M)
     bool mvs_coarse_to_fine = true;
     bool mvs_enable_ai_depth_fill = true; // Depth Anything V2 Small (Apache-2.0) metric-calibrated hole-filling (Observe 1.3)
-    int mesh_grid_resolution = 176;
+    bool mvs_use_crop_box_roi = false;    // 3D Reconstruction Region / Focus Box at native resolution (Observe 1.4)
+    int mesh_grid_resolution = 224;
     int mesh_taubin_iterations = 8;
     int mesh_max_hole_edges = 48;
     int mesh_qem_target_tris = 40000;
@@ -1236,17 +1237,30 @@ bool action_start_dense_mvs(AppState& state) {
     opts.enable_coarse_to_fine = state.mvs_coarse_to_fine;
     opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
     if (state.mvs_quality_preset == 0) {
-        opts.max_image_dim = 400;
-        opts.max_output_points = 140000;
+        opts.max_image_dim = 480;
+        opts.max_output_points = 200000;
         opts.iterations = 3;
     } else if (state.mvs_quality_preset == 2) {
-        opts.max_image_dim = 720;
-        opts.max_output_points = 350000;
+        opts.max_image_dim = 960;
+        opts.max_output_points = 1000000;
+        opts.iterations = 4;
+    } else if (state.mvs_quality_preset == 3) {
+        opts.max_image_dim = 1440;
+        opts.max_output_points = 2000000;
         opts.iterations = 4;
     } else {
-        opts.max_image_dim = 540;
-        opts.max_output_points = 240000;
+        opts.max_image_dim = 640;
+        opts.max_output_points = 500000;
         opts.iterations = 3;
+    }
+    if (state.crop_box_enabled && state.mvs_use_crop_box_roi) {
+        opts.use_roi_box = true;
+        opts.roi_min = glm::min(glm::dvec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
+                                glm::dvec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
+        opts.roi_max = glm::max(glm::dvec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
+                                glm::dvec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
+        // Optical Virtual Crop keeps ROI views compact, so automatically push native resolution (1280..1920px)!
+        opts.max_image_dim = std::max(opts.max_image_dim, (state.mvs_quality_preset >= 2) ? 1920 : 1280);
     }
     state.sfm_job_project_id = state.project.id;
     const bool started = state.sfm_runner.start_dense_mvs(
@@ -1255,7 +1269,9 @@ bool action_start_dense_mvs(AppState& state) {
         path_from_utf8(state.project.root_directory),
         opts);
     if (started) {
-        state.log("Iniciando Nube Densa (PatchMatch MVS Semántico) sobre '" + target_group->name +
+        state.log(std::string("Iniciando Nube Densa ") +
+                  (opts.use_roi_box ? "(Zona 3D ROI Nativa " : "(PatchMatch MVS Semántico ") +
+                  std::to_string(opts.max_image_dim) + "px) sobre '" + target_group->name +
                   "' (" + std::to_string(reg_photos) + " cámaras registradas)...");
     }
     return started;
@@ -1277,12 +1293,19 @@ bool action_start_mesh_reconstruct(AppState& state) {
     }
 
     observe::sfm::MeshReconstructOptions opts;
-    opts.grid_resolution = std::clamp(state.mesh_grid_resolution, 64, 384);
+    opts.grid_resolution = std::clamp(state.mesh_grid_resolution, 64, 512);
     opts.taubin_iterations = std::clamp(state.mesh_taubin_iterations, 0, 20);
     opts.max_hole_edges = std::clamp(state.mesh_max_hole_edges, 0, 96);
     opts.reestimate_coherent_normals = state.mesh_clean_normals_and_shards;
     opts.filter_outliers = state.mesh_clean_normals_and_shards;
     opts.remove_small_components = state.mesh_clean_normals_and_shards;
+    if (state.crop_box_enabled && state.mvs_use_crop_box_roi) {
+        opts.use_roi_box = true;
+        opts.roi_min = glm::min(glm::dvec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
+                                glm::dvec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
+        opts.roi_max = glm::max(glm::dvec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
+                                glm::dvec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
+    }
     state.sfm_job_project_id = state.project.id;
     const bool started = state.sfm_runner.start_mesh_reconstruct(
         state.project,
@@ -1637,6 +1660,7 @@ int main(int argc, char* argv[]) {
     bool smoke_test = false;
     bool ui_test = false;
     bool run_sfm_cli = false;
+    bool rebuild_mvs_cli = false;
     std::filesystem::path project_to_load;
     std::filesystem::path run_folder_path;
     std::filesystem::path run_video_path;
@@ -1644,6 +1668,11 @@ int main(int argc, char* argv[]) {
     std::filesystem::path run_folder_out;
     std::filesystem::path test_ai_image_path;
     std::string run_folder_quality = "high";
+    int cli_tsdf_res = 0;
+    int cli_atlas_sz = 0;
+    bool cli_use_roi = false;
+    glm::dvec3 cli_roi_min{0.0};
+    glm::dvec3 cli_roi_max{0.0};
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -1653,6 +1682,8 @@ int main(int argc, char* argv[]) {
             ui_test = true;
         } else if (arg == "--run-sfm") {
             run_sfm_cli = true;
+        } else if (arg == "--rebuild-mvs") {
+            rebuild_mvs_cli = true;
         } else if (arg == "--project") {
             if (i + 1 >= argc) {
                 std::cerr << "--project requires a file path argument\n";
@@ -1680,6 +1711,19 @@ int main(int argc, char* argv[]) {
             if (i + 1 < argc) run_folder_out = path_from_utf8(argv[++i]);
         } else if (arg == "--quality") {
             if (i + 1 < argc) run_folder_quality = argv[++i];
+        } else if (arg == "--tsdf") {
+            if (i + 1 < argc) cli_tsdf_res = std::clamp(std::atoi(argv[++i]), 64, 512);
+        } else if (arg == "--atlas") {
+            if (i + 1 < argc) cli_atlas_sz = std::clamp(std::atoi(argv[++i]), 512, 4096);
+        } else if (arg == "--roi") {
+            if (i + 1 < argc) {
+                double v[6]{};
+                if (std::sscanf(argv[++i], "%lf,%lf,%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6) {
+                    cli_roi_min = glm::min(glm::dvec3(v[0], v[1], v[2]), glm::dvec3(v[3], v[4], v[5]));
+                    cli_roi_max = glm::max(glm::dvec3(v[0], v[1], v[2]), glm::dvec3(v[3], v[4], v[5]));
+                    cli_use_roi = true;
+                }
+            }
         } else if (arg == "--no-ai-depth") {
             state.mvs_enable_ai_depth_fill = false;
         } else if (arg == "--test-ai") {
@@ -1861,11 +1905,19 @@ int main(int argc, char* argv[]) {
             }
         }
         if (run_folder_quality == "fast") {
-            mvs_opts.max_image_dim = 400; mvs_opts.max_output_points = 140000; mvs_opts.iterations = 3;
+            mvs_opts.max_image_dim = 480; mvs_opts.max_output_points = 200000; mvs_opts.iterations = 3;
         } else if (run_folder_quality == "ultra") {
-            mvs_opts.max_image_dim = 720; mvs_opts.max_output_points = 350000; mvs_opts.iterations = 4;
+            mvs_opts.max_image_dim = 960; mvs_opts.max_output_points = 1000000; mvs_opts.iterations = 4;
+        } else if (run_folder_quality == "studio") {
+            mvs_opts.max_image_dim = 1440; mvs_opts.max_output_points = 2000000; mvs_opts.iterations = 4;
         } else {
-            mvs_opts.max_image_dim = 540; mvs_opts.max_output_points = 240000; mvs_opts.iterations = 3;
+            mvs_opts.max_image_dim = 640; mvs_opts.max_output_points = 500000; mvs_opts.iterations = 3;
+        }
+        if (cli_use_roi) {
+            mvs_opts.use_roi_box = true;
+            mvs_opts.roi_min = cli_roi_min;
+            mvs_opts.roi_max = cli_roi_max;
+            mvs_opts.max_image_dim = std::max(mvs_opts.max_image_dim, (run_folder_quality == "ultra" || run_folder_quality == "studio") ? 1920 : 1280);
         }
         const auto mvs_res = observe::sfm::MvsDenseEngine::reconstruct_dense_group(
             state.project, "grp-01", path_from_utf8(state.project.root_directory), mvs_opts);
@@ -1875,8 +1927,14 @@ int main(int argc, char* argv[]) {
         }
 
         observe::sfm::MeshReconstructOptions mesh_opts;
-        mesh_opts.grid_resolution = 176;
+        mesh_opts.grid_resolution = (cli_tsdf_res > 0) ? cli_tsdf_res
+            : (run_folder_quality == "studio" ? 384 : (run_folder_quality == "ultra" ? 304 : 224));
         mesh_opts.taubin_iterations = 8;
+        if (cli_use_roi) {
+            mesh_opts.use_roi_box = true;
+            mesh_opts.roi_min = cli_roi_min;
+            mesh_opts.roi_max = cli_roi_max;
+        }
         const auto mesh_res = observe::sfm::MeshReconstructor::reconstruct_group_mesh(state.project, "grp-01", mesh_opts);
         for (const auto& l : mesh_res.logs) std::cout << "[Mesh] " << l << "\n";
         if (mesh_res.success) {
@@ -1904,7 +1962,8 @@ int main(int argc, char* argv[]) {
         bool textured_ok = false;
         if (mesh_res.success) {
             observe::sfm::TextureBakeOptions tex_opts;
-            tex_opts.atlas_size = 2048;
+            tex_opts.atlas_size = (cli_atlas_sz > 0) ? cli_atlas_sz
+                : ((run_folder_quality == "ultra" || run_folder_quality == "studio") ? 4096 : 2048);
             const std::filesystem::path out_png = out_proj.parent_path() /
                 (sanitize_filename_component(path_to_utf8(out_proj.stem())) + "_albedo.png");
             const auto tex_res = observe::sfm::MeshTextureBaker::bake_group_mesh_texture(
@@ -1974,6 +2033,112 @@ int main(int argc, char* argv[]) {
         return rc;
     }
 
+    if (rebuild_mvs_cli) {
+        if (state.project.groups.empty()) {
+            std::cerr << "[MVS CLI] No groups in loaded project.\n";
+            shutdown_logging();
+            return 1;
+        }
+        const std::string gid = state.project.groups[state.active_group_idx].id;
+        observe::sfm::MvsDenseOptions mvs_opts;
+        mvs_opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
+        if (mvs_opts.enable_ai_depth_fill) {
+            const AiVisionStatus ai_st = AiVisionEngine::instance().status();
+            if (ai_st.onnx_compiled && ai_st.depth_model_present) {
+                static_assert(sizeof(glm::vec3) == 3u * sizeof(float), "glm::vec3 must be 3 packed floats");
+                mvs_opts.mono_depth_cb = [](const std::string& /*photo_id*/,
+                                            const glm::vec3* rgb01,
+                                            int w,
+                                            int h,
+                                            std::vector<float>& out_rel_inv_depth) -> bool {
+                    if (!rgb01 || w <= 2 || h <= 2) return false;
+                    AiDepthResult dres = AiVisionEngine::instance().estimate_depth_rgb_f32(
+                        reinterpret_cast<const float*>(rgb01), w, h, w, h);
+                    if (!dres.ok || dres.rel_inv_depth.size() != static_cast<std::size_t>(w) * static_cast<std::size_t>(h)) {
+                        return false;
+                    }
+                    out_rel_inv_depth = std::move(dres.rel_inv_depth);
+                    return true;
+                };
+            }
+        }
+        if (run_folder_quality == "fast") {
+            mvs_opts.max_image_dim = 480; mvs_opts.max_output_points = 200000; mvs_opts.iterations = 3;
+        } else if (run_folder_quality == "ultra") {
+            mvs_opts.max_image_dim = 960; mvs_opts.max_output_points = 1000000; mvs_opts.iterations = 4;
+        } else if (run_folder_quality == "studio") {
+            mvs_opts.max_image_dim = 1440; mvs_opts.max_output_points = 2000000; mvs_opts.iterations = 4;
+        } else {
+            mvs_opts.max_image_dim = 640; mvs_opts.max_output_points = 500000; mvs_opts.iterations = 3;
+        }
+        if (cli_use_roi) {
+            mvs_opts.use_roi_box = true;
+            mvs_opts.roi_min = cli_roi_min;
+            mvs_opts.roi_max = cli_roi_max;
+            mvs_opts.max_image_dim = std::max(mvs_opts.max_image_dim, (run_folder_quality == "ultra" || run_folder_quality == "studio") ? 1920 : 1280);
+        }
+        const auto mvs_res = observe::sfm::MvsDenseEngine::reconstruct_dense_group(
+            state.project, gid, path_from_utf8(state.project.root_directory), mvs_opts);
+        for (const auto& l : mvs_res.logs) std::cout << "[MVS] " << l << "\n";
+        if (!mvs_res.success) {
+            std::cerr << "[MVS ERROR] " << mvs_res.error << "\n";
+            shutdown_logging();
+            return 1;
+        }
+        observe::sfm::apply_mvs_dense_to_project(state.project, gid, mvs_res);
+
+        observe::sfm::MeshReconstructOptions mesh_opts;
+        mesh_opts.grid_resolution = (cli_tsdf_res > 0) ? cli_tsdf_res
+            : (run_folder_quality == "studio" ? 384 : (run_folder_quality == "ultra" ? 304 : 224));
+        mesh_opts.taubin_iterations = 8;
+        if (cli_use_roi) {
+            mesh_opts.use_roi_box = true;
+            mesh_opts.roi_min = cli_roi_min;
+            mesh_opts.roi_max = cli_roi_max;
+        }
+        const auto mesh_res = observe::sfm::MeshReconstructor::reconstruct_group_mesh(state.project, gid, mesh_opts);
+        for (const auto& l : mesh_res.logs) std::cout << "[Mesh] " << l << "\n";
+        if (mesh_res.success) {
+            observe::sfm::apply_mesh_result_to_project(state.project, gid, mesh_res);
+        }
+
+        const std::filesystem::path out_proj = run_folder_out.empty() ? project_to_load : run_folder_out;
+        bool textured_ok = false;
+        if (mesh_res.success) {
+            observe::sfm::TextureBakeOptions tex_opts;
+            tex_opts.atlas_size = (cli_atlas_sz > 0) ? cli_atlas_sz
+                : ((run_folder_quality == "ultra" || run_folder_quality == "studio") ? 4096 : 2048);
+            const std::filesystem::path out_png = out_proj.parent_path() /
+                (sanitize_filename_component(path_to_utf8(out_proj.stem())) + "_albedo.png");
+            const auto tex_res = observe::sfm::MeshTextureBaker::bake_group_mesh_texture(
+                state.project, gid, out_proj.parent_path(), out_png, tex_opts);
+            for (const auto& l : tex_res.logs) std::cout << "[Texture] " << l << "\n";
+            if (tex_res.success) {
+                observe::sfm::apply_texture_bake_to_project(state.project, gid, tex_res);
+                textured_ok = true;
+            }
+        }
+
+        std::string serr;
+        if (save_project_file(state.project, out_proj, &serr)) {
+            std::cout << "[CLI] Saved project: " << path_to_utf8(out_proj) << "\n";
+        } else {
+            std::cerr << "[CLI ERROR] Save failed: " << serr << "\n";
+        }
+        if (mesh_res.success && !state.project.groups[state.active_group_idx].models.empty()) {
+            const auto& final_preview = state.project.groups[state.active_group_idx].models.back().preview;
+            auto out_glb = out_proj;
+            out_glb.replace_extension(".glb");
+            std::string perr;
+            if (observe::sfm::export_mesh_glb(final_preview, out_glb, &perr, out_proj.parent_path())) {
+                std::cout << "[CLI] Exported GLB" << (textured_ok ? " (embedded PNG)" : "")
+                          << ": " << path_to_utf8(out_glb) << "\n";
+            }
+        }
+        shutdown_logging();
+        return 0;
+    }
+
     if (run_sfm_cli) {
         if (state.project.groups.empty()) {
             std::cerr << "[SfM CLI] No groups in project.\n";
@@ -2040,7 +2205,7 @@ int main(int argc, char* argv[]) {
             return action_start_sfm(state, additive);
         };
         cbs.run_mvs = [&](int quality_preset) -> bool {
-            state.mvs_quality_preset = std::clamp(quality_preset, 0, 2);
+            state.mvs_quality_preset = std::clamp(quality_preset, 0, 3);
             return action_start_dense_mvs(state);
         };
         cbs.run_mesh = [&](int grid_resolution, int taubin_iterations) -> bool {
@@ -2101,7 +2266,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 1.3 — Fotogrametría Studio (Depth V2 + ADE20K + MobileSAM + Bit-Tensor + MVS + Vídeo)",
+        "Observe 1.4 — Fotogrametría Studio (Zona 3D Nativa + Depth V2 8x8 + Seam Levelling + Bit-Tensor)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -4658,15 +4823,16 @@ int main(int argc, char* argv[]) {
                     const StudioThemeColors& tc = state.theme.colors;
                     if (begin_studio_card(state.theme, "##mod_pipe_card", "Pipeline de Reconstrucción")) {
                         const char* mvs_presets[] = {
-                            "Rápido (400px, máx 140k pts)",
-                            "Alto (540px, máx 240k pts)",
-                            "Ultra (720px, máx 350k pts)"
+                            "Rápido (480px, máx 200k pts)",
+                            "Alto (640px, máx 500k pts)",
+                            "Ultra (960px, máx 1.0M pts)",
+                            "Estudio / Nativo (1440px, máx 2.0M pts)"
                         };
-                        ImGui::Combo("Calidad MVS", &state.mvs_quality_preset, mvs_presets, 3);
+                        ImGui::Combo("Calidad MVS", &state.mvs_quality_preset, mvs_presets, 4);
                         ImGui::Checkbox("MVS Piramidal 0.5x->1.0x (superficies lisas)", &state.mvs_coarse_to_fine);
                         ImGui::Checkbox("Relleno IA huecos (Depth Anything V2 Small)", &state.mvs_enable_ai_depth_fill);
                         if (ImGui::IsItemHovered()) {
-                            ImGui::SetTooltip("Calibra Depth Anything V2 Small (Apache-2.0) con anclas SfM/MVS por vista\npara cerrar paredes lisas, mesas y zonas oscuras sin alterar el MVS clásico.");
+                            ImGui::SetTooltip("Calibra Depth Anything V2 Small (Apache-2.0) con anclas SfM/MVS + malla 8x8\npara cerrar paredes lisas, mesas y zonas oscuras sin alterar el MVS clásico.");
                         }
                         if (state.mvs_enable_ai_depth_fill) {
                             const AiVisionStatus dst = AiVisionEngine::instance().status();
@@ -4681,7 +4847,15 @@ int main(int argc, char* argv[]) {
                                 ImGui::EndDisabled();
                             }
                         }
-                        ImGui::SliderInt("Resolución TSDF", &state.mesh_grid_resolution, 96, 384, "%d vox");
+                        ImGui::Checkbox("Limitar MVS/TSDF a Caja 3D (zoom nativo 1080p)", &state.mvs_use_crop_box_roi);
+                        if (state.mvs_use_crop_box_roi && !state.crop_box_enabled) {
+                            state.crop_box_enabled = true;
+                            fit_crop_box_to_active_group(state);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Estilo RealityCapture: filtra automáticamente solo los frames que ven tu Caja de Recorte 3D,\nprocesa ese recorte a resolución nativa (1280-1920px) y concentra 100%% de los voxeles en ese objeto.");
+                        }
+                        ImGui::SliderInt("Resolución TSDF", &state.mesh_grid_resolution, 96, 512, "%d vox");
                         ImGui::SliderInt("Suavizado Taubin", &state.mesh_taubin_iterations, 0, 16);
                         ImGui::SliderInt("Cierre huecos", &state.mesh_max_hole_edges, 0, 80, "%d aristas");
                         ImGui::Checkbox("Limpiar ruido, normales PCA y fragmentos", &state.mesh_clean_normals_and_shards);
@@ -4726,8 +4900,20 @@ int main(int argc, char* argv[]) {
                                 fit_crop_box_to_active_group(state);
                             }
                             ImGui::SameLine();
+                            if (ImGui::SmallButton("Encoger 50%")) {
+                                for (int a = 0; a < 3; ++a) {
+                                    const float c = 0.5f * (state.crop_min[a] + state.crop_max[a]);
+                                    const float h = 0.25f * std::max(0.10f, state.crop_max[a] - state.crop_min[a]);
+                                    state.crop_min[a] = c - h;
+                                    state.crop_max[a] = c + h;
+                                }
+                            }
                             ImGui::BeginDisabled(busy_mod);
-                            if (studio_danger_button(tc, "Recortar Malla y Nube", ImVec2(0, 0), true)) {
+                            if (studio_accent_button(tc, "Reconstruir Zona 3D en Alta Res (MVS ROI)", ImVec2(-1.0f, 0.0f))) {
+                                state.mvs_use_crop_box_roi = true;
+                                action_start_dense_mvs(state);
+                            }
+                            if (studio_danger_button(tc, "Recortar Malla y Nube actual", ImVec2(-1.0f, 0.0f), true)) {
                                 action_apply_crop_box(state);
                             }
                             ImGui::EndDisabled();

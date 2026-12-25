@@ -146,6 +146,9 @@ struct MvsView {
     float d_min = 0.2f;
     float d_max = 10.0f;
     float d_med = 2.0f;
+    bool has_roi_depth = false;
+    float roi_dmin = 0.05f;
+    float roi_dmax = 10.0f;
 
     std::vector<float> gray;
     std::vector<glm::vec3> rgb;
@@ -312,6 +315,111 @@ void enhance_mvs_low_light_gray(std::vector<float>& gray, int w, int h) {
     }
 }
 
+struct RoiScreenCrop {
+    bool visible = false;
+    int x0 = 0;
+    int y0 = 0;
+    int w = 0;
+    int h = 0;
+    float d_min = 0.05f;
+    float d_max = 10.0f;
+};
+
+RoiScreenCrop compute_roi_screen_crop(const Extrinsics& ext,
+                                      const IntrinsicsMatrix& K_rect,
+                                      int full_w,
+                                      int full_h,
+                                      const glm::dvec3& roi_min_in,
+                                      const glm::dvec3& roi_max_in,
+                                      int pad_px) noexcept {
+    RoiScreenCrop out;
+    const glm::dvec3 rmin = glm::min(roi_min_in, roi_max_in);
+    const glm::dvec3 rmax = glm::max(roi_min_in, roi_max_in);
+    const glm::dvec3 span = glm::max(rmax - rmin, glm::dvec3(0.05));
+    const glm::dvec3 pad = span * 0.06;
+    const glm::dvec3 bmin = rmin - pad;
+    const glm::dvec3 bmax = rmax + pad;
+
+    glm::dvec3 c[8];
+    for (int i = 0; i < 8; ++i) {
+        const glm::dvec3 p(
+            (i & 1) ? bmax.x : bmin.x,
+            (i & 2) ? bmax.y : bmin.y,
+            (i & 4) ? bmax.z : bmin.z);
+        c[i] = ext.world_to_cam(p);
+    }
+
+    const glm::dvec3 cam_c = ext.camera_center();
+    const bool cam_inside = (cam_c.x >= bmin.x && cam_c.x <= bmax.x &&
+                             cam_c.y >= bmin.y && cam_c.y <= bmax.y &&
+                             cam_c.z >= bmin.z && cam_c.z <= bmax.z);
+
+    constexpr double kNearZ = -0.05;
+    double u_min = 1e30, v_min = 1e30, u_max = -1e30, v_max = -1e30;
+    double z_min = 1e30, z_max = 0.0;
+    int vis_pts = 0;
+
+    auto accum_cam_pt = [&](const glm::dvec3& pc) noexcept {
+        if (pc.z > kNearZ) return;
+        const double z = -pc.z;
+        const glm::dvec2 px = K_rect.project_cam(pc);
+        if (!std::isfinite(px.x) || !std::isfinite(px.y)) return;
+        u_min = std::min(u_min, px.x);
+        u_max = std::max(u_max, px.x);
+        v_min = std::min(v_min, px.y);
+        v_max = std::max(v_max, px.y);
+        z_min = std::min(z_min, z);
+        z_max = std::max(z_max, z);
+        ++vis_pts;
+    };
+
+    static constexpr int kEdges[12][2] = {
+        {0, 1}, {2, 3}, {4, 5}, {6, 7},
+        {0, 2}, {1, 3}, {4, 6}, {5, 7},
+        {0, 4}, {1, 5}, {2, 6}, {3, 7}
+    };
+    for (int i = 0; i < 8; ++i) accum_cam_pt(c[i]);
+    for (int e = 0; e < 12; ++e) {
+        const glm::dvec3& a = c[kEdges[e][0]];
+        const glm::dvec3& b = c[kEdges[e][1]];
+        const bool a_in = (a.z <= kNearZ);
+        const bool b_in = (b.z <= kNearZ);
+        if (a_in != b_in) {
+            const double t = (kNearZ - a.z) / (b.z - a.z);
+            accum_cam_pt(a + t * (b - a));
+        }
+    }
+
+    if (vis_pts == 0) return out;
+    if (cam_inside) {
+        out.visible = true;
+        out.x0 = 0;
+        out.y0 = 0;
+        out.w = full_w;
+        out.h = full_h;
+        out.d_min = 0.05f;
+        out.d_max = static_cast<float>(std::max(0.25, z_max));
+        return out;
+    }
+
+    const int x0 = std::clamp(static_cast<int>(std::floor(u_min)) - pad_px, 0, full_w);
+    const int y0 = std::clamp(static_cast<int>(std::floor(v_min)) - pad_px, 0, full_h);
+    const int x1 = std::clamp(static_cast<int>(std::ceil(u_max)) + pad_px, 0, full_w);
+    const int y1 = std::clamp(static_cast<int>(std::ceil(v_max)) + pad_px, 0, full_h);
+    const int cw = x1 - x0;
+    const int ch = y1 - y0;
+    if (cw < 32 || ch < 32) return out;
+
+    out.visible = true;
+    out.x0 = x0;
+    out.y0 = y0;
+    out.w = cw;
+    out.h = ch;
+    out.d_min = static_cast<float>(std::max(0.05, z_min));
+    out.d_max = static_cast<float>(std::max(static_cast<double>(out.d_min) + 0.08, z_max));
+    return out;
+}
+
 MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
                                  int img_w,
                                  int img_h,
@@ -319,7 +427,8 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
                                  const Photo& photo,
                                  std::string_view group_id,
                                  const std::string& island_id,
-                                 int max_dim) {
+                                 int max_dim,
+                                 const MvsDenseOptions* roi_opts = nullptr) {
     MvsView view;
     view.photo_id = photo.id;
     view.island_id = island_id;
@@ -327,18 +436,45 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
 
     const int max_side = std::max(img_w, img_h);
     const float sc = (max_side > max_dim && max_dim >= 64) ? (static_cast<float>(max_dim) / static_cast<float>(max_side)) : 1.0f;
-    view.w = std::max(32, static_cast<int>(std::round(static_cast<float>(img_w) * sc)));
-    view.h = std::max(32, static_cast<int>(std::round(static_cast<float>(img_h) * sc)));
+    const int full_w = std::max(32, static_cast<int>(std::round(static_cast<float>(img_w) * sc)));
+    const int full_h = std::max(32, static_cast<int>(std::round(static_cast<float>(img_h) * sc)));
 
     view.ext = camera_pose_to_extrinsics(*photo.computed_pose);
     view.center = view.ext.camera_center();
     view.forward = glm::normalize(glm::transpose(view.ext.R) * glm::dvec3(0.0, 0.0, -1.0));
 
     const IntrinsicsMatrix K_orig = resolve_photo_intrinsics(project, photo, img_w, img_h);
-    const double sx = static_cast<double>(view.w) / static_cast<double>(img_w);
-    const double sy = static_cast<double>(view.h) / static_cast<double>(img_h);
+    const double sx = static_cast<double>(full_w) / static_cast<double>(img_w);
+    const double sy = static_cast<double>(full_h) / static_cast<double>(img_h);
     // Output view is 100% distortion-free rectilinear pinhole (k1=0, k2=0) for exact epipolar PatchMatch!
-    view.K = {K_orig.fx * sx, K_orig.fy * sy, K_orig.cx * sx, K_orig.cy * sy, 0.0, 0.0};
+    const IntrinsicsMatrix K_full = {K_orig.fx * sx, K_orig.fy * sy, K_orig.cx * sx, K_orig.cy * sy, 0.0, 0.0};
+
+    // Observe 1.4 Optical Virtual Crop (shifted principal point cx/cy):
+    // Focuses 100% of full native working resolution onto the 3D ROI Focus Box with exact pinhole geometry!
+    int crop_x0 = 0;
+    int crop_y0 = 0;
+    view.w = full_w;
+    view.h = full_h;
+    view.K = K_full;
+    if (roi_opts && roi_opts->use_roi_box) {
+        const RoiScreenCrop rc = compute_roi_screen_crop(
+            view.ext, K_full, full_w, full_h, roi_opts->roi_min, roi_opts->roi_max, 18);
+        if (!rc.visible) {
+            view.w = 0;
+            view.h = 0;
+            return view;
+        }
+        crop_x0 = rc.x0;
+        crop_y0 = rc.y0;
+        view.w = rc.w;
+        view.h = rc.h;
+        view.K.cx = K_full.cx - static_cast<double>(crop_x0);
+        view.K.cy = K_full.cy - static_cast<double>(crop_y0);
+        view.has_roi_depth = true;
+        view.roi_dmin = rc.d_min;
+        view.roi_dmax = rc.d_max;
+    }
+
     view.sharpness_weight = (photo.sharpness_score >= 0.0)
         ? static_cast<float>(std::clamp(photo.sharpness_score / 120.0, 0.45, 1.85))
         : 1.0f;
@@ -370,14 +506,16 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
         cls_allowed[c] = pol.include_in_mesh;
     }
 
-    const float inv_sx = static_cast<float>(img_w) / static_cast<float>(view.w);
-    const float inv_sy = static_cast<float>(img_h) / static_cast<float>(view.h);
+    const float inv_sx = static_cast<float>(img_w) / static_cast<float>(full_w);
+    const float inv_sy = static_cast<float>(img_h) / static_cast<float>(full_h);
 
     for (int y = 0; y < view.h; ++y) {
-        const float fy_lin = std::clamp((static_cast<float>(y) + 0.5f) * inv_sy - 0.5f, 0.0f, static_cast<float>(img_h - 1));
-        const float v_lin = (static_cast<float>(y) + 0.5f) / static_cast<float>(view.h);
+        const int fy_full = y + crop_y0;
+        const float fy_lin = std::clamp((static_cast<float>(fy_full) + 0.5f) * inv_sy - 0.5f, 0.0f, static_cast<float>(img_h - 1));
+        const float v_lin = (static_cast<float>(fy_full) + 0.5f) / static_cast<float>(full_h);
 
         for (int x = 0; x < view.w; ++x) {
+            const int fx_full = x + crop_x0;
             const std::size_t oi = static_cast<std::size_t>(y) * view.w + x;
             float fx = 0.0f;
             float fy = fy_lin;
@@ -403,8 +541,8 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
                 u_uv = static_cast<float>((sx_src + 0.5) / static_cast<double>(img_w));
                 v_uv = static_cast<float>((sy_src + 0.5) / static_cast<double>(img_h));
             } else {
-                fx = std::clamp((static_cast<float>(x) + 0.5f) * inv_sx - 0.5f, 0.0f, static_cast<float>(img_w - 1));
-                u_uv = (static_cast<float>(x) + 0.5f) / static_cast<float>(view.w);
+                fx = std::clamp((static_cast<float>(fx_full) + 0.5f) * inv_sx - 0.5f, 0.0f, static_cast<float>(img_w - 1));
+                u_uv = (static_cast<float>(fx_full) + 0.5f) / static_cast<float>(full_w);
             }
 
             glm::vec3 col(0.0f);
@@ -477,7 +615,7 @@ MvsView build_mvs_view_from_rgba(const unsigned char* rgba,
     // and dilate by 2 working pixels to eliminate bright sky-bleed halos along rooflines & spires.
     const bool sky_excluded_policy = !cls_allowed[static_cast<std::size_t>(SemanticClass::Sky)];
     const bool user_painted_sky = (photo.mask_class_bitmask & (1u << static_cast<std::uint32_t>(SemanticClass::Sky))) != 0u;
-    if (sky_excluded_policy && !user_painted_sky && view.w >= 64 && view.h >= 64) {
+    if (sky_excluded_policy && !user_painted_sky && crop_y0 == 0 && view.w >= 64 && view.h >= 64) {
         const int vw = view.w;
         const int vh = view.h;
         const int y_lim = static_cast<int>(static_cast<float>(vh) * 0.50f);
@@ -827,8 +965,21 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
     std::vector<std::uint32_t> obs_views;
     obs_views.reserve(32);
 
+    const glm::dvec3 roi_min_w = glm::min(opts.roi_min, opts.roi_max);
+    const glm::dvec3 roi_max_w = glm::max(opts.roi_min, opts.roi_max);
+    const glm::dvec3 roi_pad_w = glm::max(roi_max_w - roi_min_w, glm::dvec3(0.05)) * 0.14;
+    const glm::dvec3 roi_seed_min = roi_min_w - roi_pad_w;
+    const glm::dvec3 roi_seed_max = roi_max_w + roi_pad_w;
+
     for (std::size_t pi = 0; pi < n_env; pi += env_stride) {
         const auto& pt = group.environment.points[pi];
+        if (opts.use_roi_box) {
+            if (pt.position.x < roi_seed_min.x || pt.position.x > roi_seed_max.x ||
+                pt.position.y < roi_seed_min.y || pt.position.y > roi_seed_max.y ||
+                pt.position.z < roi_seed_min.z || pt.position.z > roi_seed_max.z) {
+                continue;
+            }
+        }
         obs_views.clear();
         for (std::size_t vi = 0; vi < views.size(); ++vi) {
             const auto& v = views[vi];
@@ -875,7 +1026,17 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
     for (std::size_t vi = 0; vi < views.size(); ++vi) {
         auto& v = views[vi];
         auto& depths = view_depths[vi];
-        if (depths.size() >= 8) {
+        if (v.has_roi_depth) {
+            // Focus Box (ROI): tighten depth search tightly onto the 3D box interval for millimeter precision!
+            v.d_min = std::max(0.05f, v.roi_dmin * 0.88f);
+            v.d_max = std::max(v.d_min + 0.08f, v.roi_dmax * 1.12f);
+            if (!depths.empty()) {
+                std::sort(depths.begin(), depths.end());
+                v.d_med = std::clamp(depths[depths.size() / 2], v.d_min, v.d_max);
+            } else {
+                v.d_med = 0.5f * (v.d_min + v.d_max);
+            }
+        } else if (depths.size() >= 8) {
             std::sort(depths.begin(), depths.end());
             const float d02 = depths[depths.size() / 50];
             const float d50 = depths[depths.size() / 2];
@@ -1923,9 +2084,11 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         if (!footprints.empty()) {
             const std::size_t mid = footprints.size() / 2;
             std::nth_element(footprints.begin(), footprints.begin() + static_cast<std::ptrdiff_t>(mid), footprints.end());
-            voxel_size = std::clamp(footprints[mid] * 1.85, 0.004, 0.035);
+            const double min_auto_vox = opts.use_roi_box ? 0.001 : 0.004;
+            const double fp_mul = opts.use_roi_box ? 1.45 : 1.85;
+            voxel_size = std::clamp(footprints[mid] * fp_mul, min_auto_vox, 0.035);
         } else {
-            voxel_size = 0.015;
+            voxel_size = opts.use_roi_box ? 0.004 : 0.015;
         }
     }
     const double inv_voxel = 1.0 / voxel_size;
@@ -2108,6 +2271,13 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
 
                     const double inv_obs = 1.0 / static_cast<double>(consistent + 1);
                     const glm::dvec3 X_fused = Xw_acc * inv_obs;
+                    if (opts.use_roi_box) {
+                        if (X_fused.x < roi_min_w.x || X_fused.x > roi_max_w.x ||
+                            X_fused.y < roi_min_w.y || X_fused.y > roi_max_w.y ||
+                            X_fused.z < roi_min_w.z || X_fused.z > roi_max_w.z) {
+                            continue;
+                        }
+                    }
                     const glm::dvec3 N_fused = glm::normalize(Nw_acc);
 
                     VoxelKey key{
@@ -2436,6 +2606,7 @@ MvsDenseResult MvsDenseEngine::reconstruct_dense_group(const Project& project,
 
     std::vector<const Photo*> reg_photos;
     std::vector<std::string> reg_islands;
+    std::size_t roi_skipped = 0;
     for (const auto& pid : grp->photo_ids) {
         const Photo* ph = project.find_photo(pid);
         if (!ph || ph->excluded_blurry || !ph->computed_pose.has_value() || ph->file_path.empty()) continue;
@@ -2445,16 +2616,32 @@ MvsDenseResult MvsDenseEngine::reconstruct_dense_group(const Project& project,
             if (it == photo_island.end()) continue;
             iid = it->second;
         }
+        // Fast pre-decode frustum filter when 3D Focus Box (ROI) is active (skips irrelevant frames in <1 ms!)
+        if (opts.use_roi_box && ph->width >= 32 && ph->height >= 32) {
+            const Extrinsics ext_chk = camera_pose_to_extrinsics(*ph->computed_pose);
+            IntrinsicsMatrix K_chk = resolve_photo_intrinsics(project, *ph, ph->width, ph->height);
+            K_chk.k1 = 0.0;
+            K_chk.k2 = 0.0;
+            const RoiScreenCrop pre = compute_roi_screen_crop(
+                ext_chk, K_chk, ph->width, ph->height, opts.roi_min, opts.roi_max, 64);
+            if (!pre.visible) {
+                ++roi_skipped;
+                continue;
+            }
+        }
         reg_photos.push_back(ph);
         reg_islands.push_back(iid);
     }
 
     if (reg_photos.size() < 2) {
-        res.error = "Ejecuta 'Calcular SfM' primero (se necesitan al menos 2 camaras calculadas visibles).";
+        res.error = opts.use_roi_box
+            ? "Menos de 2 cámaras ven la Caja de Recorte 3D (ROI). Amplía o desplaza la caja sobre los objetos."
+            : "Ejecuta 'Calcular SfM' primero (se necesitan al menos 2 camaras calculadas visibles).";
         return res;
     }
 
-    report_prog(progress, 0.02f, "Cargando vistas MVS", "0 / " + std::to_string(reg_photos.size()));
+    report_prog(progress, 0.02f, opts.use_roi_box ? "Cargando vistas ROI 3D" : "Cargando vistas MVS",
+                "0 / " + std::to_string(reg_photos.size()));
     std::vector<MvsView> loaded_views(reg_photos.size());
     std::vector<bool> ok_flags(reg_photos.size(), false);
     std::atomic<std::size_t> done_cnt{0};
@@ -2484,7 +2671,7 @@ MvsDenseResult MvsDenseEngine::reconstruct_dense_group(const Project& project,
                             auto oriented = orient_rgba_mvs(raw, sw, sh, exif.orientation, ow, oh);
                             stbi_image_free(raw);
                             loaded_views[i] = build_mvs_view_from_rgba(
-                                oriented.data(), ow, oh, project, ph, group_id, reg_islands[i], opts.max_image_dim);
+                                oriented.data(), ow, oh, project, ph, group_id, reg_islands[i], opts.max_image_dim, &opts);
                             ok_flags[i] = (loaded_views[i].w >= 32 && loaded_views[i].h >= 32);
                         }
                     }
@@ -2495,7 +2682,8 @@ MvsDenseResult MvsDenseEngine::reconstruct_dense_group(const Project& project,
         if (progress && (c == reg_photos.size() || c % 4 == 0)) {
             std::lock_guard<std::mutex> lk(pmtx);
             report_prog(progress, 0.02f + 0.10f * static_cast<float>(c) / static_cast<float>(reg_photos.size()),
-                        "Cargando vistas MVS", std::to_string(c) + " / " + std::to_string(reg_photos.size()));
+                        opts.use_roi_box ? "Cargando vistas ROI 3D" : "Cargando vistas MVS",
+                        std::to_string(c) + " / " + std::to_string(reg_photos.size()));
         }
     });
 
@@ -2509,9 +2697,17 @@ MvsDenseResult MvsDenseEngine::reconstruct_dense_group(const Project& project,
     views.reserve(reg_photos.size());
     for (std::size_t i = 0; i < reg_photos.size(); ++i) {
         if (ok_flags[i]) views.push_back(std::move(loaded_views[i]));
+        else if (opts.use_roi_box) ++roi_skipped;
     }
 
-    return run_patchmatch_mvs_core(project, *grp, views, opts, cancel_flag, progress);
+    MvsDenseResult out = run_patchmatch_mvs_core(project, *grp, views, opts, cancel_flag, progress);
+    out.views_skipped_outside_roi = roi_skipped;
+    if (opts.use_roi_box) {
+        out.logs.insert(out.logs.begin(),
+                        "Zona 3D (ROI): " + std::to_string(views.size()) + " vistas enfocadas a resolución nativa (" +
+                        std::to_string(roi_skipped) + " cámaras fuera de la caja omitidas).");
+    }
+    return out;
 }
 
 MvsDenseResult MvsDenseEngine::reconstruct_dense_from_rgba(const Project& project,
@@ -2534,16 +2730,20 @@ MvsDenseResult MvsDenseEngine::reconstruct_dense_from_rgba(const Project& projec
     }
 
     std::vector<MvsView> views;
+    std::size_t roi_skipped = 0;
     for (const auto& img : images) {
         const Photo* ph = project.find_photo(img.photo_id);
         if (!ph || ph->excluded_blurry || !ph->computed_pose.has_value() || !img.rgba) continue;
         const std::string iid = photo_island.count(ph->id) ? photo_island[ph->id] : std::string{};
         if (!opts.target_island_id.empty() && iid != opts.target_island_id) continue;
-        MvsView v = build_mvs_view_from_rgba(img.rgba, img.width, img.height, project, *ph, group_id, iid, opts.max_image_dim);
+        MvsView v = build_mvs_view_from_rgba(img.rgba, img.width, img.height, project, *ph, group_id, iid, opts.max_image_dim, &opts);
         if (v.w >= 32 && v.h >= 32) views.push_back(std::move(v));
+        else if (opts.use_roi_box) ++roi_skipped;
     }
 
-    return run_patchmatch_mvs_core(project, *grp, views, opts, cancel_flag, progress);
+    MvsDenseResult out = run_patchmatch_mvs_core(project, *grp, views, opts, cancel_flag, progress);
+    out.views_skipped_outside_roi = roi_skipped;
+    return out;
 }
 
 void apply_mvs_dense_to_project(Project& project,

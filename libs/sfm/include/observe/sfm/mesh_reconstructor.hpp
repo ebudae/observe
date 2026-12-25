@@ -26,6 +26,9 @@ struct MeshReconstructOptions {
     bool reestimate_coherent_normals = true; // Local k-NN PCA normal coherence + gentle MLS denoising
     bool filter_outliers = true;          // Spatial k-NN outlier removal before TSDF splatting
     bool remove_small_components = true;  // Prunes tiny floating disconnected triangle shards
+    bool use_roi_box = false;             // Restricts TSDF volume strictly to points inside 3D Focus Box (Observe 1.4)
+    glm::dvec3 roi_min{-1e9, -1e9, -1e9};
+    glm::dvec3 roi_max{ 1e9,  1e9,  1e9};
 };
 
 struct CropBoxResult {
