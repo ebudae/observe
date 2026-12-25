@@ -162,6 +162,7 @@ struct AppState {
     // 3D viewport layer toggles
     bool show_priors = true;
     bool show_computed = true;
+    bool show_camera_trajectory = true;
     bool show_camera_thumbnails = true;
     bool show_guides = true;
     bool show_island_boxes = true;
@@ -3534,6 +3535,7 @@ int main(int argc, char* argv[]) {
                     studio_section_heading(state.theme, "Cámaras y Control");
                     ImGui::Checkbox("Priors manuales", &state.show_priors);
                     ImGui::Checkbox("Poses calculadas (SfM)", &state.show_computed);
+                    ImGui::Checkbox("Trayectoria de cámara (vídeo)", &state.show_camera_trajectory);
                     ImGui::Checkbox("Miniaturas en cámaras", &state.show_camera_thumbnails);
                     ImGui::Checkbox("Ocultar fotos excluidas [X]", &state.hide_excluded_in_3d);
                     ImGui::SetNextItemWidth(155.0f);
@@ -5636,6 +5638,127 @@ int main(int argc, char* argv[]) {
                         const glm::vec3 lc = is_sel ? glm::vec3(1.0f, 0.84f, 0.25f) : glm::vec3(0.60f, 0.63f, 0.70f);
                         links.push_back({glm::vec3(cam.world_prior_pose->position), lc});
                         links.push_back({glm::vec3(cam.world_computed_pose->position), lc});
+                    }
+                }
+
+                // Draw 3D Sequential Camera Trajectory Path (start=green -> mid=cyan -> end=magenta, red dashed=jump/island break)
+                if (state.show_camera_trajectory && state.show_computed && scene.cameras.size() >= 2) {
+                    struct TrajNode {
+                        std::string name;
+                        std::string island_id;
+                        glm::vec3 pos{0.0f};
+                        std::size_t cam_idx = 0;
+                    };
+                    std::vector<TrajNode> nodes;
+                    nodes.reserve(scene.cameras.size());
+                    for (std::size_t i = 0; i < scene.cameras.size(); ++i) {
+                        const auto& cam = scene.cameras[i];
+                        if (!cam.world_computed_pose.has_value()) continue;
+                        const Photo* cph = state.project.find_photo(cam.photo_id);
+                        if (state.hide_excluded_in_3d && cph && cph->excluded_blurry) continue;
+                        std::string iid;
+                        if (auto iit = photo_to_island.find(cam.photo_id); iit != photo_to_island.end() && iit->second) {
+                            if (!iit->second->visible) continue;
+                            iid = iit->second->id;
+                        }
+                        nodes.push_back({cam.photo_name, std::move(iid), glm::vec3(cam.world_computed_pose->position), i});
+                    }
+                    if (nodes.size() >= 2) {
+                        std::sort(nodes.begin(), nodes.end(), [](const TrajNode& a, const TrajNode& b) {
+                            return (a.name != b.name) ? (a.name < b.name) : (a.cam_idx < b.cam_idx);
+                        });
+                        std::vector<float> same_island_steps;
+                        same_island_steps.reserve(nodes.size());
+                        for (std::size_t k = 0; k + 1 < nodes.size(); ++k) {
+                            if (nodes[k].island_id == nodes[k + 1].island_id) {
+                                const float d = glm::length(nodes[k + 1].pos - nodes[k].pos);
+                                if (d > 1e-5f) same_island_steps.push_back(d);
+                            }
+                        }
+                        float med_step = 0.25f;
+                        if (!same_island_steps.empty()) {
+                            std::nth_element(same_island_steps.begin(),
+                                             same_island_steps.begin() + same_island_steps.size() / 2,
+                                             same_island_steps.end());
+                            med_step = same_island_steps[same_island_steps.size() / 2];
+                        }
+                        const float jump_thresh = std::max(med_step * 4.5f, 0.05f);
+                        const std::size_t arrow_stride = (nodes.size() > 100) ? 3u : ((nodes.size() > 40) ? 2u : 1u);
+
+                        auto traj_grad_color = [](float t) -> glm::vec3 {
+                            t = std::clamp(t, 0.0f, 1.0f);
+                            const glm::vec3 c0(0.18f, 0.96f, 0.48f); // Start: Emerald
+                            const glm::vec3 c1(0.18f, 0.80f, 1.00f); // Mid: Cyan
+                            const glm::vec3 c2(0.98f, 0.30f, 0.72f); // End: Magenta
+                            return (t < 0.5f) ? glm::mix(c0, c1, t * 2.0f) : glm::mix(c1, c2, (t - 0.5f) * 2.0f);
+                        };
+
+                        std::vector<RenderLineVertex> traj_lines;
+                        traj_lines.reserve(nodes.size() * 6u);
+                        std::vector<RenderPoint> traj_dots;
+                        traj_dots.reserve(nodes.size() + 2u);
+
+                        const float denom = static_cast<float>(std::max<std::size_t>(1, nodes.size() - 1));
+                        for (std::size_t k = 0; k < nodes.size(); ++k) {
+                            const float tk = static_cast<float>(k) / denom;
+                            const bool is_sel_node = (state.selection_kind == SelectionKind::PhotoCamera &&
+                                                      nodes[k].cam_idx == state.selected_camera_idx);
+                            if (k == 0 || k + 1 == nodes.size() || is_sel_node) {
+                                traj_dots.push_back({nodes[k].pos,
+                                                     is_sel_node ? glm::vec3(1.0f, 0.92f, 0.22f) : traj_grad_color(tk)});
+                            }
+                            if (k + 1 >= nodes.size()) break;
+
+                            const glm::vec3 p0 = nodes[k].pos;
+                            const glm::vec3 p1 = nodes[k + 1].pos;
+                            const glm::vec3 dv = p1 - p0;
+                            const float seg_len = glm::length(dv);
+                            if (seg_len < 1e-5f) continue;
+
+                            const bool island_jump = (nodes[k].island_id != nodes[k + 1].island_id);
+                            const bool dist_jump = (seg_len > jump_thresh);
+                            const bool sel_seg = (state.selection_kind == SelectionKind::PhotoCamera &&
+                                                  (nodes[k].cam_idx == state.selected_camera_idx ||
+                                                   nodes[k + 1].cam_idx == state.selected_camera_idx));
+
+                            if (island_jump || dist_jump) {
+                                // Dashed red warning segment where tracking jumped or crossed between islands
+                                const glm::vec3 warn_c(0.98f, 0.26f, 0.22f);
+                                constexpr int kDashes = 7;
+                                for (int d = 0; d < kDashes; d += 2) {
+                                    const float a0 = static_cast<float>(d) / static_cast<float>(kDashes);
+                                    const float a1 = std::min(1.0f, static_cast<float>(d + 1) / static_cast<float>(kDashes));
+                                    traj_lines.push_back({p0 + dv * a0, warn_c});
+                                    traj_lines.push_back({p0 + dv * a1, warn_c});
+                                }
+                            } else {
+                                const glm::vec3 c_a = sel_seg ? glm::vec3(1.0f, 0.90f, 0.24f) : traj_grad_color(tk);
+                                const glm::vec3 c_b = sel_seg ? glm::vec3(1.0f, 0.90f, 0.24f) : traj_grad_color(static_cast<float>(k + 1) / denom);
+                                traj_lines.push_back({p0, c_a});
+                                traj_lines.push_back({p1, c_b});
+
+                                // Compact directional chevron showing camera motion from frame k -> k+1
+                                if (sel_seg || (k % arrow_stride == 0)) {
+                                    const glm::vec3 dir = dv / seg_len;
+                                    const glm::vec3 up_ref = (std::abs(dir.y) < 0.92f) ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+                                    const glm::vec3 side = glm::normalize(glm::cross(dir, up_ref));
+                                    const float head_len = std::clamp(seg_len * 0.28f, 0.015f, std::max(0.04f, med_step * 0.45f));
+                                    const glm::vec3 tip = p0 + dv * 0.62f;
+                                    const glm::vec3 back = tip - dir * head_len;
+                                    traj_lines.push_back({tip, c_b});
+                                    traj_lines.push_back({back + side * (head_len * 0.55f), c_b});
+                                    traj_lines.push_back({tip, c_b});
+                                    traj_lines.push_back({back - side * (head_len * 0.55f), c_b});
+                                }
+                            }
+                        }
+
+                        if (!traj_lines.empty()) {
+                            renderer.draw_lines(traj_lines, 2.4f);
+                        }
+                        if (!traj_dots.empty()) {
+                            renderer.draw_point_cloud(traj_dots, 9.0f);
+                        }
                     }
                 }
 
