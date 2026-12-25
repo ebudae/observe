@@ -34,6 +34,7 @@ struct MvsDenseOptions {
     double voxel_size = 0.0;              // 0.0 = auto-computed from median physical pixel footprint
     std::size_t max_output_points = 140000;
     bool enable_coarse_to_fine = true;    // 2-level pyramid (0.5x -> 1.0x) fills smooth/low-texture walls & tabletops (Observe 1.1)
+    bool enable_planar_prior = true;      // 8-direction color-gated ACMP planar prior fills & flattens blank walls/paper/panels (Observe 1.6)
     bool enable_ai_depth_fill = true;     // Metric-calibrated monocular depth fills smooth/dark MVS holes (Observe 1.3)
     MonoDepthCallback mono_depth_cb;      // Optional callback (e.g. Depth Anything V2 Small Apache-2.0); nullptr = pure classical MVS
     bool use_roi_box = false;             // 3D Reconstruction Region / Focus Box (Observe 1.4 — native-res optical virtual crop!)
@@ -56,6 +57,7 @@ struct MvsDenseResult {
     std::size_t views_processed = 0;
     std::size_t views_skipped_outside_roi = 0;
     std::size_t views_pruned_keyframes = 0;
+    std::size_t planar_prior_pixels = 0;
     std::size_t ai_depth_views_calibrated = 0;
     std::size_t ai_filled_points = 0;
     double elapsed_seconds = 0.0;

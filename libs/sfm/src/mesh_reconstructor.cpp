@@ -81,7 +81,8 @@ std::uint64_t pack_grid_key(int x, int y, int z) noexcept {
 }
 
 // Smallest eigenvector of a symmetric 3x3 covariance matrix via cyclic Jacobi rotations.
-glm::vec3 smallest_eigenvector_sym3(const double cov[6]) noexcept {
+// Optionally outputs local planarity flatness ratio = lambda_min / lambda_mid (<< 0.03 on true flat planes).
+glm::vec3 smallest_eigenvector_sym3(const double cov[6], double* out_flatness = nullptr) noexcept {
     double A[3][3] = {
         {cov[0], cov[1], cov[2]},
         {cov[1], cov[3], cov[4]},
@@ -129,6 +130,11 @@ glm::vec3 smallest_eigenvector_sym3(const double cov[6]) noexcept {
     int min_col = 0;
     if (A[1][1] < A[min_col][min_col]) min_col = 1;
     if (A[2][2] < A[min_col][min_col]) min_col = 2;
+    if (out_flatness) {
+        double ev[3] = {std::max(0.0, A[0][0]), std::max(0.0, A[1][1]), std::max(0.0, A[2][2])};
+        std::sort(ev, ev + 3);
+        *out_flatness = (ev[1] > 1e-10) ? (ev[0] / ev[1]) : 1.0;
+    }
     glm::vec3 n(static_cast<float>(V[0][min_col]),
                 static_cast<float>(V[1][min_col]),
                 static_cast<float>(V[2][min_col]));
@@ -338,7 +344,8 @@ std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
                 cov[4] += d.y * d.z;
                 cov[5] += d.z * d.z;
             }
-            glm::vec3 n_pca = smallest_eigenvector_sym3(cov);
+            double local_flatness = 1.0;
+            glm::vec3 n_pca = smallest_eigenvector_sym3(cov, &local_flatness);
 
             if (src.has_normal) {
                 // Strictly respect MVS outward orientation (never let a camera behind a thin wall flip the normal!)
@@ -361,11 +368,27 @@ std::size_t clean_and_orient_point_cloud(std::vector<WorkingPoint>& pts,
             }
 
             if (reestimate_coherent && pca_nbrs.size() >= 8) {
+                // Planarity-adaptive MLS projection (Observe 1.6):
+                // Strongly irons out bumps on locally flat walls/paper/panels while keeping curved plushies & corners razor sharp!
+                float mean_ndot = 0.0f;
+                int nd_cnt = 0;
+                for (std::size_t j : pca_nbrs) {
+                    if (pts[j].has_normal) {
+                        mean_ndot += glm::dot(pts[j].normal, dst.normal);
+                        ++nd_cnt;
+                    }
+                }
+                const bool is_locally_planar =
+                    (pca_nbrs.size() >= 10 && local_flatness < 0.025 &&
+                     (nd_cnt == 0 || (mean_ndot / static_cast<float>(nd_cnt)) > 0.88f));
                 const glm::vec3 mean_f(mean);
                 const float signed_off = glm::dot(mean_f - dst.pos, dst.normal);
-                const float max_shift = std::max(voxel_size * 0.75f, med_d6 * 0.45f);
+                const float max_shift = is_locally_planar
+                    ? std::max(voxel_size * 1.15f, med_d6 * 0.70f)
+                    : std::max(voxel_size * 0.75f, med_d6 * 0.45f);
+                const float strength = is_locally_planar ? 0.72f : 0.30f;
                 const float clamped_off = std::clamp(signed_off, -max_shift, max_shift);
-                dst.pos += 0.35f * clamped_off * dst.normal;
+                dst.pos += strength * clamped_off * dst.normal;
                 // Keep authentic sharp point RGB color (do NOT pre-blur colors before TSDF!)
             }
         } else if (!src.has_normal && estimate_missing) {
@@ -785,6 +808,34 @@ void smooth_mesh_edge_preserving_taubin(MeshPreview& mesh,
     }
 
     recompute_vertex_normals(mesh);
+
+    // Multi-orientation Anisotropic Coplanar Vertex Fairing (Observe 1.6):
+    // Irons out residual micro-ripples on flat walls, white paper, tabletops & panels of ANY orientation
+    // strictly inside coplanar 1-rings (min_ndot > 0.94 -> 0% blur on curved plushies, seams, or sharp 90-deg corners!).
+    if (iters > 0) {
+        for (int pass = 0; pass < 3; ++pass) {
+            next_pos = mesh.vertices;
+            for (std::size_t i = 0; i < nv; ++i) {
+                if (is_boundary[i]) continue;
+                const auto& nb = adj[i];
+                if (nb.size() < 4) continue;
+                const glm::vec3 ni = mesh.normals[i];
+                float min_nd = 1.0f;
+                glm::vec3 avg(0.0f);
+                for (std::uint32_t j : nb) {
+                    min_nd = std::min(min_nd, glm::dot(ni, mesh.normals[j]));
+                    avg += mesh.vertices[j];
+                }
+                if (min_nd <= 0.94f) continue;
+                avg /= static_cast<float>(nb.size());
+                // Project strictly along surface normal (zero tangential drift / zero UV distortion!)
+                const float off = glm::dot(avg - mesh.vertices[i], ni);
+                next_pos[i] = mesh.vertices[i] + 0.60f * off * ni;
+            }
+            mesh.vertices.swap(next_pos);
+            recompute_vertex_normals(mesh);
+        }
+    }
 
     if (flatten_ground && vertex_ground_ratio.size() == nv) {
         for (int pass = 0; pass < 3; ++pass) {

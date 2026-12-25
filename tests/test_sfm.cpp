@@ -1915,6 +1915,125 @@ void test_end_to_end_multiview_sfm_and_additive() {
                             sbm.undo() && (sbm.label_at(4, 0) == kUnassignedLabel) && (sbm.label_at(0, 0) == l_gnd);
         check(sbm_ok, "SemanticBitmapMask::paint_pixel_indices respects protect_assigned and single-step undo");
     }
+
+    // Test 13 (Observe 1.6): ACMP 8-Direction Planar Prior reconstructs a completely blank textureless flat white wall!
+    {
+        Project pw;
+        pw.id = "planar-wall-test";
+        pw.name = "Flat White Wall Test";
+        Group gw;
+        gw.id = "g-wall";
+        gw.name = "Wall";
+        gw.kind = GroupKind::Atomic;
+
+        const int w = 240, h = 180;
+        const double fx = 220.0, fy = 220.0, cx = 120.0, cy = 90.0;
+        const double wall_z = 0.0; // Plane Z = 0, facing +Z
+
+        // 4 calibrated cameras looking at the flat white wall (center X in [-0.45, +0.45], Y in [-0.30, +0.30] is 100% BLANK WHITE!)
+        const glm::dvec3 cam_positions[4] = {
+            {-0.35,  0.10, 1.85},
+            {-0.12, -0.08, 1.80},
+            { 0.14,  0.09, 1.82},
+            { 0.36, -0.06, 1.86}
+        };
+
+        std::vector<std::vector<unsigned char>> buffers(4);
+        std::vector<InMemoryImageView> views_mem;
+        for (int ci = 0; ci < 4; ++ci) {
+            Photo ph;
+            ph.id = "wcam-" + std::to_string(ci);
+            ph.name = ph.id + ".png";
+            ph.width = w;
+            ph.height = h;
+            ph.intrinsics.focal_length_px = fx;
+            ph.intrinsics.cx = cx;
+            ph.intrinsics.cy = cy;
+            ph.intrinsics.fov_y_deg = glm::degrees(2.0 * std::atan(0.5 * static_cast<double>(h) / fy));
+            ph.computed_pose = CameraPose::look_at(cam_positions[ci], {0.0, 0.0, 0.0}, Provenance::Computed, 1.0);
+            pw.photos.push_back(ph);
+            gw.photo_ids.push_back(ph.id);
+
+            const Extrinsics ext = camera_pose_to_extrinsics(*ph.computed_pose);
+            const glm::dmat3 R_c2w = glm::transpose(ext.R);
+            const glm::dvec3 Cw = ext.camera_center();
+
+            buffers[static_cast<std::size_t>(ci)].resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u, 255u);
+            auto& buf = buffers[static_cast<std::size_t>(ci)];
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const double xn = (static_cast<double>(x) + 0.5 - cx) / fx;
+                    const double yn = (cy - (static_cast<double>(y) + 0.5)) / fy;
+                    const glm::dvec3 dir_w = R_c2w * glm::dvec3(xn, yn, -1.0);
+                    const double t = (wall_z - Cw.z) / dir_w.z;
+                    const double wx = Cw.x + t * dir_w.x;
+                    const double wy = Cw.y + t * dir_w.y;
+
+                    // Pure smooth matte white interior (|wx| < 0.42 && |wy| < 0.28): ZERO texture!
+                    // Surrounded by gently textured off-white wall trim (same base white tone so color-gate steps cleanly off anchor!)
+                    double r = 224.0, g = 222.0, b = 218.0;
+                    const bool in_blank = (std::abs(wx) < 0.42 && std::abs(wy) < 0.28);
+                    if (!in_blank) {
+                        const double pat = 18.0 * std::sin(wx * 28.0) * std::cos(wy * 28.0) +
+                                           10.0 * std::sin((wx + wy) * 55.0);
+                        r = std::clamp(220.0 + pat, 170.0, 250.0);
+                        g = std::clamp(218.0 + pat * 0.9, 170.0, 250.0);
+                        b = std::clamp(214.0 + pat * 0.8, 170.0, 250.0);
+                    }
+                    const std::size_t off = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)) * 4u;
+                    buf[off + 0] = static_cast<unsigned char>(std::lround(r));
+                    buf[off + 1] = static_cast<unsigned char>(std::lround(g));
+                    buf[off + 2] = static_cast<unsigned char>(std::lround(b));
+                    buf[off + 3] = 255u;
+                }
+            }
+            views_mem.push_back({ph.id, buf.data(), w, h});
+        }
+        // Seed 16 sparse SfM points on the textured border so depth bounds are known
+        for (int iy = -2; iy <= 2; ++iy) {
+            for (int ix = -2; ix <= 2; ++ix) {
+                if (std::abs(ix) < 2 && std::abs(iy) < 2) continue;
+                gw.environment.points.push_back({{ix * 0.35, iy * 0.24, 0.0}, {0.85f, 0.85f, 0.85f}, SemanticClass::Static, "", 1.0f, ""});
+            }
+        }
+        pw.groups.push_back(gw);
+
+        MvsDenseOptions opts_off;
+        opts_off.max_image_dim = 240;
+        opts_off.iterations = 3;
+        opts_off.enable_ai_depth_fill = false;
+        opts_off.enable_planar_prior = false;
+        const MvsDenseResult res_off = MvsDenseEngine::reconstruct_dense_from_rgba(pw, "g-wall", views_mem, opts_off);
+
+        MvsDenseOptions opts_on = opts_off;
+        opts_on.enable_planar_prior = true;
+        const MvsDenseResult res_on = MvsDenseEngine::reconstruct_dense_from_rgba(pw, "g-wall", views_mem, opts_on);
+
+        auto measure_blank_interior = [](const std::vector<EnvironmentPoint>& pts, double& out_rms_z) -> std::size_t {
+            std::size_t cnt = 0;
+            double sum_z2 = 0.0;
+            for (const auto& p : pts) {
+                if (std::abs(p.position.x) < 0.34 && std::abs(p.position.y) < 0.20) {
+                    ++cnt;
+                    sum_z2 += p.position.z * p.position.z;
+                }
+            }
+            out_rms_z = (cnt > 0) ? std::sqrt(sum_z2 / static_cast<double>(cnt)) : 999.0;
+            return cnt;
+        };
+
+        double rms_off = 999.0, rms_on = 999.0;
+        const std::size_t blank_off = measure_blank_interior(res_off.dense_points, rms_off);
+        const std::size_t blank_on = measure_blank_interior(res_on.dense_points, rms_on);
+        std::cout << "    [Info Planar Prior Wall] blank_pts off=" << blank_off
+                  << " -> on=" << blank_on << " (planar_px=" << res_on.planar_prior_pixels
+                  << ", rms_z=" << rms_on << "m)\n";
+        check(res_on.success && res_on.planar_prior_pixels >= 5000 &&
+              blank_on >= blank_off + 200 && rms_on < 0.015,
+              "ACMP 8-dir Planar Prior fills blank white wall interior accurately (off=" +
+              std::to_string(blank_off) + ", on=" + std::to_string(blank_on) +
+              ", rms_z=" + std::to_string(rms_on) + "m)");
+    }
 }
 
 } // namespace

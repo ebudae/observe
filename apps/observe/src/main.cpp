@@ -181,6 +181,7 @@ struct AppState {
     int mvs_quality_preset = 1; // 0 = Rápido (480px/200k), 1 = Alto (640px/500k), 2 = Ultra (960px/1M), 3 = Estudio (1440px/2M)
     int mvs_max_reference_views = 72; // Smart keyframe budget (0 = all views; Observe 1.5 — 3-4x faster MVS!)
     bool mvs_coarse_to_fine = true;
+    bool mvs_enable_planar_prior = true;  // ACMP 8-direction planar prior fills & flattens blank walls/paper/panels (Observe 1.6)
     bool mvs_enable_ai_depth_fill = true; // Depth Anything V2 Small (Apache-2.0) metric-calibrated hole-filling (Observe 1.3)
     bool mvs_use_crop_box_roi = false;    // 3D Reconstruction Region / Focus Box at native resolution (Observe 1.4)
     bool auto_pipeline_run_ai = true;     // Include AI ADE20K pre-segmentation in 1-Click Full Auto Pipeline (Observe 1.5)
@@ -1487,6 +1488,7 @@ bool action_start_dense_mvs(AppState& state) {
 
     observe::sfm::MvsDenseOptions opts;
     opts.enable_coarse_to_fine = state.mvs_coarse_to_fine;
+    opts.enable_planar_prior = state.mvs_enable_planar_prior;
     opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
     opts.max_reference_views = state.mvs_max_reference_views;
     if (state.mvs_quality_preset == 0) {
@@ -1675,6 +1677,7 @@ bool action_start_full_auto_pipeline(AppState& state) {
 
     opts.run_mvs = true;
     opts.mvs_opts.enable_coarse_to_fine = state.mvs_coarse_to_fine;
+    opts.mvs_opts.enable_planar_prior = state.mvs_enable_planar_prior;
     opts.mvs_opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
     opts.mvs_opts.max_reference_views = state.mvs_max_reference_views;
     if (state.mvs_quality_preset == 0) {
@@ -2640,7 +2643,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 1.5 — Fotogrametría Studio (1-Clic + Vistas Orto + Vista Cámara + MVS Rápido)",
+        "Observe 1.6 — Fotogrametría Studio (Planar Prior ACMP + 1-Clic + Vistas Orto + Vista Cámara)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -5590,6 +5593,10 @@ int main(int argc, char* argv[]) {
                             }
                         }
                         ImGui::Checkbox("MVS Piramidal 0.5x->1.0x (superficies lisas)", &state.mvs_coarse_to_fine);
+                        ImGui::Checkbox("Planar Prior ACMP (paredes, papel y paneles lisos)", &state.mvs_enable_planar_prior);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Reconstruye y aplana superficies planas sin textura (paredes blancas, papel, cajas, paneles)\ndesde anclas 3D en 8 direcciones con validación multivista, sin alterar objetos curvos.");
+                        }
                         ImGui::Checkbox("Relleno IA huecos (Depth Anything V2 Small)", &state.mvs_enable_ai_depth_fill);
                         if (ImGui::IsItemHovered()) {
                             ImGui::SetTooltip("Calibra Depth Anything V2 Small (Apache-2.0) con anclas SfM/MVS + malla 8x8\npara cerrar paredes lisas, mesas y zonas oscuras sin alterar el MVS clásico.");

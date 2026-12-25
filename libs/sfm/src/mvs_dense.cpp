@@ -164,6 +164,7 @@ struct MvsView {
     std::vector<float> depth;
     std::vector<glm::vec3> normal;
     std::vector<float> score;
+    std::vector<float> tex_std; // Local bilateral patch luminance std-dev (gray levels 0..255)
     // Separate calibrated monocular AI depth hole-fill buffers (keeps classical MVS 100% untouched — Rule R-03!)
     std::vector<float> ai_depth;
     std::vector<glm::vec3> ai_normal;
@@ -732,12 +733,14 @@ struct RefPatch {
     float dy[kMaxPix]{};
     int n_pix = 0;
     float half_span = 2.0f;
+    float std_dev = 0.0f;
     bool valid = false;
 };
 
 void build_ref_patch(const MvsView& ref, int x, int y, int patch_rad, int stride, RefPatch& rp) noexcept {
     rp.valid = false;
     rp.n_pix = 0;
+    rp.std_dev = 0.0f;
     rp.half_span = static_cast<float>(patch_rad * stride);
 
     const float center_val = ref.gray[static_cast<std::size_t>(y) * ref.w + x];
@@ -783,10 +786,12 @@ void build_ref_patch(const MvsView& ref, int x, int y, int patch_rad, int stride
         const float dr = vals[k] - mean_r;
         var_r += rp.rw[k] * dr * dr;
     }
-    // Accept matte/low-texture surfaces down to sigma >= 0.65 gray levels while skipping truly flat blank patches
-    if (var_r < 0.42f) return;
+    rp.std_dev = (var_r > 0.0f) ? std::sqrt(var_r) : 0.0f;
+    // Reject pure sensor/JPEG noise on blank flat white walls & paper (sigma < 0.90 gray levels);
+    // ACMP Planar Prior + Depth V2 reconstruct flat blank interiors cleanly without ZNCC craters!
+    if (var_r < 0.81f) return;
 
-    const float inv_std_r = 1.0f / std::sqrt(var_r);
+    const float inv_std_r = 1.0f / rp.std_dev;
     for (int k = 0; k < rp.n_pix; ++k) {
         rp.rw_dr[k] = rp.rw[k] * (vals[k] - mean_r) * inv_std_r;
     }
@@ -1366,6 +1371,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         ref.depth.assign(npix, 0.0f);
         ref.normal.assign(npix, glm::vec3(0.0f, 0.0f, 1.0f));
         ref.score.assign(npix, -1.0f);
+        ref.tex_std.assign(npix, 0.0f);
 
         if (ref.src_views.empty()) return;
 
@@ -1448,6 +1454,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                 }
 
                 build_ref_patch(ref, x, y, patch_rad, p_stride, rp);
+                ref.tex_std[idx] = rp.std_dev;
                 if (!rp.valid) {
                     // Low-texture fine pixel: inherit validated coarse plane so multi-view geometric fusion keeps smooth walls solid!
                     if (coarse_d > 0.0f && coarse_s >= smooth_keep_sc) {
@@ -1613,6 +1620,451 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         res.summary = "MVS denso cancelado.";
         return res;
     }
+
+    // 3.25. 8-Direction Color-Gated ACMP Planar Prior (Observe 1.6 — Razor-Flat White Walls, Paper & Smooth Panels)
+    // Sweeps from geometrically verified high-texture anchors (edges, seams, light switches, printed logos) across
+    // uniform-color smooth regions without crossing color edges, fits a consensus 3D plane via C(k,3) RANSAC + PCA,
+    // and verifies multi-view photometric & visibility consistency. Curved/textured objects are 100% untouched!
+    std::size_t planar_pixels_total = 0;
+    if (opts.enable_planar_prior && views.size() >= 2) {
+        const auto t_pl0 = std::chrono::steady_clock::now();
+        report_prog(progress, 0.64f, "Planar Prior (ACMP)",
+                    "Aplanando paredes, papel y superficies lisas desde anclas 3D...");
+
+        struct PlanarViewUpdate {
+            std::vector<float> depth;
+            std::vector<glm::vec3> normal;
+            std::vector<float> score;
+            std::size_t updated_count = 0;
+        };
+        std::vector<PlanarViewUpdate> planar_updates(views.size());
+        const float min_mvs_sc = static_cast<float>(opts.min_zncc);
+        const float anchor_min_sc = std::max(0.58f, min_mvs_sc + 0.10f);
+        const float planar_emit_sc = std::max(0.56f, min_mvs_sc + 0.09f);
+
+        auto color_l1 = [](const glm::vec3& a, const glm::vec3& b) noexcept -> float {
+            return std::abs(a.r - b.r) + std::abs(a.g - b.g) + std::abs(a.b - b.b);
+        };
+
+        auto fit_plane_pca_cam = [](const glm::vec3* pts, int n, glm::vec3& out_n, float& out_d) noexcept -> bool {
+            if (n < 3) return false;
+            glm::dvec3 mean(0.0);
+            for (int i = 0; i < n; ++i) mean += glm::dvec3(pts[i]);
+            mean /= static_cast<double>(n);
+
+            double A[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+            for (int i = 0; i < n; ++i) {
+                const glm::dvec3 d = glm::dvec3(pts[i]) - mean;
+                A[0][0] += d.x * d.x; A[0][1] += d.x * d.y; A[0][2] += d.x * d.z;
+                A[1][1] += d.y * d.y; A[1][2] += d.y * d.z; A[2][2] += d.z * d.z;
+            }
+            A[1][0] = A[0][1]; A[2][0] = A[0][2]; A[2][1] = A[1][2];
+
+            double V[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+            for (int iter = 0; iter < 18; ++iter) {
+                int p = 0, q = 1;
+                double max_off = std::abs(A[0][1]);
+                if (std::abs(A[0][2]) > max_off) { max_off = std::abs(A[0][2]); p = 0; q = 2; }
+                if (std::abs(A[1][2]) > max_off) { max_off = std::abs(A[1][2]); p = 1; q = 2; }
+                if (max_off < 1e-12) break;
+                const double app = A[p][p], aqq = A[q][q], apq = A[p][q];
+                const double tau = (aqq - app) / (2.0 * apq);
+                const double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                              : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                const double s = t * c;
+                A[p][p] = app - t * apq;
+                A[q][q] = aqq + t * apq;
+                A[p][q] = A[q][p] = 0.0;
+                for (int r = 0; r < 3; ++r) {
+                    if (r != p && r != q) {
+                        const double arp = A[r][p], arq = A[r][q];
+                        A[r][p] = A[p][r] = c * arp - s * arq;
+                        A[r][q] = A[q][r] = s * arp + c * arq;
+                    }
+                    const double vrp = V[r][p], vrq = V[r][q];
+                    V[r][p] = c * vrp - s * vrq;
+                    V[r][q] = s * vrp + c * vrq;
+                }
+            }
+            int min_col = 0;
+            if (A[1][1] < A[min_col][min_col]) min_col = 1;
+            if (A[2][2] < A[min_col][min_col]) min_col = 2;
+            glm::vec3 nv(static_cast<float>(V[0][min_col]),
+                         static_cast<float>(V[1][min_col]),
+                         static_cast<float>(V[2][min_col]));
+            const float nl = glm::length(nv);
+            if (nl < 1e-6f) return false;
+            nv /= nl;
+            if (nv.z < 0.0f) nv = -nv;
+            out_n = nv;
+            out_d = glm::dot(nv, glm::vec3(mean));
+            return true;
+        };
+
+        parallel_for_mvs(views.size(), opts.max_threads, cancel_flag, [&](std::size_t vi) {
+            const MvsView& ref = views[vi];
+            if (ref.w < 16 || ref.h < 16 || ref.src_views.empty() || ref.depth.empty()) return;
+
+            const std::size_t npix = static_cast<std::size_t>(ref.w) * static_cast<std::size_t>(ref.h);
+            const int p_stride = (std::max(ref.w, ref.h) >= 480 && patch_rad >= 2) ? 2 : 1;
+            const int border = patch_rad * p_stride + 1;
+            const float inv_fx = 1.0f / static_cast<float>(ref.K.fx);
+            const float inv_fy = 1.0f / static_cast<float>(ref.K.fy);
+            const float cx_f = static_cast<float>(ref.K.cx);
+            const float cy_f = static_cast<float>(ref.K.cy);
+
+            // Precompute fast relative camera transforms into source views for anchor verification & photometric check
+            const auto& vcheck = ref.fusion_views.empty() ? ref.src_views : ref.fusion_views;
+            std::vector<const MvsView*> srcs;
+            std::vector<RelCamTransform> rels;
+            srcs.reserve(vcheck.size());
+            rels.reserve(vcheck.size());
+            const glm::dmat3 R_ref_T = glm::transpose(ref.ext.R);
+            for (std::size_t si : vcheck) {
+                const MvsView& sv = views[si];
+                srcs.push_back(&sv);
+                RelCamTransform rt;
+                const glm::dmat3 R_rel = sv.ext.R * R_ref_T;
+                const glm::dvec3 t_rel = sv.ext.t - R_rel * ref.ext.t;
+                rt.R_rel = glm::mat3(R_rel);
+                rt.t_rel = glm::vec3(t_rel);
+                rt.fx = static_cast<float>(sv.K.fx);
+                rt.fy = static_cast<float>(sv.K.fy);
+                rt.cx = static_cast<float>(sv.K.cx);
+                rt.cy = static_cast<float>(sv.K.cy);
+                rt.w = sv.w;
+                rt.h = sv.h;
+                rels.push_back(rt);
+            }
+
+            // Step A: Mark geometrically verified high-texture 3D anchors (zero noise contamination!)
+            std::vector<std::uint8_t> is_anchor(npix, 0);
+            std::size_t anchor_count = 0;
+            for (int y = border + 1; y < ref.h - border - 1; ++y) {
+                const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.w);
+                for (int x = border + 1; x < ref.w - border - 1; ++x) {
+                    const std::size_t idx = row + static_cast<std::size_t>(x);
+                    if (!ref.valid_mask[idx] || ref.score[idx] < anchor_min_sc || ref.tex_std[idx] < 3.0f) continue;
+                    const float d0 = ref.depth[idx];
+                    if (d0 < ref.d_min || d0 > ref.d_max) continue;
+
+                    // Local 3x3 depth coherence check (blocks isolated ZNCC spikes)
+                    int loc_ok = 0;
+                    const float dtol = d0 * 0.035f;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const std::size_t rr = static_cast<std::size_t>(y + dy) * static_cast<std::size_t>(ref.w);
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            const std::size_t ni = rr + static_cast<std::size_t>(x + dx);
+                            if (ref.score[ni] >= min_mvs_sc && std::abs(ref.depth[ni] - d0) <= dtol) {
+                                ++loc_ok;
+                            }
+                        }
+                    }
+                    if (loc_ok < 4) continue;
+
+                    // Fast 1-view geometric verification against source views
+                    const float xn = (static_cast<float>(x) + 0.5f - cx_f) * inv_fx;
+                    const float yn = (cy_f - (static_cast<float>(y) + 0.5f)) * inv_fy;
+                    const glm::vec3 Xc(d0 * xn, d0 * yn, -d0);
+                    bool geo_ok = false;
+                    for (std::size_t si = 0; si < srcs.size(); ++si) {
+                        const RelCamTransform& rt = rels[si];
+                        const glm::vec3 Xs = rt.R_rel * Xc + rt.t_rel;
+                        if (Xs.z >= -1e-4f) continue;
+                        const float inv_zs = 1.0f / (-Xs.z);
+                        const int sx = static_cast<int>(std::floor(rt.fx * Xs.x * inv_zs + rt.cx));
+                        const int sy = static_cast<int>(std::floor(rt.cy - rt.fy * Xs.y * inv_zs));
+                        if (sx < 2 || sx >= rt.w - 2 || sy < 2 || sy >= rt.h - 2) continue;
+                        const MvsView& sv = *srcs[si];
+                        const std::size_t sidx = static_cast<std::size_t>(sy) * static_cast<std::size_t>(sv.w) + static_cast<std::size_t>(sx);
+                        if (!sv.valid_mask[sidx] || sv.score[sidx] < min_mvs_sc * 0.85f) continue;
+                        const float d_exp = -Xs.z;
+                        if (std::abs(sv.depth[sidx] - d_exp) <= 0.038f * d_exp) {
+                            geo_ok = true;
+                            break;
+                        }
+                    }
+                    if (geo_ok) {
+                        is_anchor[idx] = 1;
+                        ++anchor_count;
+                    }
+                }
+            }
+            if (anchor_count < 24) return;
+
+            // Step B: 8 linear O(W*H) color-gated directional sweeps from verified anchors across smooth surfaces
+            static constexpr std::uint32_t kNoAnchor = 0xFFFFFFFFu;
+            std::array<std::vector<std::uint32_t>, 8> dir_anchors;
+            for (int d = 0; d < 8; ++d) dir_anchors[static_cast<std::size_t>(d)].assign(npix, kNoAnchor);
+
+            const int max_span = std::clamp(std::max(ref.w, ref.h) / 3, 96, 320);
+            static constexpr int kDx[8] = { 1, -1,  0,  0,  1, -1,  1, -1 };
+            static constexpr int kDy[8] = { 0,  0,  1, -1,  1, -1, -1,  1 };
+
+            auto run_sweep_line = [&](int dir_idx, int x0, int y0) {
+                const int dx = kDx[dir_idx];
+                const int dy = kDy[dir_idx];
+                auto& dst = dir_anchors[static_cast<std::size_t>(dir_idx)];
+                std::uint32_t cur_anc = kNoAnchor;
+                glm::vec3 region_rgb(0.0f);
+                glm::vec3 prev_rgb(0.0f);
+                int steps = 0;
+                int x = x0;
+                int y = y0;
+                while (x >= border && x < ref.w - border && y >= border && y < ref.h - border) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.w) + static_cast<std::size_t>(x);
+                    const glm::vec3 c = ref.rgb[idx];
+                    if (is_anchor[idx]) {
+                        cur_anc = static_cast<std::uint32_t>(idx);
+                        steps = 0;
+                        prev_rgb = c;
+                    } else if (cur_anc != kNoAnchor && ref.valid_mask[idx] && steps < max_span) {
+                        const float step_diff = color_l1(c, prev_rgb);
+                        if (steps == 0) {
+                            // First step off anchor: blocks foreground-to-background silhouette leaps while entering smooth wall/panel
+                            if (step_diff <= 0.24f) {
+                                region_rgb = c;
+                                dst[idx] = cur_anc;
+                                ++steps;
+                                prev_rgb = c;
+                            } else {
+                                cur_anc = kNoAnchor;
+                            }
+                        } else {
+                            // Inside smooth region: stop immediately at any sharp color edge or excessive material drift
+                            if (step_diff <= 0.095f && color_l1(c, region_rgb) <= 0.28f) {
+                                dst[idx] = cur_anc;
+                                ++steps;
+                                prev_rgb = c;
+                            } else {
+                                cur_anc = kNoAnchor;
+                            }
+                        }
+                    } else {
+                        cur_anc = kNoAnchor;
+                    }
+                    x += dx;
+                    y += dy;
+                }
+            };
+
+            const int x_lo = border, x_hi = ref.w - border - 1;
+            const int y_lo = border, y_hi = ref.h - border - 1;
+            // Horizontal (0: +X, 1: -X)
+            for (int y = y_lo; y <= y_hi; ++y) { run_sweep_line(0, x_lo, y); run_sweep_line(1, x_hi, y); }
+            // Vertical (2: +Y, 3: -Y)
+            for (int x = x_lo; x <= x_hi; ++x) { run_sweep_line(2, x, y_lo); run_sweep_line(3, x, y_hi); }
+            // Diagonals (4: +X,+Y, 5: -X,-Y, 6: +X,-Y, 7: -X,+Y)
+            for (int x = x_lo; x <= x_hi; ++x) {
+                run_sweep_line(4, x, y_lo);
+                run_sweep_line(5, x, y_hi);
+                run_sweep_line(6, x, y_hi);
+                run_sweep_line(7, x, y_lo);
+            }
+            for (int y = y_lo + 1; y <= y_hi; ++y) { run_sweep_line(4, x_lo, y); run_sweep_line(7, x_hi, y); }
+            for (int y = y_lo; y < y_hi; ++y) { run_sweep_line(5, x_hi, y); run_sweep_line(6, x_lo, y); }
+
+            // Step C: Fit 3D plane via C(k,3) RANSAC + PCA on surrounding anchors & verify multi-view photometrically
+            PlanarViewUpdate upd;
+            upd.depth = ref.depth;
+            upd.normal = ref.normal;
+            upd.score = ref.score;
+            const int min_photo_views = std::min<int>(2, static_cast<int>(srcs.size()));
+
+            for (int y = y_lo; y <= y_hi; ++y) {
+                const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.w);
+                for (int x = x_lo; x <= x_hi; ++x) {
+                    const std::size_t idx = row + static_cast<std::size_t>(x);
+                    if (!ref.valid_mask[idx] || is_anchor[idx]) continue;
+
+                    // Only reconstruct holes OR low-texture smooth surfaces (never touch high-texture curved objects!)
+                    const bool is_hole = (ref.score[idx] < min_mvs_sc || ref.depth[idx] < ref.d_min || ref.depth[idx] > ref.d_max);
+                    const bool is_smooth_noisy = (ref.tex_std[idx] < 3.4f && ref.score[idx] < 0.72f);
+                    if (!is_hole && !is_smooth_noisy) continue;
+
+                    std::uint32_t a_ids[8];
+                    glm::vec3 a_pts[8];
+                    glm::vec3 a_nrms[8];
+                    float a_x[8], a_y[8], a_d[8];
+                    int k = 0;
+                    int min_ax = ref.w, max_ax = -1, min_ay = ref.h, max_ay = -1;
+
+                    for (int dir = 0; dir < 8; ++dir) {
+                        const std::uint32_t aid = dir_anchors[static_cast<std::size_t>(dir)][idx];
+                        if (aid == kNoAnchor) continue;
+                        bool dup = false;
+                        for (int j = 0; j < k; ++j) {
+                            if (a_ids[j] == aid) { dup = true; break; }
+                        }
+                        if (dup) continue;
+                        const int ax = static_cast<int>(aid % static_cast<std::uint32_t>(ref.w));
+                        const int ay = static_cast<int>(aid / static_cast<std::uint32_t>(ref.w));
+                        const float ad = ref.depth[aid];
+                        const float axn = (static_cast<float>(ax) + 0.5f - cx_f) * inv_fx;
+                        const float ayn = (cy_f - (static_cast<float>(ay) + 0.5f)) * inv_fy;
+                        a_ids[k] = aid;
+                        a_pts[k] = {ad * axn, ad * ayn, -ad};
+                        a_nrms[k] = ref.normal[aid];
+                        a_x[k] = static_cast<float>(ax);
+                        a_y[k] = static_cast<float>(ay);
+                        a_d[k] = ad;
+                        min_ax = std::min(min_ax, ax);
+                        max_ax = std::max(max_ax, ax);
+                        min_ay = std::min(min_ay, ay);
+                        max_ay = std::max(max_ay, ay);
+                        ++k;
+                    }
+                    if (k < 3) continue;
+
+                    // Strictly interpolate between surrounding anchors (never extrapolate wildly off open borders)
+                    const bool enc_x = (min_ax <= x && max_ax >= x);
+                    const bool enc_y = (min_ay <= y && max_ay >= y);
+                    if (!enc_x && !enc_y) continue;
+                    if (k == 3 && (!enc_x || !enc_y)) continue;
+
+                    // Exhaustive C(k,3) RANSAC over the <=8 directional anchors (immune to foreground edge outliers!)
+                    int best_inl = 0;
+                    float best_score_pl = -1.0f;
+                    glm::vec3 best_n(0.0f, 0.0f, 1.0f);
+                    float best_dp = 0.0f;
+                    std::uint8_t best_mask = 0;
+
+                    for (int i = 0; i < k - 2; ++i) {
+                        for (int j = i + 1; j < k - 1; ++j) {
+                            for (int m = j + 1; m < k; ++m) {
+                                // Require non-collinear 2D triangle area >= 25 px^2
+                                const float area2 = std::abs((a_x[j] - a_x[i]) * (a_y[m] - a_y[i]) -
+                                                             (a_y[j] - a_y[i]) * (a_x[m] - a_x[i]));
+                                if (area2 < 50.0f) continue;
+
+                                glm::vec3 n = glm::cross(a_pts[j] - a_pts[i], a_pts[m] - a_pts[i]);
+                                const float nl = glm::length(n);
+                                if (nl < 1e-6f) continue;
+                                n /= nl;
+                                if (n.z < 0.0f) n = -n;
+                                const float dp = glm::dot(n, a_pts[i]);
+
+                                int inl = 0;
+                                float n_agree = 0.0f;
+                                std::uint8_t mask = 0;
+                                for (int q = 0; q < k; ++q) {
+                                    const float dist = std::abs(glm::dot(n, a_pts[q]) - dp);
+                                    if (dist <= 0.018f * a_d[q]) {
+                                        ++inl;
+                                        mask |= static_cast<std::uint8_t>(1u << q);
+                                        n_agree += std::max(0.0f, glm::dot(n, a_nrms[q]));
+                                    }
+                                }
+                                const int req_inl = (k >= 4) ? 4 : 3;
+                                if (inl < req_inl) continue;
+                                const float mean_na = n_agree / static_cast<float>(inl);
+                                if (mean_na < (inl == 3 ? 0.72f : 0.55f)) continue;
+                                const float sc_pl = static_cast<float>(inl) + 0.5f * mean_na;
+                                if (sc_pl > best_score_pl) {
+                                    best_score_pl = sc_pl;
+                                    best_inl = inl;
+                                    best_n = n;
+                                    best_dp = dp;
+                                    best_mask = mask;
+                                }
+                            }
+                        }
+                    }
+                    if (best_inl < 3) continue;
+
+                    // Refine consensus plane symmetrically via 3D PCA over all inlier anchors
+                    glm::vec3 inl_pts[8];
+                    int ni = 0;
+                    float min_id = 1e30f, max_id = 0.0f;
+                    for (int q = 0; q < k; ++q) {
+                        if (best_mask & static_cast<std::uint8_t>(1u << q)) {
+                            inl_pts[ni++] = a_pts[q];
+                            min_id = std::min(min_id, a_d[q]);
+                            max_id = std::max(max_id, a_d[q]);
+                        }
+                    }
+                    glm::vec3 n_pl = best_n;
+                    float d_pl = best_dp;
+                    if (ni >= 4) {
+                        glm::vec3 npca;
+                        float dpca = 0.0f;
+                        if (fit_plane_pca_cam(inl_pts, ni, npca, dpca) && glm::dot(npca, best_n) > 0.85f) {
+                            n_pl = npca;
+                            d_pl = dpca;
+                        }
+                    }
+
+                    // Intersect pixel ray with verified 3D plane
+                    const float xn = (static_cast<float>(x) + 0.5f - cx_f) * inv_fx;
+                    const float yn = (cy_f - (static_cast<float>(y) + 0.5f)) * inv_fy;
+                    const float ray_len = std::sqrt(xn * xn + yn * yn + 1.0f);
+                    const float denom = n_pl.x * xn + n_pl.y * yn - n_pl.z;
+                    if (-denom <= 0.22f * ray_len) continue;
+
+                    const float d_est = d_pl / denom;
+                    if (!std::isfinite(d_est) || d_est < ref.d_min || d_est > ref.d_max) continue;
+                    if (d_est < min_id * 0.88f || d_est > max_id * 1.12f) continue;
+
+                    // Multi-view photometric color & foreground-occlusion verification
+                    const glm::vec3 Xc(d_est * xn, d_est * yn, -d_est);
+                    const glm::vec3 ref_col = ref.rgb[idx];
+                    int photo_ok = 0;
+                    int occluded = 0;
+                    for (std::size_t si = 0; si < srcs.size(); ++si) {
+                        const RelCamTransform& rt = rels[si];
+                        const glm::vec3 Xs = rt.R_rel * Xc + rt.t_rel;
+                        if (Xs.z >= -1e-4f) continue;
+                        const float inv_zs = 1.0f / (-Xs.z);
+                        const int sx = static_cast<int>(std::floor(rt.fx * Xs.x * inv_zs + rt.cx));
+                        const int sy = static_cast<int>(std::floor(rt.cy - rt.fy * Xs.y * inv_zs));
+                        if (sx < 2 || sx >= rt.w - 2 || sy < 2 || sy >= rt.h - 2) continue;
+                        const MvsView& sv = *srcs[si];
+                        const std::size_t sidx = static_cast<std::size_t>(sy) * static_cast<std::size_t>(sv.w) + static_cast<std::size_t>(sx);
+                        if (!sv.valid_mask[sidx]) continue;
+
+                        const float d_exp = -Xs.z;
+                        const float cdiff = color_l1(ref_col, sv.rgb[sidx]);
+                        if (sv.score[sidx] >= anchor_min_sc && sv.depth[sidx] > 0.0f &&
+                            sv.depth[sidx] < d_exp * 0.92f && cdiff > 0.24f) {
+                            ++occluded;
+                            break;
+                        }
+                        if (cdiff <= 0.19f) {
+                            ++photo_ok;
+                        }
+                    }
+                    if (occluded > 0 || photo_ok < min_photo_views) continue;
+
+                    upd.depth[idx] = d_est;
+                    upd.normal[idx] = n_pl;
+                    upd.score[idx] = std::max(upd.score[idx], planar_emit_sc);
+                    ++upd.updated_count;
+                }
+            }
+
+            planar_updates[vi] = std::move(upd);
+        });
+
+        for (std::size_t vi = 0; vi < views.size(); ++vi) {
+            if (planar_updates[vi].updated_count > 0) {
+                views[vi].depth.swap(planar_updates[vi].depth);
+                views[vi].normal.swap(planar_updates[vi].normal);
+                views[vi].score.swap(planar_updates[vi].score);
+                planar_pixels_total += planar_updates[vi].updated_count;
+            }
+        }
+        const double pl_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pl0).count();
+        if (planar_pixels_total > 0) {
+            char pbuf[224];
+            std::snprintf(pbuf, sizeof(pbuf),
+                          "Planar Prior (ACMP 8-dir): %zu pixeles en superficies planas/lisas reconstruidos y aplanados (%.1fs)",
+                          planar_pixels_total, pl_sec);
+            res.logs.push_back(pbuf);
+        }
+    }
+    res.planar_prior_pixels = planar_pixels_total;
 
     // 3.5. Metric-Calibrated Monocular AI Depth Hole-Filling (Observe 1.3 — Depth Anything V2 Small Apache-2.0)
     // Strictly preserves 100% of crisp classical PatchMatch MVS pixels (Rule R-03) and ONLY fills low-confidence /
