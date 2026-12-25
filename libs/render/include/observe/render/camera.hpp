@@ -11,6 +11,16 @@ struct Ray3D {
     glm::vec3 direction{0.0f, 0.0f, -1.0f};
 };
 
+enum class CameraViewPreset {
+    Perspective = 0,
+    TopPlanta = 1,
+    BottomInferior = 2,
+    FrontAlzado = 3,
+    BackTrasero = 4,
+    RightPerfil = 5,
+    LeftIzquierdo = 6
+};
+
 class OrbitCamera {
 public:
     glm::vec3 target{0.0f, 1.2f, 0.0f};
@@ -20,13 +30,17 @@ public:
     float fov_y_deg = 50.0f;
     float near_plane = 0.05f;
     float far_plane = 400.0f;
+    bool orthographic = false;
 
     void orbit(float delta_x_px, float delta_y_px) noexcept;
     void pan(float delta_x_px, float delta_y_px) noexcept;
     void zoom(float wheel_steps) noexcept;
     void reset() noexcept;
+    void apply_preset(CameraViewPreset preset, bool set_orthographic = true) noexcept;
 
     [[nodiscard]] glm::vec3 position() const noexcept;
+    [[nodiscard]] glm::vec3 up_vector() const noexcept;
+    [[nodiscard]] float ortho_half_height() const noexcept;
     [[nodiscard]] glm::mat4 view_matrix() const noexcept;
     [[nodiscard]] glm::mat4 projection_matrix(float aspect_ratio) const noexcept;
     [[nodiscard]] Ray3D screen_to_ray(float mouse_x, float mouse_y, const ViewportRect& vp) const noexcept;

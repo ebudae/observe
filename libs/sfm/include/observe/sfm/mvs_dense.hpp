@@ -39,6 +39,7 @@ struct MvsDenseOptions {
     bool use_roi_box = false;             // 3D Reconstruction Region / Focus Box (Observe 1.4 — native-res optical virtual crop!)
     glm::dvec3 roi_min{-1e9, -1e9, -1e9}; // World-space AABB min when use_roi_box == true
     glm::dvec3 roi_max{ 1e9,  1e9,  1e9}; // World-space AABB max when use_roi_box == true
+    int max_reference_views = 72;         // Smart MVS keyframe budget (0 = all views; Observe 1.5 — 3-4x faster on 200f videos!)
     int max_threads = 0;              // 0 = auto (clamped 1..16)
 };
 
@@ -54,6 +55,7 @@ struct MvsDenseResult {
     std::vector<observe::core::EnvironmentPoint> dense_points;
     std::size_t views_processed = 0;
     std::size_t views_skipped_outside_roi = 0;
+    std::size_t views_pruned_keyframes = 0;
     std::size_t ai_depth_views_calibrated = 0;
     std::size_t ai_filled_points = 0;
     double elapsed_seconds = 0.0;

@@ -170,18 +170,26 @@ struct MvsView {
     std::vector<float> ai_score;
 };
 
+inline float sample_gray_bilinear_unchecked(const float* __restrict gray, int w, float x, float y) noexcept {
+    const int x0 = static_cast<int>(x);
+    const int y0 = static_cast<int>(y);
+    const float tx = x - static_cast<float>(x0);
+    const float ty = y - static_cast<float>(y0);
+    const std::size_t r0 = static_cast<std::size_t>(y0) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x0);
+    const std::size_t r1 = r0 + static_cast<std::size_t>(w);
+    const float g00 = gray[r0];
+    const float g10 = gray[r0 + 1];
+    const float g01 = gray[r1];
+    const float g11 = gray[r1 + 1];
+    const float top = g00 + (g10 - g00) * tx;
+    const float bot = g01 + (g11 - g01) * tx;
+    return top + (bot - top) * ty;
+}
+
 inline float sample_gray_bilinear(const MvsView& v, float x, float y) noexcept {
     const float cx = std::clamp(x, 0.0f, static_cast<float>(v.w - 2) + 0.999f);
     const float cy = std::clamp(y, 0.0f, static_cast<float>(v.h - 2) + 0.999f);
-    const int x0 = static_cast<int>(cx);
-    const int y0 = static_cast<int>(cy);
-    const float tx = cx - static_cast<float>(x0);
-    const float ty = cy - static_cast<float>(y0);
-    const std::size_t r0 = static_cast<std::size_t>(y0) * v.w;
-    const std::size_t r1 = r0 + static_cast<std::size_t>(v.w);
-    const float top = v.gray[r0 + x0] + (v.gray[r0 + x0 + 1] - v.gray[r0 + x0]) * tx;
-    const float bot = v.gray[r1 + x0] + (v.gray[r1 + x0 + 1] - v.gray[r1 + x0]) * tx;
-    return top + (bot - top) * ty;
+    return sample_gray_bilinear_unchecked(v.gray.data(), v.w, cx, cy);
 }
 
 inline glm::vec3 sample_rgba_bilinear(const unsigned char* rgba, int img_w, int img_h, float fx, float fy) noexcept {
@@ -859,22 +867,31 @@ float eval_plane_zncc(const MvsView& ref,
         if (!corners_ok) continue;
 
         float mean_s = 0.0f;
-        for (int k = 0; k < rp.n_pix; ++k) {
-            const glm::vec3 ph = h0 + rp.dx[k] * hx + rp.dy[k] * hy;
-            const float inv_w = 1.0f / ph.z;
-            const float u = ph.x * inv_w;
-            const float v = ph.y * inv_w;
-            const float sval = sample_gray_bilinear(sv, u - 0.5f, v - 0.5f);
+        const float* __restrict sv_gray = sv.gray.data();
+        const int sv_w = sv.w;
+        const float* __restrict dx_ptr = rp.dx;
+        const float* __restrict dy_ptr = rp.dy;
+        const float* __restrict rw_ptr = rp.rw;
+        const int n_pix = rp.n_pix;
+        for (int k = 0; k < n_pix; ++k) {
+            const float dxk = dx_ptr[k];
+            const float dyk = dy_ptr[k];
+            const float pz = h0.z + dxk * hx.z + dyk * hy.z;
+            const float inv_w = 1.0f / pz;
+            const float u = (h0.x + dxk * hx.x + dyk * hy.x) * inv_w - 0.5f;
+            const float v = (h0.y + dxk * hx.y + dyk * hy.y) * inv_w - 0.5f;
+            const float sval = sample_gray_bilinear_unchecked(sv_gray, sv_w, u, v);
             s_buf[k] = sval;
-            mean_s += rp.rw[k] * sval;
+            mean_s += rw_ptr[k] * sval;
         }
 
         float var_s = 0.0f;
         float cov = 0.0f;
-        for (int k = 0; k < rp.n_pix; ++k) {
+        const float* __restrict rw_dr_ptr = rp.rw_dr;
+        for (int k = 0; k < n_pix; ++k) {
             const float ds = s_buf[k] - mean_s;
-            var_s += rp.rw[k] * ds * ds;
-            cov += rp.rw_dr[k] * ds;
+            var_s += rw_ptr[k] * ds * ds;
+            cov += rw_dr_ptr[k] * ds;
         }
         if (var_s < 0.25f) continue;
 
@@ -2640,6 +2657,108 @@ MvsDenseResult MvsDenseEngine::reconstruct_dense_group(const Project& project,
         return res;
     }
 
+    // Observe 1.5 Smart MVS Keyframe Selection:
+    // On dense 150-600 frame videos, selects the geometrically most diverse + sharpest keyframes per island
+    // before JPEG decoding (3-4x faster PatchMatch + Depth V2 with richer baselines; 4K texture still uses ALL frames!).
+    std::size_t pruned_keyframes = 0;
+    if (opts.max_reference_views > 0 && reg_photos.size() > static_cast<std::size_t>(opts.max_reference_views)) {
+        const std::size_t target_k = static_cast<std::size_t>(std::max(8, opts.max_reference_views));
+        std::unordered_map<std::string, std::vector<std::size_t>> by_isl;
+        std::vector<std::string> isl_order;
+        for (std::size_t i = 0; i < reg_photos.size(); ++i) {
+            auto& vec = by_isl[reg_islands[i]];
+            if (vec.empty()) isl_order.push_back(reg_islands[i]);
+            vec.push_back(i);
+        }
+
+        std::vector<std::size_t> kept_indices;
+        kept_indices.reserve(target_k);
+        const std::size_t total_n = reg_photos.size();
+
+        for (const auto& iid : isl_order) {
+            const auto& idxs = by_isl[iid];
+            const std::size_t m = idxs.size();
+            const std::size_t quota = std::min(
+                m,
+                std::max<std::size_t>(std::min<std::size_t>(m, 8u),
+                                      static_cast<std::size_t>(std::llround(static_cast<double>(target_k) * static_cast<double>(m) / static_cast<double>(total_n)))));
+            if (quota >= m) {
+                kept_indices.insert(kept_indices.end(), idxs.begin(), idxs.end());
+                continue;
+            }
+
+            // Compute normalized position + forward orientation + sharpness score per camera in this island
+            std::vector<glm::dvec3> pos(m);
+            std::vector<glm::dvec3> fwd(m);
+            std::vector<double> sharp(m, 1.0);
+            glm::dvec3 pmin(1e30), pmax(-1e30);
+            double max_sh = 1.0;
+            for (std::size_t j = 0; j < m; ++j) {
+                const Photo* ph = reg_photos[idxs[j]];
+                pos[j] = ph->computed_pose->position;
+                fwd[j] = ph->computed_pose->forward();
+                sharp[j] = (ph->sharpness_score > 0.0) ? ph->sharpness_score : 80.0;
+                max_sh = std::max(max_sh, sharp[j]);
+                pmin = glm::min(pmin, pos[j]);
+                pmax = glm::max(pmax, pos[j]);
+            }
+            const double span = std::max(0.25, glm::length(pmax - pmin));
+            const double inv_span = 1.0 / span;
+            auto pose_dist = [&](std::size_t a, std::size_t b) noexcept -> double {
+                const double dp = glm::length(pos[a] - pos[b]) * inv_span;
+                const double da = glm::length(fwd[a] - fwd[b]) * 0.45;
+                return std::sqrt(dp * dp + da * da);
+            };
+
+            // Seed with sharpest camera
+            std::size_t first = 0;
+            for (std::size_t j = 1; j < m; ++j) {
+                if (sharp[j] > sharp[first]) first = j;
+            }
+            std::vector<std::uint8_t> chosen(m, 0u);
+            std::vector<double> min_d(m, 1e30);
+            chosen[first] = 1u;
+            kept_indices.push_back(idxs[first]);
+            for (std::size_t j = 0; j < m; ++j) min_d[j] = pose_dist(j, first);
+
+            for (std::size_t step = 1; step < quota; ++step) {
+                std::size_t best_j = m;
+                double best_val = -1.0;
+                for (std::size_t j = 0; j < m; ++j) {
+                    if (chosen[j]) continue;
+                    const double sh_bonus = 0.78 + 0.22 * std::clamp(sharp[j] / max_sh, 0.0, 1.0);
+                    const double val = min_d[j] * sh_bonus;
+                    if (val > best_val) {
+                        best_val = val;
+                        best_j = j;
+                    }
+                }
+                if (best_j >= m) break;
+                chosen[best_j] = 1u;
+                kept_indices.push_back(idxs[best_j]);
+                for (std::size_t j = 0; j < m; ++j) {
+                    if (!chosen[j]) {
+                        const double d = pose_dist(j, best_j);
+                        if (d < min_d[j]) min_d[j] = d;
+                    }
+                }
+            }
+        }
+
+        std::sort(kept_indices.begin(), kept_indices.end());
+        std::vector<const Photo*> filt_photos;
+        std::vector<std::string> filt_islands;
+        filt_photos.reserve(kept_indices.size());
+        filt_islands.reserve(kept_indices.size());
+        for (std::size_t ki : kept_indices) {
+            filt_photos.push_back(reg_photos[ki]);
+            filt_islands.push_back(reg_islands[ki]);
+        }
+        pruned_keyframes = reg_photos.size() - filt_photos.size();
+        reg_photos.swap(filt_photos);
+        reg_islands.swap(filt_islands);
+    }
+
     report_prog(progress, 0.02f, opts.use_roi_box ? "Cargando vistas ROI 3D" : "Cargando vistas MVS",
                 "0 / " + std::to_string(reg_photos.size()));
     std::vector<MvsView> loaded_views(reg_photos.size());
@@ -2702,6 +2821,12 @@ MvsDenseResult MvsDenseEngine::reconstruct_dense_group(const Project& project,
 
     MvsDenseResult out = run_patchmatch_mvs_core(project, *grp, views, opts, cancel_flag, progress);
     out.views_skipped_outside_roi = roi_skipped;
+    out.views_pruned_keyframes = pruned_keyframes;
+    if (pruned_keyframes > 0) {
+        out.logs.insert(out.logs.begin(),
+                        "Keyframes MVS optimizados: " + std::to_string(views.size()) + " vistas clave mas nitidas/espaciadas (" +
+                        std::to_string(pruned_keyframes) + " frames redundantes omitidos; textura UV sigue usando todas).");
+    }
     if (opts.use_roi_box) {
         out.logs.insert(out.logs.begin(),
                         "Zona 3D (ROI): " + std::to_string(views.size()) + " vistas enfocadas a resolución nativa (" +

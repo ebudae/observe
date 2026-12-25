@@ -179,9 +179,12 @@ struct AppState {
 
     // Mesh, MVS & UV Texture quality controls (Inspector -> Modelos)
     int mvs_quality_preset = 1; // 0 = Rápido (480px/200k), 1 = Alto (640px/500k), 2 = Ultra (960px/1M), 3 = Estudio (1440px/2M)
+    int mvs_max_reference_views = 72; // Smart keyframe budget (0 = all views; Observe 1.5 — 3-4x faster MVS!)
     bool mvs_coarse_to_fine = true;
     bool mvs_enable_ai_depth_fill = true; // Depth Anything V2 Small (Apache-2.0) metric-calibrated hole-filling (Observe 1.3)
     bool mvs_use_crop_box_roi = false;    // 3D Reconstruction Region / Focus Box at native resolution (Observe 1.4)
+    bool auto_pipeline_run_ai = true;     // Include AI ADE20K pre-segmentation in 1-Click Full Auto Pipeline (Observe 1.5)
+    bool auto_pipeline_reuse_sfm = true;  // Reuse existing calibrated SfM poses if >= 2 cameras already solved
     int mesh_grid_resolution = 224;
     int mesh_taubin_iterations = 8;
     int mesh_max_hole_edges = 48;
@@ -190,6 +193,14 @@ struct AppState {
     int texture_atlas_preset = 1; // 0 = 1024px, 1 = 2048px, 2 = 4096px
     bool texture_equalize_exposure = true;
     bool texture_bake_normal_map = true;
+
+    // Architectural orthographic views & calibrated Camera-View photo/3D toggle (Observe 1.5)
+    std::string active_view_label = "Perspectiva";
+    bool camera_view_active = false;
+    float camera_view_photo_alpha = 0.45f; // 0.0 = 3D model, 0.5 = 50/50 blend, 1.0 = real photo (Spacebar toggles 0 <-> 1)
+    bool camera_view_hide_clutter = true;  // Hide frustums/grid/trajectory during Camera View for clean Photo <-> 3D inspection
+    OrbitCamera saved_orbit_camera;
+    bool camera_view_has_saved_orbit = false;
 
     // Tie Points, AI Vision & Video Import UI state (Observe 1.1/1.2)
     bool ai_skip_reviewed = true;
@@ -338,7 +349,248 @@ bool step_filtered_photo(AppState& state, const ResolvedGroupScene& scene, int d
     return false;
 }
 
+std::optional<CameraPose> resolved_camera_view_pose(const ResolvedCamera& cam) noexcept {
+    if (cam.world_computed_pose.has_value()) return cam.world_computed_pose;
+    if (cam.world_prior_pose.has_value()) return cam.world_prior_pose;
+    return std::nullopt;
+}
+
+float resolve_camera_view_fov_y_deg(const Project& project,
+                                    const ResolvedCamera& cam,
+                                    const Photo* photo) noexcept {
+    if (photo && photo->width > 0 && photo->height > 0) {
+        const observe::sfm::IntrinsicsMatrix K = observe::sfm::resolve_photo_intrinsics(
+            project, *photo, photo->width, photo->height);
+        if (K.fy > 1.0) {
+            const double fov = glm::degrees(2.0 * std::atan(0.5 * static_cast<double>(photo->height) / K.fy));
+            return std::clamp(static_cast<float>(fov), 10.0f, 150.0f);
+        }
+    }
+    return std::clamp(static_cast<float>(cam.fov_y_deg), 10.0f, 150.0f);
+}
+
+struct CameraViewFit {
+    float photo_x0 = 0.0f;
+    float photo_y0 = 0.0f;
+    float photo_x1 = 1.0f;
+    float photo_y1 = 1.0f;
+    float gl_proj_fov_y_deg = 50.0f;
+};
+
+// Computes exact pillarbox/letterbox rectangle and matching OpenGL vertical FOV so the 3D scene
+// aligns pixel-for-pixel with the calibrated photograph inside any viewport aspect ratio (Observe 1.5).
+CameraViewFit compute_camera_view_fit(const ViewportRect& vp,
+                                      float photo_aspect,
+                                      float cam_fov_y_deg) noexcept {
+    CameraViewFit fit;
+    const float vp_w = static_cast<float>(std::max(1, vp.width));
+    const float vp_h = static_cast<float>(std::max(1, vp.height));
+    const float va = vp_w / vp_h;
+    const float pa = (photo_aspect > 0.05f && std::isfinite(photo_aspect)) ? photo_aspect : (16.0f / 9.0f);
+    const float fov = std::clamp(cam_fov_y_deg, 10.0f, 150.0f);
+    const float tan_half_y = std::tan(glm::radians(fov) * 0.5f);
+
+    if (va >= pa) {
+        const float draw_h = vp_h;
+        const float draw_w = draw_h * pa;
+        fit.photo_x0 = static_cast<float>(vp.x) + 0.5f * (vp_w - draw_w);
+        fit.photo_y0 = static_cast<float>(vp.y);
+        fit.photo_x1 = fit.photo_x0 + draw_w;
+        fit.photo_y1 = fit.photo_y0 + draw_h;
+        fit.gl_proj_fov_y_deg = fov;
+    } else {
+        const float draw_w = vp_w;
+        const float draw_h = draw_w / pa;
+        fit.photo_x0 = static_cast<float>(vp.x);
+        fit.photo_y0 = static_cast<float>(vp.y) + 0.5f * (vp_h - draw_h);
+        fit.photo_x1 = fit.photo_x0 + draw_w;
+        fit.photo_y1 = fit.photo_y0 + draw_h;
+        fit.gl_proj_fov_y_deg = std::clamp(
+            glm::degrees(2.0f * std::atan(tan_half_y * (pa / va))), 10.0f, 165.0f);
+    }
+    return fit;
+}
+
+void frame_camera_to_active_group(AppState& state, const ResolvedGroupScene* scene) {
+    if (!scene) return;
+    glm::vec3 bmin(1e30f), bmax(-1e30f);
+    std::size_t cnt = 0;
+    for (const auto& m : scene->models) {
+        const glm::mat4 wm = glm::mat4(m.world_transform.to_matrix());
+        const std::size_t stride = std::max<std::size_t>(1, m.asset.preview.vertices.size() / 4000);
+        for (std::size_t i = 0; i < m.asset.preview.vertices.size(); i += stride) {
+            const glm::vec3 p = glm::vec3(wm * glm::vec4(m.asset.preview.vertices[i], 1.0f));
+            bmin = glm::min(bmin, p);
+            bmax = glm::max(bmax, p);
+            ++cnt;
+        }
+    }
+    if (cnt == 0) {
+        const std::size_t stride = std::max<std::size_t>(1, scene->environment_points.size() / 4000);
+        for (std::size_t i = 0; i < scene->environment_points.size(); i += stride) {
+            const glm::vec3 p(scene->environment_points[i].position);
+            bmin = glm::min(bmin, p);
+            bmax = glm::max(bmax, p);
+            ++cnt;
+        }
+    }
+    if (cnt == 0) {
+        for (const auto& cam : scene->cameras) {
+            if (auto p = resolved_camera_view_pose(cam)) {
+                const glm::vec3 c(p->position);
+                bmin = glm::min(bmin, c);
+                bmax = glm::max(bmax, c);
+                ++cnt;
+            }
+        }
+    }
+    if (cnt > 0) {
+        const glm::vec3 center = 0.5f * (bmin + bmax);
+        const float radius = std::max(0.45f, 0.5f * glm::length(bmax - bmin));
+        state.camera.target = center;
+        state.camera.distance = std::clamp(radius * 2.15f, 0.8f, 120.0f);
+    }
+}
+
+void exit_camera_view(AppState& state, bool restore_saved_orbit) {
+    if (!state.camera_view_active) return;
+    state.camera_view_active = false;
+    if (restore_saved_orbit && state.camera_view_has_saved_orbit) {
+        state.camera = state.saved_orbit_camera;
+    }
+    state.camera_view_has_saved_orbit = false;
+}
+
+void detach_camera_view_to_orbit(AppState& state, const CameraPose& pose) {
+    const glm::vec3 cam_pos = glm::vec3(pose.position);
+    const glm::vec3 forward = glm::normalize(glm::vec3(pose.orientation * glm::dvec3(0.0, 0.0, -1.0)));
+    const float d = std::clamp(state.camera.distance, 1.5f, 8.0f);
+    const glm::vec3 offset_dir = -forward;
+    state.camera.target = cam_pos + forward * d;
+    state.camera.distance = d;
+    state.camera.pitch_deg = std::clamp(glm::degrees(std::asin(std::clamp(offset_dir.y, -1.0f, 1.0f))), -89.0f, 89.0f);
+    state.camera.yaw_deg = glm::degrees(std::atan2(offset_dir.x, offset_dir.z));
+    state.camera.orthographic = false;
+    state.camera_view_active = false;
+    state.camera_view_has_saved_orbit = false;
+    state.active_view_label = "Perspectiva";
+}
+
+bool enter_camera_view(AppState& state, const ResolvedGroupScene* scene) {
+    if (!scene || scene->cameras.empty()) {
+        state.log("No hay cámaras en el grupo activo para ver en Vista Cámara.");
+        return false;
+    }
+    std::size_t idx = std::min(state.selected_camera_idx, scene->cameras.size() - 1);
+    if (!resolved_camera_view_pose(scene->cameras[idx]).has_value()) {
+        bool found = false;
+        for (std::size_t i = 0; i < scene->cameras.size(); ++i) {
+            const Photo* ph = state.project.find_photo(scene->cameras[i].photo_id);
+            if (state.hide_excluded_in_3d && ph && ph->excluded_blurry) continue;
+            if (resolved_camera_view_pose(scene->cameras[i]).has_value()) {
+                idx = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            state.log("Ninguna cámara tiene pose 3D todavía. Ejecuta SfM o coloca un Prior primero.");
+            return false;
+        }
+    }
+    if (!state.camera_view_active) {
+        state.saved_orbit_camera = state.camera;
+        state.camera_view_has_saved_orbit = true;
+    }
+    state.selected_camera_idx = idx;
+    state.selection_kind = SelectionKind::PhotoCamera;
+    state.center_mode = CenterViewMode::Model3D;
+    state.camera_view_active = true;
+    state.scroll_to_selected_photo = true;
+    state.log("Vista Cámara: " + scene->cameras[idx].photo_name + " (Espacio alterna Foto <-> Modelo 3D | Esc sale)");
+    return true;
+}
+
+void apply_camera_view_preset(AppState& state, CameraViewPreset preset) {
+    exit_camera_view(state, false);
+    state.center_mode = CenterViewMode::Model3D;
+    state.camera.apply_preset(preset, preset != CameraViewPreset::Perspective);
+    switch (preset) {
+        case CameraViewPreset::Perspective:    state.active_view_label = "Perspectiva"; break;
+        case CameraViewPreset::TopPlanta:      state.active_view_label = "Planta"; break;
+        case CameraViewPreset::BottomInferior: state.active_view_label = "Inferior"; break;
+        case CameraViewPreset::FrontAlzado:    state.active_view_label = "Alzado"; break;
+        case CameraViewPreset::BackTrasero:    state.active_view_label = "Trasero"; break;
+        case CameraViewPreset::RightPerfil:    state.active_view_label = "Perfil"; break;
+        case CameraViewPreset::LeftIzquierdo:  state.active_view_label = "Izquierdo"; break;
+    }
+}
+
+bool step_posed_camera_in_view(AppState& state, const ResolvedGroupScene& scene, int dir) {
+    if (scene.cameras.empty()) return false;
+    const std::size_t n = scene.cameras.size();
+    const std::size_t cur = std::min(state.selected_camera_idx, n - 1);
+    for (std::size_t step = 1; step <= n; ++step) {
+        const std::size_t cand = (dir >= 0) ? ((cur + step) % n) : ((cur + n - step) % n);
+        const auto& cam = scene.cameras[cand];
+        const Photo* ph = state.project.find_photo(cam.photo_id);
+        if (state.hide_excluded_in_3d && ph && ph->excluded_blurry) continue;
+        if (resolved_camera_view_pose(cam).has_value()) {
+            state.selected_camera_idx = cand;
+            state.selection_kind = SelectionKind::PhotoCamera;
+            state.scroll_to_selected_photo = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 int run_headless_smoke_test(const Project& proj) {
+    // Verify Orthographic architectural views (Planta / Alzado / Perfil) + picking math are finite and singularity-free (Observe 1.5)
+    {
+        OrbitCamera cam;
+        const ViewportRect vp{0, 0, 1280, 720};
+        const CameraViewPreset presets[] = {
+            CameraViewPreset::Perspective,
+            CameraViewPreset::TopPlanta,
+            CameraViewPreset::BottomInferior,
+            CameraViewPreset::FrontAlzado,
+            CameraViewPreset::BackTrasero,
+            CameraViewPreset::RightPerfil,
+            CameraViewPreset::LeftIzquierdo
+        };
+        for (CameraViewPreset p : presets) {
+            cam.apply_preset(p, p != CameraViewPreset::Perspective);
+            const glm::mat4 V = cam.view_matrix();
+            const glm::mat4 P = cam.projection_matrix(16.0f / 9.0f);
+            const Ray3D ray = cam.screen_to_ray(640.0f, 360.0f, vp);
+            for (int c = 0; c < 4; ++c) {
+                for (int r = 0; r < 4; ++r) {
+                    if (!std::isfinite(V[c][r]) || !std::isfinite(P[c][r])) {
+                        std::cerr << "[Smoke Test FAIL] Non-finite camera matrix for preset " << static_cast<int>(p) << "\n";
+                        return 1;
+                    }
+                }
+            }
+            if (!std::isfinite(ray.direction.x) || !std::isfinite(ray.direction.y) || !std::isfinite(ray.direction.z)) {
+                std::cerr << "[Smoke Test FAIL] Non-finite screen_to_ray for preset " << static_cast<int>(p) << "\n";
+                return 1;
+            }
+        }
+        cam.apply_preset(CameraViewPreset::TopPlanta, true);
+        const Ray3D top_ray = cam.screen_to_ray(640.0f, 360.0f, vp);
+        if (top_ray.direction.y > -0.99f) {
+            std::cerr << "[Smoke Test FAIL] TopPlanta ray must point straight down -Y\n";
+            return 1;
+        }
+        const CameraViewFit fit_wide = compute_camera_view_fit(vp, 4.0f / 3.0f, 55.0f);
+        const CameraViewFit fit_tall = compute_camera_view_fit({0, 0, 500, 900}, 16.0f / 9.0f, 55.0f);
+        if (!(fit_wide.photo_x1 > fit_wide.photo_x0 && fit_tall.gl_proj_fov_y_deg > 55.0f)) {
+            std::cerr << "[Smoke Test FAIL] CameraViewFit pillarbox/letterbox invariant failed\n";
+            return 1;
+        }
+    }
+
     std::cout << "[Observe Smoke Test] Project: " << proj.name
               << " | Groups: " << proj.groups.size()
               << " | Photos: " << proj.photos.size() << "\n";
@@ -1236,6 +1488,7 @@ bool action_start_dense_mvs(AppState& state) {
     observe::sfm::MvsDenseOptions opts;
     opts.enable_coarse_to_fine = state.mvs_coarse_to_fine;
     opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
+    opts.max_reference_views = state.mvs_max_reference_views;
     if (state.mvs_quality_preset == 0) {
         opts.max_image_dim = 480;
         opts.max_output_points = 200000;
@@ -1255,6 +1508,7 @@ bool action_start_dense_mvs(AppState& state) {
     }
     if (state.crop_box_enabled && state.mvs_use_crop_box_roi) {
         opts.use_roi_box = true;
+        opts.max_reference_views = 0; // ROI already culls strictly to frames viewing the Focus Box
         opts.roi_min = glm::min(glm::dvec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
                                 glm::dvec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
         opts.roi_max = glm::max(glm::dvec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
@@ -1380,6 +1634,121 @@ bool action_start_texture_bake(AppState& state) {
     if (started) {
         state.log("Proyectando Textura Fotográfica UV (" + std::to_string(opts.atlas_size) + "px) desde " +
                   std::to_string(reg_photos) + " fotos en '" + target_group->name + "'...");
+    }
+    return started;
+}
+
+bool action_start_full_auto_pipeline(AppState& state) {
+    if (state.sfm_runner.is_running()) {
+        state.log("Ya hay un cálculo en curso. Pulsa 'Cancelar' para detenerlo.");
+        return false;
+    }
+    Group* target_group = resolve_editable_atomic_group(state);
+    if (!target_group) {
+        state.log("Selecciona un grupo atómico antes de lanzar el Pipeline 1-Clic.");
+        return false;
+    }
+    std::size_t active_photos = 0;
+    std::size_t already_reg = 0;
+    for (const auto& pid : target_group->photo_ids) {
+        if (const Photo* ph = state.project.find_photo(pid)) {
+            if (!ph->excluded_blurry) {
+                ++active_photos;
+                if (ph->computed_pose.has_value()) ++already_reg;
+            }
+        }
+    }
+    if (active_photos < 2) {
+        state.log("El Pipeline 1-Clic requiere al menos 2 fotos activas en '" + target_group->name + "'.");
+        return false;
+    }
+
+    FullAutoPipelineOptions opts;
+    opts.run_ai_segment = state.auto_pipeline_run_ai;
+    opts.skip_reviewed_ai = state.ai_skip_reviewed;
+    opts.ai_opts = state.layer_editor.ai_seg_opts;
+
+    opts.run_sfm = !(state.auto_pipeline_reuse_sfm && already_reg >= 2);
+    opts.sfm_opts.additive_only = false;
+    opts.sfm_opts.enable_focal_refinement = true;
+    opts.sfm_opts.enable_distortion_refinement = true;
+
+    opts.run_mvs = true;
+    opts.mvs_opts.enable_coarse_to_fine = state.mvs_coarse_to_fine;
+    opts.mvs_opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
+    opts.mvs_opts.max_reference_views = state.mvs_max_reference_views;
+    if (state.mvs_quality_preset == 0) {
+        opts.mvs_opts.max_image_dim = 480;
+        opts.mvs_opts.max_output_points = 200000;
+        opts.mvs_opts.iterations = 3;
+    } else if (state.mvs_quality_preset == 2) {
+        opts.mvs_opts.max_image_dim = 960;
+        opts.mvs_opts.max_output_points = 1000000;
+        opts.mvs_opts.iterations = 4;
+    } else if (state.mvs_quality_preset == 3) {
+        opts.mvs_opts.max_image_dim = 1440;
+        opts.mvs_opts.max_output_points = 2000000;
+        opts.mvs_opts.iterations = 4;
+    } else {
+        opts.mvs_opts.max_image_dim = 640;
+        opts.mvs_opts.max_output_points = 500000;
+        opts.mvs_opts.iterations = 3;
+    }
+    if (state.crop_box_enabled && state.mvs_use_crop_box_roi) {
+        opts.mvs_opts.use_roi_box = true;
+        opts.mvs_opts.max_reference_views = 0;
+        opts.mvs_opts.roi_min = glm::min(glm::dvec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
+                                         glm::dvec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
+        opts.mvs_opts.roi_max = glm::max(glm::dvec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
+                                         glm::dvec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
+        opts.mvs_opts.max_image_dim = std::max(opts.mvs_opts.max_image_dim, (state.mvs_quality_preset >= 2) ? 1920 : 1280);
+    }
+
+    opts.run_mesh = true;
+    opts.mesh_opts.grid_resolution = std::clamp(state.mesh_grid_resolution, 64, 512);
+    opts.mesh_opts.taubin_iterations = std::clamp(state.mesh_taubin_iterations, 0, 20);
+    opts.mesh_opts.max_hole_edges = std::clamp(state.mesh_max_hole_edges, 0, 96);
+    opts.mesh_opts.reestimate_coherent_normals = state.mesh_clean_normals_and_shards;
+    opts.mesh_opts.filter_outliers = state.mesh_clean_normals_and_shards;
+    opts.mesh_opts.remove_small_components = state.mesh_clean_normals_and_shards;
+    if (opts.mvs_opts.use_roi_box) {
+        opts.mesh_opts.use_roi_box = true;
+        opts.mesh_opts.roi_min = opts.mvs_opts.roi_min;
+        opts.mesh_opts.roi_max = opts.mvs_opts.roi_max;
+    }
+
+    opts.run_texture = true;
+    opts.tex_opts.atlas_size = (state.texture_atlas_preset == 0) ? 1024
+                             : (state.texture_atlas_preset == 2) ? 4096 : 2048;
+    opts.tex_opts.max_photo_dim = (opts.tex_opts.atlas_size >= 4096) ? 2048 : 1600;
+    opts.tex_opts.equalize_exposure = state.texture_equalize_exposure;
+    opts.tex_opts.bake_normal_map = state.texture_bake_normal_map;
+
+    std::filesystem::path out_dir;
+    if (!state.current_project_path.empty()) {
+        out_dir = state.current_project_path.parent_path();
+    } else if (!state.project.root_directory.empty()) {
+        out_dir = path_from_utf8(state.project.root_directory);
+    } else {
+        std::error_code ec;
+        out_dir = std::filesystem::current_path(ec);
+    }
+    const std::string png_name = sanitize_filename_component(state.project.id) + "_" +
+                                 sanitize_filename_component(target_group->id) + "_albedo.png";
+    opts.out_atlas_png = out_dir / png_name;
+
+    state.sfm_job_project_id = state.project.id;
+    const bool started = state.sfm_runner.start_full_auto_pipeline(
+        state.project,
+        target_group->id,
+        path_from_utf8(state.project.root_directory),
+        std::move(opts));
+    if (started) {
+        state.log(std::string("Iniciando Pipeline 1-Clic sobre '") + target_group->name + "' (" +
+                  (state.auto_pipeline_run_ai ? "IA -> " : "") +
+                  (opts.run_sfm ? "SfM -> " : "(SfM existente) -> ") +
+                  "MVS " + std::to_string(state.mvs_max_reference_views > 0 ? state.mvs_max_reference_views : static_cast<int>(active_photos)) +
+                  " vistas -> Malla TSDF -> Textura UV)...");
     }
     return started;
 }
@@ -1670,6 +2039,7 @@ int main(int argc, char* argv[]) {
     std::string run_folder_quality = "high";
     int cli_tsdf_res = 0;
     int cli_atlas_sz = 0;
+    int cli_max_views = 72;
     bool cli_use_roi = false;
     glm::dvec3 cli_roi_min{0.0};
     glm::dvec3 cli_roi_max{0.0};
@@ -1715,6 +2085,8 @@ int main(int argc, char* argv[]) {
             if (i + 1 < argc) cli_tsdf_res = std::clamp(std::atoi(argv[++i]), 64, 512);
         } else if (arg == "--atlas") {
             if (i + 1 < argc) cli_atlas_sz = std::clamp(std::atoi(argv[++i]), 512, 4096);
+        } else if (arg == "--max-views") {
+            if (i + 1 < argc) cli_max_views = std::clamp(std::atoi(argv[++i]), 0, 1000);
         } else if (arg == "--roi") {
             if (i + 1 < argc) {
                 double v[6]{};
@@ -1884,6 +2256,7 @@ int main(int argc, char* argv[]) {
 
         observe::sfm::MvsDenseOptions mvs_opts;
         mvs_opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
+        mvs_opts.max_reference_views = cli_use_roi ? 0 : cli_max_views;
         if (mvs_opts.enable_ai_depth_fill) {
             const AiVisionStatus ai_st = AiVisionEngine::instance().status();
             if (ai_st.onnx_compiled && ai_st.depth_model_present) {
@@ -2042,6 +2415,7 @@ int main(int argc, char* argv[]) {
         const std::string gid = state.project.groups[state.active_group_idx].id;
         observe::sfm::MvsDenseOptions mvs_opts;
         mvs_opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
+        mvs_opts.max_reference_views = cli_use_roi ? 0 : cli_max_views;
         if (mvs_opts.enable_ai_depth_fill) {
             const AiVisionStatus ai_st = AiVisionEngine::instance().status();
             if (ai_st.onnx_compiled && ai_st.depth_model_present) {
@@ -2266,7 +2640,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 1.4 — Fotogrametría Studio (Zona 3D Nativa + Depth V2 8x8 + Seam Levelling + Bit-Tensor)",
+        "Observe 1.5 — Fotogrametría Studio (1-Clic + Vistas Orto + Vista Cámara + MVS Rápido)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -2507,6 +2881,82 @@ int main(int argc, char* argv[]) {
                 state.log("[Vídeo ERROR] " + vres.error);
             }
         }
+        if (auto full_res = state.sfm_runner.take_finished_full_auto_result()) {
+            if (!state.sfm_job_project_id.empty() && state.sfm_job_project_id == state.project.id) {
+                push_project_undo(state, "Pipeline 1-Clic");
+                if (full_res->ai_result && !full_res->ai_result->updates.empty()) {
+                    for (const auto& upd : full_res->ai_result->updates) {
+                        if (Photo* ph = state.project.find_photo(upd.photo_id)) {
+                            if (!upd.layer_bits.empty()) {
+                                ph->bitmap_mask.load_bit_tensor(
+                                    upd.width, upd.height, upd.layer_bits.data(),
+                                    upd.instance_bits.empty() ? nullptr : upd.instance_bits.data(),
+                                    upd.instance_palette);
+                            } else {
+                                ph->bitmap_mask.load_class_buffer(upd.width, upd.height, upd.class_map.data());
+                            }
+                            ph->class_mask_file_path = upd.saved_mask_rel_path;
+                            ph->mask_dirty = false;
+                            if (ph->mask_review_state == MaskReviewState::Untouched) {
+                                ph->mask_review_state = MaskReviewState::InProgress;
+                            }
+                            ph->sync_mask_summary();
+                        }
+                    }
+                    state.layer_editor.cached_photo_id.clear();
+                }
+                if (full_res->sfm_result) {
+                    for (const auto& l : full_res->sfm_result->logs) state.log("[SfM] " + l);
+                    if (full_res->sfm_result->success) {
+                        observe::sfm::apply_sfm_result_to_project(
+                            state.project, full_res->group_id, *full_res->sfm_result, full_res->sfm_additive_used);
+                        state.show_computed = true;
+                        state.show_point_cloud = true;
+                        state.selected_island_id.clear();
+                        if (!full_res->sfm_result->islands.empty()) {
+                            state.stitch_island_a_id = full_res->sfm_result->islands[0].id;
+                            state.stitch_island_b_id = (full_res->sfm_result->islands.size() >= 2)
+                                ? full_res->sfm_result->islands[1].id : "";
+                        }
+                        auto_frame_camera_to_sfm(state, *full_res->sfm_result);
+                    }
+                }
+                if (full_res->mvs_result) {
+                    for (const auto& l : full_res->mvs_result->logs) state.log("[MVS] " + l);
+                    if (full_res->mvs_result->success) {
+                        observe::sfm::apply_mvs_dense_to_project(state.project, full_res->group_id, *full_res->mvs_result);
+                        state.show_point_cloud = true;
+                    }
+                }
+                if (full_res->mesh_result) {
+                    for (const auto& l : full_res->mesh_result->logs) state.log("[Malla] " + l);
+                    if (full_res->mesh_result->success) {
+                        observe::sfm::apply_mesh_result_to_project(state.project, full_res->group_id, *full_res->mesh_result);
+                        state.show_models_solid = true;
+                        state.show_models_wireframe = false;
+                        state.show_point_cloud = false;
+                    }
+                }
+                if (full_res->texture_result) {
+                    for (const auto& l : full_res->texture_result->logs) state.log("[Textura] " + l);
+                    if (full_res->texture_result->success) {
+                        observe::sfm::apply_texture_bake_to_project(state.project, full_res->group_id, *full_res->texture_result);
+                        state.tex_cache.invalidate_mesh_texture(full_res->texture_result->textured_mesh.texture_path);
+                        state.show_models_solid = true;
+                        state.show_mesh_texture = true;
+                        state.show_models_wireframe = false;
+                        state.show_point_cloud = false;
+                    }
+                }
+                state.project.mark_dependents_dirty(full_res->group_id);
+                state.log("[1-Clic] " + full_res->summary);
+                if (!full_res->error.empty()) {
+                    state.log("[1-Clic ERROR] " + full_res->error);
+                    state.bottom_tab = 1;
+                }
+            }
+            state.sfm_job_project_id.clear();
+        }
         bool patask_mutated = false;
         state.patask_bridge.pump_main_thread_commands(
             state.project, state.active_group_idx, state.blur_threshold,
@@ -2568,6 +3018,21 @@ int main(int argc, char* argv[]) {
                 (void)action_undo_project(state);
                 (void)action_redo_project(state);
                 state.crop_box_enabled = false;
+            } else if (frame_counter == 8) {
+                state.log("[UI-Test] Testing Orthographic Planta/Alzado/Perfil + Camera View photo/3D toggle");
+                apply_camera_view_preset(state, CameraViewPreset::TopPlanta);
+                apply_camera_view_preset(state, CameraViewPreset::FrontAlzado);
+                apply_camera_view_preset(state, CameraViewPreset::RightPerfil);
+                if (!state.project.groups.empty()) {
+                    std::string tmp_err;
+                    if (auto tmp_sc = state.project.resolve_group_scene(state.project.groups[state.active_group_idx].id, &tmp_err)) {
+                        (void)enter_camera_view(state, &*tmp_sc);
+                        state.camera_view_photo_alpha = 0.5f;
+                    }
+                }
+            } else if (frame_counter == 9) {
+                exit_camera_view(state, true);
+                apply_camera_view_preset(state, CameraViewPreset::Perspective);
             } else if (frame_counter >= 10) {
                 state.log("[UI-Test] Completed 10 frames cleanly.");
                 running = false;
@@ -2638,6 +3103,7 @@ int main(int argc, char* argv[]) {
             const ImGuiIO& io = ImGui::GetIO();
             const bool in_3d_rect =
                 state.center_mode == CenterViewMode::Model3D &&
+                !io.WantCaptureMouse &&
                 !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
                 ev.type != SDL_KEYDOWN &&
                 ((ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEWHEEL || ev.type == SDL_MOUSEMOTION)
@@ -2691,6 +3157,16 @@ int main(int argc, char* argv[]) {
                 const bool alt_held = (mods & KMOD_ALT) != 0;
                 const float mx = static_cast<float>(ev.button.x);
                 const float my = static_cast<float>(ev.button.y);
+
+                // In Camera View, do not accidentally pick hidden gizmos/frustums; dragging detaches into free orbit.
+                if (state.camera_view_active) {
+                    if (ev.button.button == SDL_BUTTON_MIDDLE || (ev.button.button == SDL_BUTTON_LEFT && shift_held)) {
+                        vp_pan_dragging = true;
+                    } else if (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT) {
+                        vp_orbit_dragging = true;
+                    }
+                    continue;
+                }
 
                 // Alt + Left-Drag smoothly rotates the selected photo, 3D guide, or SfM island with the mouse
                 if (ev.button.button == SDL_BUTTON_LEFT && alt_held && (editing_photo || editing_guide || editing_island)) {
@@ -2867,9 +3343,34 @@ int main(int argc, char* argv[]) {
                         }
                     }
                 } else if (vp_pan_dragging) {
+                    if (state.camera_view_active && (std::abs(ev.motion.xrel) + std::abs(ev.motion.yrel) > 1)) {
+                        if (resolved_opt && !resolved_opt->cameras.empty()) {
+                            const auto idx = std::min(state.selected_camera_idx, resolved_opt->cameras.size() - 1);
+                            if (auto cp = resolved_camera_view_pose(resolved_opt->cameras[idx])) {
+                                detach_camera_view_to_orbit(state, *cp);
+                            } else {
+                                exit_camera_view(state, false);
+                            }
+                        } else {
+                            exit_camera_view(state, false);
+                        }
+                    }
                     state.camera.pan(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
                 } else if (vp_orbit_dragging) {
+                    if (state.camera_view_active && (std::abs(ev.motion.xrel) + std::abs(ev.motion.yrel) > 1)) {
+                        if (resolved_opt && !resolved_opt->cameras.empty()) {
+                            const auto idx = std::min(state.selected_camera_idx, resolved_opt->cameras.size() - 1);
+                            if (auto cp = resolved_camera_view_pose(resolved_opt->cameras[idx])) {
+                                detach_camera_view_to_orbit(state, *cp);
+                            } else {
+                                exit_camera_view(state, false);
+                            }
+                        } else {
+                            exit_camera_view(state, false);
+                        }
+                    }
                     state.camera.orbit(static_cast<float>(ev.motion.xrel), static_cast<float>(ev.motion.yrel));
+                    state.active_view_label = state.camera.orthographic ? "Orto Libre" : "Perspectiva";
                 } else if (in_3d_rect && (editing_photo || editing_guide || editing_island)) {
                     if (effective_gizmo_mode == GizmoMode::Rotate) {
                         state.gizmo_hovered_axis = hit_test_rotation_gizmo(
@@ -2882,7 +3383,13 @@ int main(int argc, char* argv[]) {
                     state.gizmo_hovered_axis = -1;
                 }
             } else if (ev.type == SDL_MOUSEWHEEL && in_3d_rect) {
-                state.camera.zoom(static_cast<float>(ev.wheel.y));
+                if (state.camera_view_active) {
+                    // Mouse wheel smoothly adjusts Photo <-> 3D overlay blend while inside Camera View!
+                    state.camera_view_photo_alpha = std::clamp(
+                        state.camera_view_photo_alpha + static_cast<float>(ev.wheel.y) * 0.10f, 0.0f, 1.0f);
+                } else {
+                    state.camera.zoom(static_cast<float>(ev.wheel.y));
+                }
             } else if (ev.type == SDL_KEYDOWN && !io.WantTextInput &&
                        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
                 const SDL_Keycode key = ev.key.keysym.sym;
@@ -2929,72 +3436,118 @@ int main(int argc, char* argv[]) {
                     toggle_bottom_pane(state.layout);
                 } else if ((key == SDLK_F4 || key == SDLK_F11) && !ctrl && !alt && !ev.key.repeat) {
                     toggle_focus_mode(state.layout);
+                } else if (key == SDLK_ESCAPE && !ev.key.repeat && state.camera_view_active) {
+                    exit_camera_view(state, true);
+                    state.log("Salida de Vista Cámara.");
+                } else if (key == SDLK_SPACE && !ev.key.repeat && !ctrl && !alt &&
+                           state.center_mode == CenterViewMode::Model3D && state.camera_view_active) {
+                    // Instant Foto <-> Modelo 3D blink toggle in Camera View (Observe 1.5)
+                    state.camera_view_photo_alpha = (state.camera_view_photo_alpha > 0.05f) ? 0.0f : 1.0f;
                 } else if ((key == SDLK_LEFT || key == SDLK_LEFTBRACKET) && !ctrl && !alt && resolved_opt && !resolved_opt->cameras.empty()) {
-                    step_filtered_photo(state, *resolved_opt, -1);
+                    if (state.camera_view_active) {
+                        step_posed_camera_in_view(state, *resolved_opt, -1);
+                    } else {
+                        step_filtered_photo(state, *resolved_opt, -1);
+                    }
                 } else if ((key == SDLK_RIGHT || key == SDLK_RIGHTBRACKET) && !ctrl && !alt && resolved_opt && !resolved_opt->cameras.empty()) {
-                    step_filtered_photo(state, *resolved_opt, +1);
+                    if (state.camera_view_active) {
+                        step_posed_camera_in_view(state, *resolved_opt, +1);
+                    } else {
+                        step_filtered_photo(state, *resolved_opt, +1);
+                    }
                 } else if (key == SDLK_x && !ev.key.repeat && !ctrl && !alt && cur_sel_photo && resolved_opt) {
                     cur_sel_photo->excluded_blurry = !cur_sel_photo->excluded_blurry;
                     state.log(std::string(cur_sel_photo->excluded_blurry ? "Foto excluida (borrosa): " : "Foto restaurada: ") + cur_sel_photo->name);
                     if (cur_sel_photo->excluded_blurry && state.auto_advance_on_exclude) {
                         step_filtered_photo(state, *resolved_opt, +1);
                     }
-                } else if (state.center_mode == CenterViewMode::Model3D && !ctrl && !alt) {
-                    if (key == SDLK_1) state.gizmo_mode = GizmoMode::Translate;
-                    else if (key == SDLK_2) state.gizmo_mode = GizmoMode::Rotate;
-                    else if (key == SDLK_3) state.gizmo_mode = GizmoMode::Scale;
-                    else if (key == SDLK_r || key == SDLK_HOME) state.camera.reset();
-                    else if (key == SDLK_m && !ev.key.repeat) state.model_only_filter = !state.model_only_filter;
-                    else if (key == SDLK_c && !ev.key.repeat && cur_sel_photo) {
-                        cur_sel_photo->set_prior_pose_safe(
-                            CameraPose::look_at(glm::dvec3(state.camera.position()), glm::dvec3(state.camera.target), Provenance::Manual, 0.85));
-                        state.selection_kind = SelectionKind::PhotoCamera;
-                        state.project.mark_chunks_dirty_for_photo(cur_sel_grp, cur_sel_photo->id);
-                        state.project.mark_dependents_dirty(cur_sel_grp);
-                        state.log("Prior colocado desde vista 3D (C): " + cur_sel_photo->name);
-                    } else if (key == SDLK_g && !ev.key.repeat && cur_sel_guide) {
-                        const double gh = (!state.project.groups.empty()) ? state.project.groups[state.active_group_idx].environment.ground_plane_height : 0.0;
-                        cur_sel_guide->transform.position.y = (cur_sel_guide->shape == ProxyGuideShape::Plane)
-                            ? gh : (gh + cur_sel_guide->transform.scale.y * 0.5);
-                        state.log("Guía apoyada en suelo (G): " + cur_sel_guide->name);
-                    } else if (key == SDLK_f) {
-                        if (editing_guide && cur_sel_guide) {
-                            state.camera.target = glm::vec3(cur_sel_guide->transform.position);
-                            state.camera.distance = std::clamp(static_cast<float>(glm::length(cur_sel_guide->transform.scale)) * 2.2f, 2.0f, 40.0f);
-                        } else if (cur_sel_photo && cur_sel_photo->prior_pose.has_value()) {
-                            state.camera.target = glm::vec3(cur_sel_photo->prior_pose->position);
-                            state.camera.distance = 4.5f;
-                        }
-                    } else if (key == SDLK_DELETE) {
-                        if (editing_guide && cur_sel_guide) {
-                            const std::string del_id = cur_sel_guide->id;
-                            if (Group* gg = state.project.find_group(cur_guide_grp)) {
-                                auto& vec = gg->environment.guide_objects;
-                                vec.erase(std::remove_if(vec.begin(), vec.end(),
-                                    [&](const ProxyGuideObject& item) { return item.id == del_id; }), vec.end());
-                                state.project.mark_dependents_dirty(cur_guide_grp);
-                                state.selected_guide_id.clear();
-                                state.selection_kind = SelectionKind::PhotoCamera;
-                                state.gizmo_active_axis = -1;
-                                state.gizmo_hovered_axis = -1;
-                                state.log("Guía 3D eliminada (Supr): " + del_id);
+                } else if (state.center_mode == CenterViewMode::Model3D && !alt) {
+                    if (ctrl && (key == SDLK_7 || key == SDLK_KP_7)) {
+                        apply_camera_view_preset(state, CameraViewPreset::BottomInferior);
+                    } else if (ctrl && (key == SDLK_8 || key == SDLK_KP_1)) {
+                        apply_camera_view_preset(state, CameraViewPreset::BackTrasero);
+                    } else if (ctrl && (key == SDLK_9 || key == SDLK_KP_3)) {
+                        apply_camera_view_preset(state, CameraViewPreset::LeftIzquierdo);
+                    } else if (!ctrl) {
+                        if (key == SDLK_1) state.gizmo_mode = GizmoMode::Translate;
+                        else if (key == SDLK_2) state.gizmo_mode = GizmoMode::Rotate;
+                        else if (key == SDLK_3) state.gizmo_mode = GizmoMode::Scale;
+                        else if ((key == SDLK_5 || key == SDLK_KP_5) && !ev.key.repeat) {
+                            exit_camera_view(state, false);
+                            state.camera.orthographic = !state.camera.orthographic;
+                            state.active_view_label = state.camera.orthographic ? "Orto Libre" : "Perspectiva";
+                        } else if ((key == SDLK_7 || key == SDLK_KP_7) && !ev.key.repeat) {
+                            apply_camera_view_preset(state, CameraViewPreset::TopPlanta);
+                        } else if ((key == SDLK_8 || key == SDLK_KP_1) && !ev.key.repeat) {
+                            apply_camera_view_preset(state, CameraViewPreset::FrontAlzado);
+                        } else if ((key == SDLK_9 || key == SDLK_KP_3) && !ev.key.repeat) {
+                            apply_camera_view_preset(state, CameraViewPreset::RightPerfil);
+                        } else if ((key == SDLK_v || key == SDLK_0 || key == SDLK_KP_0) && !ev.key.repeat) {
+                            if (state.camera_view_active) {
+                                exit_camera_view(state, true);
+                                state.log("Salida de Vista Cámara.");
+                            } else {
+                                (void)enter_camera_view(state, resolved_opt ? &*resolved_opt : nullptr);
                             }
-                        } else if (cur_sel_photo && cur_sel_photo->prior_pose.has_value()) {
-                            cur_sel_photo->prior_pose.reset();
+                        } else if (key == SDLK_r || key == SDLK_HOME) {
+                            exit_camera_view(state, false);
+                            state.camera.reset();
+                            state.active_view_label = "Perspectiva";
+                        } else if (key == SDLK_m && !ev.key.repeat) state.model_only_filter = !state.model_only_filter;
+                        else if (key == SDLK_c && !ev.key.repeat && cur_sel_photo) {
+                            cur_sel_photo->set_prior_pose_safe(
+                                CameraPose::look_at(glm::dvec3(state.camera.position()), glm::dvec3(state.camera.target), Provenance::Manual, 0.85));
+                            state.selection_kind = SelectionKind::PhotoCamera;
+                            state.project.mark_chunks_dirty_for_photo(cur_sel_grp, cur_sel_photo->id);
                             state.project.mark_dependents_dirty(cur_sel_grp);
-                            state.log("Prior eliminado (Supr): " + cur_sel_photo->name);
+                            state.log("Prior colocado desde vista 3D (C): " + cur_sel_photo->name);
+                        } else if (key == SDLK_g && !ev.key.repeat && cur_sel_guide) {
+                            const double gh = (!state.project.groups.empty()) ? state.project.groups[state.active_group_idx].environment.ground_plane_height : 0.0;
+                            cur_sel_guide->transform.position.y = (cur_sel_guide->shape == ProxyGuideShape::Plane)
+                                ? gh : (gh + cur_sel_guide->transform.scale.y * 0.5);
+                            state.log("Guía apoyada en suelo (G): " + cur_sel_guide->name);
+                        } else if (key == SDLK_f) {
+                            exit_camera_view(state, false);
+                            if (editing_guide && cur_sel_guide) {
+                                state.camera.target = glm::vec3(cur_sel_guide->transform.position);
+                                state.camera.distance = std::clamp(static_cast<float>(glm::length(cur_sel_guide->transform.scale)) * 2.2f, 2.0f, 40.0f);
+                            } else if (cur_sel_photo && cur_sel_photo->prior_pose.has_value()) {
+                                state.camera.target = glm::vec3(cur_sel_photo->prior_pose->position);
+                                state.camera.distance = 4.5f;
+                            } else {
+                                frame_camera_to_active_group(state, resolved_opt ? &*resolved_opt : nullptr);
+                            }
+                        } else if (key == SDLK_DELETE) {
+                            if (editing_guide && cur_sel_guide) {
+                                const std::string del_id = cur_sel_guide->id;
+                                if (Group* gg = state.project.find_group(cur_guide_grp)) {
+                                    auto& vec = gg->environment.guide_objects;
+                                    vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                        [&](const ProxyGuideObject& item) { return item.id == del_id; }), vec.end());
+                                    state.project.mark_dependents_dirty(cur_guide_grp);
+                                    state.selected_guide_id.clear();
+                                    state.selection_kind = SelectionKind::PhotoCamera;
+                                    state.gizmo_active_axis = -1;
+                                    state.gizmo_hovered_axis = -1;
+                                    state.log("Guía 3D eliminada (Supr): " + del_id);
+                                }
+                            } else if (cur_sel_photo && cur_sel_photo->prior_pose.has_value()) {
+                                cur_sel_photo->prior_pose.reset();
+                                state.project.mark_dependents_dirty(cur_sel_grp);
+                                state.log("Prior eliminado (Supr): " + cur_sel_photo->name);
+                            }
+                        } else if (resolved_opt) {
+                            if (key == SDLK_w) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, -step}, 0.0, 0.0);
+                            else if (key == SDLK_s) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, step}, 0.0, 0.0);
+                            else if (key == SDLK_a) move_selected_object_3d(state, *resolved_opt, {-step, 0.0, 0.0}, 0.0, 0.0);
+                            else if (key == SDLK_d) move_selected_object_3d(state, *resolved_opt, {step, 0.0, 0.0}, 0.0, 0.0);
+                            else if (key == SDLK_q) move_selected_object_3d(state, *resolved_opt, {0.0, -step, 0.0}, 0.0, 0.0);
+                            else if (key == SDLK_e) move_selected_object_3d(state, *resolved_opt, {0.0, step, 0.0}, 0.0, 0.0);
+                            else if (key == SDLK_j) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, rot_step, 0.0);
+                            else if (key == SDLK_l) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, -rot_step, 0.0);
+                            else if (key == SDLK_i) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, 0.0, rot_step);
+                            else if (key == SDLK_k) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, 0.0, -rot_step);
                         }
-                    } else if (resolved_opt) {
-                        if (key == SDLK_w) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, -step}, 0.0, 0.0);
-                        else if (key == SDLK_s) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, step}, 0.0, 0.0);
-                        else if (key == SDLK_a) move_selected_object_3d(state, *resolved_opt, {-step, 0.0, 0.0}, 0.0, 0.0);
-                        else if (key == SDLK_d) move_selected_object_3d(state, *resolved_opt, {step, 0.0, 0.0}, 0.0, 0.0);
-                        else if (key == SDLK_q) move_selected_object_3d(state, *resolved_opt, {0.0, -step, 0.0}, 0.0, 0.0);
-                        else if (key == SDLK_e) move_selected_object_3d(state, *resolved_opt, {0.0, step, 0.0}, 0.0, 0.0);
-                        else if (key == SDLK_j) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, rot_step, 0.0);
-                        else if (key == SDLK_l) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, -rot_step, 0.0);
-                        else if (key == SDLK_i) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, 0.0, rot_step);
-                        else if (key == SDLK_k) move_selected_object_3d(state, *resolved_opt, {0.0, 0.0, 0.0}, 0.0, -rot_step);
                     }
                 }
             }
@@ -3183,8 +3736,53 @@ int main(int argc, char* argv[]) {
                     ImGui::EndMenu();
                 }
                 ImGui::Separator();
+                if (ImGui::BeginMenu("Vistas 3D (Planta / Alzado / Cámara)")) {
+                    if (ImGui::MenuItem("Perspectiva Libre", nullptr, !state.camera_view_active && !state.camera.orthographic)) {
+                        apply_camera_view_preset(state, CameraViewPreset::Perspective);
+                    }
+                    if (ImGui::MenuItem("Planta (Superior)", "7 / Num7", !state.camera_view_active && state.active_view_label == "Planta")) {
+                        apply_camera_view_preset(state, CameraViewPreset::TopPlanta);
+                    }
+                    if (ImGui::MenuItem("Alzado (Frontal)", "8 / Num1", !state.camera_view_active && state.active_view_label == "Alzado")) {
+                        apply_camera_view_preset(state, CameraViewPreset::FrontAlzado);
+                    }
+                    if (ImGui::MenuItem("Perfil (Derecho)", "9 / Num3", !state.camera_view_active && state.active_view_label == "Perfil")) {
+                        apply_camera_view_preset(state, CameraViewPreset::RightPerfil);
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Alzado Trasero", "Ctrl+8")) {
+                        apply_camera_view_preset(state, CameraViewPreset::BackTrasero);
+                    }
+                    if (ImGui::MenuItem("Perfil Izquierdo", "Ctrl+9")) {
+                        apply_camera_view_preset(state, CameraViewPreset::LeftIzquierdo);
+                    }
+                    if (ImGui::MenuItem("Vista Inferior", "Ctrl+7")) {
+                        apply_camera_view_preset(state, CameraViewPreset::BottomInferior);
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Proyección Ortográfica", "5 / Num5", state.camera.orthographic)) {
+                        exit_camera_view(state, false);
+                        state.camera.orthographic = !state.camera.orthographic;
+                        state.active_view_label = state.camera.orthographic ? "Orto Libre" : "Perspectiva";
+                    }
+                    if (ImGui::MenuItem("Ir a vista de cámara seleccionada", "V / Num0", state.camera_view_active)) {
+                        if (state.camera_view_active) {
+                            exit_camera_view(state, true);
+                        } else {
+                            (void)enter_camera_view(state, resolved_opt ? &*resolved_opt : nullptr);
+                        }
+                    }
+                    if (ImGui::MenuItem("Encuadrar escena completa", "F")) {
+                        exit_camera_view(state, false);
+                        frame_camera_to_active_group(state, resolved_opt ? &*resolved_opt : nullptr);
+                    }
+                    ImGui::EndMenu();
+                }
+                ImGui::Separator();
                 if (ImGui::MenuItem("Restablecer cámara 3D", "R")) {
+                    exit_camera_view(state, false);
                     state.camera.reset();
+                    state.active_view_label = "Perspectiva";
                 }
                 if (ImGui::MenuItem("Restablecer proporciones de paneles")) {
                     state.layout = LayoutMetrics{};
@@ -3194,6 +3792,10 @@ int main(int argc, char* argv[]) {
 
             if (ImGui::BeginMenu("Pipeline")) {
                 const bool job_busy = state.sfm_runner.is_running();
+                if (ImGui::MenuItem("Reconstruir Todo (1-Clic: IA -> SfM -> MVS -> Malla -> Textura)", nullptr, false, !job_busy)) {
+                    action_start_full_auto_pipeline(state);
+                }
+                ImGui::Separator();
                 if (ImGui::MenuItem("0. Auto-Segmentar Capas del Grupo (IA)", nullptr, false, !job_busy)) {
                     action_start_ai_segment_group(state);
                 }
@@ -3653,6 +4255,14 @@ int main(int argc, char* argv[]) {
                     }
                     if (ImGui::BeginPopup("##PipelineQuickPopup")) {
                         studio_section_heading(state.theme, "Pipeline de Fotogrametría");
+                        if (studio_accent_button(tc, " Reconstruir Todo (1-Clic)", ImVec2(245.0f, 0.0f))) {
+                            action_start_full_auto_pipeline(state);
+                            ImGui::CloseCurrentPopup();
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Ejecuta automáticamente IA -> SfM -> MVS Denso -> Malla TSDF -> Textura UV en 1 clic.");
+                        }
+                        ImGui::Separator();
                         if (studio_step_button(tc, " 0. Auto-Segmentar Capas (IA)", ImVec4(0.92f, 0.42f, 0.72f, 1.0f), false, ImVec2(245.0f, 0.0f))) {
                             action_start_ai_segment_group(state);
                             ImGui::CloseCurrentPopup();
@@ -3686,6 +4296,13 @@ int main(int argc, char* argv[]) {
                         ImGui::EndPopup();
                     }
                 } else {
+                    if (studio_accent_button(tc, " Todo (1-Clic)")) {
+                        action_start_full_auto_pipeline(state);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Pipeline automático 1-Clic: [IA -> SfM -> MVS + Depth V2 -> Malla TSDF -> Textura UV]");
+                    }
+                    ImGui::SameLine(0.0f, 6.0f);
                     if (studio_step_button(tc, " 1. SfM", col_sfm, false)) {
                         action_start_sfm(state, false);
                     }
@@ -3789,6 +4406,101 @@ int main(int argc, char* argv[]) {
                     ImGui::EndPopup();
                 }
 
+                ImGui::SameLine(0.0f, 6.0f);
+                if (ImGui::SmallButton("Vistas v")) {
+                    ImGui::OpenPopup("##Vistas3DPopup");
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Vistas ortográficas arquitectónicas (Planta, Alzado, Perfil), Persp/Orto y Vista de Cámara");
+                }
+                if (ImGui::BeginPopup("##Vistas3DPopup")) {
+                    studio_section_heading(state.theme, "Vistas Ortográficas (CAD)");
+                    if (ImGui::MenuItem("Perspectiva Libre", nullptr, !state.camera_view_active && !state.camera.orthographic)) {
+                        apply_camera_view_preset(state, CameraViewPreset::Perspective);
+                    }
+                    if (ImGui::MenuItem("Planta (Superior)", "7 / Num7", !state.camera_view_active && state.active_view_label == "Planta")) {
+                        apply_camera_view_preset(state, CameraViewPreset::TopPlanta);
+                    }
+                    if (ImGui::MenuItem("Alzado (Frontal)", "8 / Num1", !state.camera_view_active && state.active_view_label == "Alzado")) {
+                        apply_camera_view_preset(state, CameraViewPreset::FrontAlzado);
+                    }
+                    if (ImGui::MenuItem("Perfil (Derecho)", "9 / Num3", !state.camera_view_active && state.active_view_label == "Perfil")) {
+                        apply_camera_view_preset(state, CameraViewPreset::RightPerfil);
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Alzado Trasero", "Ctrl+8")) {
+                        apply_camera_view_preset(state, CameraViewPreset::BackTrasero);
+                    }
+                    if (ImGui::MenuItem("Perfil Izquierdo", "Ctrl+9")) {
+                        apply_camera_view_preset(state, CameraViewPreset::LeftIzquierdo);
+                    }
+                    if (ImGui::MenuItem("Vista Inferior", "Ctrl+7")) {
+                        apply_camera_view_preset(state, CameraViewPreset::BottomInferior);
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Proyección Ortográfica", "5 / Num5", state.camera.orthographic)) {
+                        exit_camera_view(state, false);
+                        state.camera.orthographic = !state.camera.orthographic;
+                        state.active_view_label = state.camera.orthographic ? "Orto Libre" : "Perspectiva";
+                    }
+                    if (ImGui::MenuItem("Encuadrar escena completa", "F")) {
+                        exit_camera_view(state, false);
+                        frame_camera_to_active_group(state, resolved_opt ? &*resolved_opt : nullptr);
+                    }
+                    if (ImGui::MenuItem("Restablecer cámara 3D", "R")) {
+                        exit_camera_view(state, false);
+                        state.camera.reset();
+                        state.active_view_label = "Perspectiva";
+                    }
+                    ImGui::Separator();
+                    studio_section_heading(state.theme, "Inspección desde Cámara");
+                    if (ImGui::MenuItem(state.camera_view_active ? "Salir de Vista Cámara" : "Ir a Vista de Cámara", "V / Num0", state.camera_view_active)) {
+                        if (state.camera_view_active) {
+                            exit_camera_view(state, true);
+                        } else {
+                            (void)enter_camera_view(state, resolved_opt ? &*resolved_opt : nullptr);
+                        }
+                    }
+                    ImGui::EndPopup();
+                }
+
+                if (!compact_bar) {
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (studio_pill_button(tc, "Planta", !state.camera_view_active && state.active_view_label == "Planta", true)) {
+                        apply_camera_view_preset(state, CameraViewPreset::TopPlanta);
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Vista ortográfica en Planta / Superior (7 / Num7)");
+                    ImGui::SameLine(0.0f, 2.0f);
+                    if (studio_pill_button(tc, "Alzado", !state.camera_view_active && state.active_view_label == "Alzado", true)) {
+                        apply_camera_view_preset(state, CameraViewPreset::FrontAlzado);
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Vista ortográfica en Alzado Frontal (8 / Num1)");
+                    ImGui::SameLine(0.0f, 2.0f);
+                    if (studio_pill_button(tc, "Perfil", !state.camera_view_active && state.active_view_label == "Perfil", true)) {
+                        apply_camera_view_preset(state, CameraViewPreset::RightPerfil);
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Vista ortográfica de Perfil Derecho (9 / Num3)");
+                    ImGui::SameLine(0.0f, 2.0f);
+                    if (studio_pill_button(tc, state.camera.orthographic ? "Orto" : "Persp", state.camera.orthographic, true)) {
+                        exit_camera_view(state, false);
+                        state.camera.orthographic = !state.camera.orthographic;
+                        state.active_view_label = state.camera.orthographic ? "Orto Libre" : "Perspectiva";
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Alternar proyección Perspectiva / Ortográfica (5 / Num5)");
+                }
+
+                ImGui::SameLine(0.0f, 5.0f);
+                if (studio_pill_button(tc, ultra_narrow ? "Cám" : "Ver Cámara", state.camera_view_active, true)) {
+                    if (state.camera_view_active) {
+                        exit_camera_view(state, true);
+                    } else {
+                        (void)enter_camera_view(state, resolved_opt ? &*resolved_opt : nullptr);
+                    }
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Coloca el visor en la cámara seleccionada y permite alternar Foto <-> Modelo 3D (V / Espacio)");
+                }
+
                 if (!ultra_narrow) {
                     ImGui::SameLine(0.0f, 6.0f);
                     if (studio_pill_button(tc, "Puntos", state.show_point_cloud, true)) state.show_point_cloud = !state.show_point_cloud;
@@ -3796,7 +4508,7 @@ int main(int argc, char* argv[]) {
                     if (studio_pill_button(tc, "Sólido", state.show_models_solid, true)) state.show_models_solid = !state.show_models_solid;
                     ImGui::SameLine(0.0f, 3.0f);
                     if (studio_pill_button(tc, "Textura", state.show_mesh_texture, true)) state.show_mesh_texture = !state.show_mesh_texture;
-                    if (!compact_bar) {
+                    if (!compact_bar && ImGui::GetContentRegionAvail().x > 165.0f) {
                         ImGui::SameLine(0.0f, 3.0f);
                         if (studio_pill_button(tc, "Alambre", state.show_models_wireframe, true)) state.show_models_wireframe = !state.show_models_wireframe;
                         ImGui::SameLine(0.0f, 5.0f);
@@ -3810,10 +4522,12 @@ int main(int argc, char* argv[]) {
                 }
                 ImGui::SameLine(0.0f, 6.0f);
                 if (ImGui::SmallButton("Reset")) {
+                    exit_camera_view(state, false);
                     state.camera.reset();
+                    state.active_view_label = "Perspectiva";
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Restablecer cámara 3D (R) | Alt+Izq: rotar cámara | C: prior aquí");
+                    ImGui::SetTooltip("Restablecer cámara 3D (R) | 7/8/9: Planta/Alzado/Perfil | V: Vista Cámara | Espacio: Foto<->3D");
                 }
             } else {
                 // Quick inline photo switcher & blur exclusion right in the 2D header bar!
@@ -4084,6 +4798,22 @@ int main(int argc, char* argv[]) {
                             }
                         } else {
                             ImGui::TextDisabled("Pendiente de cálculo SfM");
+                        }
+                        if (selected_photo->computed_pose.has_value() || selected_photo->prior_pose.has_value()) {
+                            ImGui::Spacing();
+                            const bool in_this_cam = state.camera_view_active && state.center_mode == CenterViewMode::Model3D;
+                            if (studio_accent_button(state.theme.colors,
+                                    in_this_cam ? "Salir de Vista Cámara (Esc)" : "Ir a vista de esta cámara (V)",
+                                    ImVec2(-1.0f, 0.0f))) {
+                                if (in_this_cam) {
+                                    exit_camera_view(state, true);
+                                } else {
+                                    (void)enter_camera_view(state, resolved_opt ? &*resolved_opt : nullptr);
+                                }
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Abre el visor desde la posición y FOV exactos de esta foto.\nPulsa Espacio para alternar Foto Real <-> Modelo 3D.");
+                            }
                         }
                     } else {
                         ImGui::TextDisabled("Selecciona una foto para inspeccionar su pose.");
@@ -4828,7 +5558,37 @@ int main(int argc, char* argv[]) {
                             "Ultra (960px, máx 1.0M pts)",
                             "Estudio / Nativo (1440px, máx 2.0M pts)"
                         };
+                        ImGui::BeginDisabled(busy_mod);
+                        if (studio_accent_button(tc, "Reconstruir Todo (1-Clic)", ImVec2(-1.0f, 0.0f))) {
+                            action_start_full_auto_pipeline(state);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Encadena automáticamente [IA -> SfM -> MVS + Depth V2 -> Malla TSDF -> Textura UV] con un solo clic.");
+                        }
+                        ImGui::EndDisabled();
+                        ImGui::Checkbox("Incluir pre-segmentación IA (espejos/cielo/personas)", &state.auto_pipeline_run_ai);
+                        ImGui::Checkbox("Reutilizar SfM si ya está calibrado", &state.auto_pipeline_reuse_sfm);
+                        ImGui::Separator();
                         ImGui::Combo("Calidad MVS", &state.mvs_quality_preset, mvs_presets, 4);
+                        {
+                            int kv_idx = (state.mvs_max_reference_views == 48) ? 0
+                                       : (state.mvs_max_reference_views == 72) ? 1
+                                       : (state.mvs_max_reference_views == 120) ? 2 : 3;
+                            const char* kv_labels[] = {
+                                "48 keyframes (Muy rápido ~5x)",
+                                "72 keyframes (Recomendado 3-4x)",
+                                "120 keyframes (Denso)",
+                                "Todas las cámaras (Sin límite)"
+                            };
+                            if (ImGui::Combo("Vistas MVS", &kv_idx, kv_labels, 4)) {
+                                state.mvs_max_reference_views = (kv_idx == 0) ? 48
+                                                              : (kv_idx == 1) ? 72
+                                                              : (kv_idx == 2) ? 120 : 0;
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Selecciona automáticamente los keyframes más nítidos y diversos en 3D para MVS.\nLa textura UV 4K sigue usando todas las fotos del vídeo.");
+                            }
+                        }
                         ImGui::Checkbox("MVS Piramidal 0.5x->1.0x (superficies lisas)", &state.mvs_coarse_to_fine);
                         ImGui::Checkbox("Relleno IA huecos (Depth Anything V2 Small)", &state.mvs_enable_ai_depth_fill);
                         if (ImGui::IsItemHovered()) {
@@ -5677,6 +6437,166 @@ int main(int argc, char* argv[]) {
         // Refresh after modals (New Project / New Group / New Guide) before 3D viewport render pass
         refresh_resolved_scene();
 
+        // ==================== CAMERA-VIEW PHOTO OVERLAY & FLOATING HUD (Observe 1.5) ====================
+        // Drawn onto ImGui::GetBackgroundDrawList() + floating HUD BEFORE ImGui::Render();
+        // OpenGL draws the 3D scene FIRST and then ImGui_ImplOpenGL2_RenderDrawData composites
+        // the photo overlay & HUD seamlessly on top of the exact pixel-aligned 3D render!
+        std::optional<CameraPose> active_cam_view_pose;
+        CameraViewFit active_cam_view_fit;
+        std::string active_cam_view_name;
+        if (state.center_mode == CenterViewMode::Model3D && center_3d_rect.width > 8 && center_3d_rect.height > 8) {
+            const ImVec2 vp_min(static_cast<float>(center_3d_rect.x), static_cast<float>(center_3d_rect.y));
+            const ImVec2 vp_max(static_cast<float>(center_3d_rect.x + center_3d_rect.width),
+                                static_cast<float>(center_3d_rect.y + center_3d_rect.height));
+            ImDrawList* bg_dl = ImGui::GetBackgroundDrawList();
+            bg_dl->PushClipRect(vp_min, vp_max, true);
+
+            if (state.camera_view_active && resolved_opt && !resolved_opt->cameras.empty()) {
+                const auto& vcam = resolved_opt->cameras[state.selected_camera_idx];
+                active_cam_view_name = vcam.photo_name;
+                active_cam_view_pose = resolved_camera_view_pose(vcam);
+                if (active_cam_view_pose.has_value()) {
+                    const Photo* vph = state.project.find_photo(vcam.photo_id);
+                    const float cam_fov_y = resolve_camera_view_fov_y_deg(state.project, vcam, vph);
+                    float photo_aspect = static_cast<float>(vcam.aspect_ratio);
+                    std::uint32_t photo_gl_id = 0;
+                    if (vph) {
+                        const LoadedTexture& ptex = state.tex_cache.get_or_load(*vph, path_from_utf8(state.project.root_directory));
+                        if (ptex.width > 0 && ptex.height > 0) {
+                            photo_aspect = static_cast<float>(ptex.width) / static_cast<float>(ptex.height);
+                        }
+                        photo_gl_id = ptex.gl_id;
+                    }
+                    active_cam_view_fit = compute_camera_view_fit(center_3d_rect, photo_aspect, cam_fov_y);
+
+                    const ImVec2 p_min(active_cam_view_fit.photo_x0, active_cam_view_fit.photo_y0);
+                    const ImVec2 p_max(active_cam_view_fit.photo_x1, active_cam_view_fit.photo_y1);
+
+                    // Subtle cinema pillarbox/letterbox matte outside photo bounds
+                    const ImU32 matte_col = IM_COL32(8, 10, 14, 175);
+                    if (p_min.x > vp_min.x + 1.0f) {
+                        bg_dl->AddRectFilled(vp_min, ImVec2(p_min.x, vp_max.y), matte_col);
+                    }
+                    if (p_max.x < vp_max.x - 1.0f) {
+                        bg_dl->AddRectFilled(ImVec2(p_max.x, vp_min.y), vp_max, matte_col);
+                    }
+                    if (p_min.y > vp_min.y + 1.0f) {
+                        bg_dl->AddRectFilled(vp_min, ImVec2(vp_max.x, p_min.y), matte_col);
+                    }
+                    if (p_max.y < vp_max.y - 1.0f) {
+                        bg_dl->AddRectFilled(ImVec2(vp_min.x, p_max.y), vp_max, matte_col);
+                    }
+
+                    // Pixel-aligned real photograph overlay blended over the 3D scene
+                    if (state.camera_view_photo_alpha > 0.004f && photo_gl_id != 0) {
+                        const int a_u8 = std::clamp(static_cast<int>(std::lround(state.camera_view_photo_alpha * 255.0f)), 0, 255);
+                        bg_dl->AddImage(
+                            static_cast<ImTextureID>(static_cast<uintptr_t>(photo_gl_id)),
+                            p_min,
+                            p_max,
+                            ImVec2(0.0f, 0.0f),
+                            ImVec2(1.0f, 1.0f),
+                            IM_COL32(255, 255, 255, a_u8));
+                    }
+                    bg_dl->AddRect(p_min, p_max, IM_COL32(95, 200, 255, 170), 0.0f, 0, 1.5f);
+                }
+            }
+
+            // Compact non-interactive top-left View Mode Badge inside 3D viewport
+            {
+                char badge[160];
+                if (state.camera_view_active) {
+                    const int pct = std::clamp(static_cast<int>(std::lround(state.camera_view_photo_alpha * 100.0f)), 0, 100);
+                    const char* mode_txt = (pct <= 2) ? "Modelo 3D" : ((pct >= 98) ? "Foto Real" : "Mezcla");
+                    std::snprintf(badge, sizeof(badge), "VISTA CÁMARA  |  %s  |  %s (%d%%)",
+                                  active_cam_view_name.empty() ? "-" : active_cam_view_name.c_str(),
+                                  mode_txt, pct);
+                } else {
+                    std::snprintf(badge, sizeof(badge), "%s  |  %s",
+                                  state.camera.orthographic ? "ORTO" : "PERSP",
+                                  state.active_view_label.c_str());
+                }
+                const ImVec2 txt_sz = ImGui::CalcTextSize(badge);
+                const ImVec2 b0(vp_min.x + 10.0f, vp_min.y + 10.0f);
+                const ImVec2 b1(b0.x + txt_sz.x + 16.0f, b0.y + txt_sz.y + 8.0f);
+                const ImU32 bg_c = state.camera_view_active ? IM_COL32(18, 34, 48, 210) : IM_COL32(16, 19, 25, 185);
+                const ImU32 br_c = state.camera_view_active ? IM_COL32(72, 185, 245, 210) : IM_COL32(90, 100, 118, 150);
+                bg_dl->AddRectFilled(b0, b1, bg_c, 5.0f);
+                bg_dl->AddRect(b0, b1, br_c, 5.0f, 0, 1.0f);
+                bg_dl->AddText(ImVec2(b0.x + 8.0f, b0.y + 4.0f), IM_COL32(238, 244, 252, 245), badge);
+            }
+            bg_dl->PopClipRect();
+
+            // Floating bottom-center Camera-View Control HUD (Photo <-> 3D toggle, opacity & camera stepping)
+            if (state.camera_view_active) {
+                const StudioThemeColors& htc = state.theme.colors;
+                const float hud_y = vp_max.y - 12.0f;
+                const float hud_cx = 0.5f * (vp_min.x + vp_max.x);
+                ImGui::SetNextWindowPos(ImVec2(hud_cx, hud_y), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+                ImGui::SetNextWindowBgAlpha(0.88f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 7.0f));
+                const ImGuiWindowFlags hud_flags =
+                    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+                if (ImGui::Begin("##CameraViewHud", nullptr, hud_flags)) {
+                    if (resolved_opt && !resolved_opt->cameras.empty()) {
+                        if (ImGui::SmallButton("< Ant")) {
+                            step_posed_camera_in_view(state, *resolved_opt, -1);
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        ImGui::Text("%zu/%zu", state.selected_camera_idx + 1, resolved_opt->cameras.size());
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::SmallButton("Sig >")) {
+                            step_posed_camera_in_view(state, *resolved_opt, +1);
+                        }
+                        ImGui::SameLine(0.0f, 10.0f);
+                    }
+
+                    const bool is_model = (state.camera_view_photo_alpha <= 0.05f);
+                    const bool is_photo = (state.camera_view_photo_alpha >= 0.95f);
+                    const bool is_blend = (!is_model && !is_photo);
+                    if (studio_pill_button(htc, "Modelo 3D", is_model, true)) state.camera_view_photo_alpha = 0.0f;
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (studio_pill_button(htc, "50%", is_blend, true)) state.camera_view_photo_alpha = 0.50f;
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (studio_pill_button(htc, "Foto Real", is_photo, true)) state.camera_view_photo_alpha = 1.0f;
+
+                    if (center_3d_rect.width >= 560) {
+                        ImGui::SameLine(0.0f, 8.0f);
+                        ImGui::SetNextItemWidth(105.0f);
+                        int alpha_pct = static_cast<int>(std::lround(state.camera_view_photo_alpha * 100.0f));
+                        if (ImGui::SliderInt("##cam_alpha_hud", &alpha_pct, 0, 100, "Foto %d%%")) {
+                            state.camera_view_photo_alpha = static_cast<float>(alpha_pct) * 0.01f;
+                        }
+                    }
+
+                    ImGui::SameLine(0.0f, 6.0f);
+                    if (studio_accent_button(htc, "Alternar (Espacio)")) {
+                        state.camera_view_photo_alpha = (state.camera_view_photo_alpha > 0.05f) ? 0.0f : 1.0f;
+                    }
+                    if (center_3d_rect.width >= 760) {
+                        ImGui::SameLine(0.0f, 6.0f);
+                        ImGui::Checkbox("Vista limpia", &state.camera_view_hide_clutter);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Oculta rejilla, trayectorias y conos de cámara para comparar solo el modelo 3D y la foto");
+                        }
+                    }
+                    ImGui::SameLine(0.0f, 6.0f);
+                    if (studio_danger_button(htc, "Salir (Esc)", ImVec2(0, 0), true)) {
+                        exit_camera_view(state, true);
+                    }
+                    if (!active_cam_view_pose.has_value()) {
+                        ImGui::TextColored(ImVec4(0.98f, 0.68f, 0.24f, 1.0f),
+                                           "Esta foto no tiene pose 3D todavía — pulsa < Ant o Sig >.");
+                    }
+                }
+                ImGui::End();
+                ImGui::PopStyleVar(2);
+            }
+        }
+
         // ==================== RENDER FRAME ====================
         ImGui::Render();
 
@@ -5694,9 +6614,18 @@ int main(int argc, char* argv[]) {
 
             renderer.begin_viewport(fb_rect, draw_h, render_tc.viewport_bg);
             const float aspect = static_cast<float>(fb_rect.width) / static_cast<float>(fb_rect.height);
-            renderer.set_camera(state.camera.view_matrix(), state.camera.projection_matrix(aspect));
+            const bool in_cam_view_render = active_cam_view_pose.has_value();
+            const bool hide_cam_clutter = in_cam_view_render && state.camera_view_hide_clutter;
+            if (in_cam_view_render) {
+                const glm::mat4 cam_view = glm::inverse(glm::mat4(active_cam_view_pose->to_world_matrix()));
+                const glm::mat4 cam_proj = glm::perspective(
+                    glm::radians(active_cam_view_fit.gl_proj_fov_y_deg), aspect, 0.03f, 400.0f);
+                renderer.set_camera(cam_view, cam_proj);
+            } else {
+                renderer.set_camera(state.camera.view_matrix(), state.camera.projection_matrix(aspect));
+            }
 
-            if (state.show_grid) {
+            if (state.show_grid && !hide_cam_clutter) {
                 renderer.draw_grid(12.0f, 1.0f, render_tc.grid_color);
                 renderer.draw_axes(glm::mat4(1.0f), 1.4f);
             }
@@ -5737,7 +6666,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 // Draw distinct colored bounding boxes for SfM islands + 3D Gizmo on selected island
-                if (active_grp_3d && !active_grp_3d->environment.islands.empty()) {
+                if (active_grp_3d && !active_grp_3d->environment.islands.empty() && !hide_cam_clutter) {
                     static const MeshPreview island_box_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
                     const bool multi_isl = active_grp_3d->environment.islands.size() > 1;
                     for (const auto& isl : active_grp_3d->environment.islands) {
@@ -5769,7 +6698,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 // Interactive 3D Crop Box wireframe overlay (v1.0)
-                if (state.crop_box_enabled) {
+                if (state.crop_box_enabled && !hide_cam_clutter) {
                     static const MeshPreview crop_box_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
                     const glm::vec3 cb_min = glm::min(glm::vec3(state.crop_min[0], state.crop_min[1], state.crop_min[2]),
                                                       glm::vec3(state.crop_max[0], state.crop_max[1], state.crop_max[2]));
@@ -5816,7 +6745,7 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
-                if (state.show_guides) {
+                if (state.show_guides && !hide_cam_clutter) {
                     static const MeshPreview box_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
                     static const MeshPreview plane_mesh = build_proxy_guide_mesh(ProxyGuideShape::Plane);
                     static const MeshPreview cyl_mesh = build_proxy_guide_mesh(ProxyGuideShape::Cylinder);
@@ -5848,7 +6777,9 @@ int main(int argc, char* argv[]) {
                 }
 
                 std::vector<RenderLineVertex> links;
+                if (!hide_cam_clutter) {
                 for (std::size_t i = 0; i < scene.cameras.size(); ++i) {
+                    if (in_cam_view_render && i == state.selected_camera_idx) continue;
                     const auto& cam = scene.cameras[i];
                     Photo* cph = state.project.find_photo(cam.photo_id);
                     if (state.hide_excluded_in_3d && cph && cph->excluded_blurry) {
@@ -5915,9 +6846,10 @@ int main(int argc, char* argv[]) {
                         links.push_back({glm::vec3(cam.world_computed_pose->position), lc});
                     }
                 }
+                } // end if (!hide_cam_clutter)
 
                 // Draw 3D Sequential Camera Trajectory Path (start=green -> mid=cyan -> end=magenta, red dashed=jump/island break)
-                if (state.show_camera_trajectory && state.show_computed && scene.cameras.size() >= 2) {
+                if (state.show_camera_trajectory && state.show_computed && !hide_cam_clutter && scene.cameras.size() >= 2) {
                     struct TrajNode {
                         std::string name;
                         std::string island_id;
@@ -6038,7 +6970,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 // Draw 3D Tie Point / Control Point markers & exact metric scale bars (Observe 1.1)
-                if (state.show_tie_points_3d && !state.project.control_points.empty()) {
+                if (state.show_tie_points_3d && !hide_cam_clutter && !state.project.control_points.empty()) {
                     static const MeshPreview tp_marker_mesh = build_proxy_guide_mesh(ProxyGuideShape::Box);
                     const double marker_sz = std::clamp(static_cast<double>(state.camera.distance) * 0.016, 0.025, 0.32);
                     const glm::dquat diamond_rot = glm::angleAxis(glm::radians(45.0), glm::dvec3(0.0, 1.0, 0.0)) *

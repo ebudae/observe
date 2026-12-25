@@ -263,7 +263,7 @@ struct ObservePataskBridge::Impl {
     void rebuild_client_locked() {
         patask::core::Config cfg;
         cfg.toolName = "Observe";
-        cfg.toolVersion = "1.4.0";
+        cfg.toolVersion = "1.5.0";
         cfg.toolKind = "3d";
         cfg.hostName = "Observe Desktop";
         cfg.deviceName = get_computer_name_utf8();

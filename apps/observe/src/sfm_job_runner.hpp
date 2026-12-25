@@ -26,7 +26,8 @@ enum class ComputeJobKind {
     TextureBake = 5,
     AiSegmentGroup = 6,
     AiModelDownload = 7,
-    VideoImport = 8
+    VideoImport = 8,
+    FullAutoPipeline = 9
 };
 
 struct VideoImportJobResult {
@@ -65,6 +66,41 @@ struct AiBatchSegmentResult {
     std::size_t reflective_photos = 0;
     double elapsed_seconds = 0.0;
     std::vector<AiBatchPhotoMaskUpdate> updates;
+};
+
+struct FullAutoPipelineOptions {
+    bool run_ai_segment = true;
+    bool skip_reviewed_ai = true;
+    AiSegmentOptions ai_opts;
+
+    bool run_sfm = true;
+    observe::sfm::SfmOptions sfm_opts;
+
+    bool run_mvs = true;
+    observe::sfm::MvsDenseOptions mvs_opts;
+
+    bool run_mesh = true;
+    observe::sfm::MeshReconstructOptions mesh_opts;
+
+    bool run_texture = true;
+    std::filesystem::path out_atlas_png;
+    observe::sfm::TextureBakeOptions tex_opts;
+};
+
+struct FullAutoPipelineResult {
+    bool success = false;
+    bool cancelled = false;
+    std::string group_id;
+    std::string summary;
+    std::string error;
+    double elapsed_seconds = 0.0;
+
+    std::optional<AiBatchSegmentResult> ai_result;
+    std::optional<observe::sfm::SfmResult> sfm_result;
+    bool sfm_additive_used = false;
+    std::optional<observe::sfm::MvsDenseResult> mvs_result;
+    std::optional<observe::sfm::MeshReconstructResult> mesh_result;
+    std::optional<observe::sfm::TextureBakeResult> texture_result;
 };
 
 struct AiDownloadJobResult {
@@ -157,6 +193,12 @@ public:
                             VideoImportOptions options = {},
                             bool replace_existing_photos = false);
 
+    // Launches a 1-click full automatic pipeline chaining [IA -> SfM -> MVS + Depth V2 -> TSDF Mesh -> UV Texture] (Observe 1.5).
+    bool start_full_auto_pipeline(observe::core::Project project_snapshot,
+                                  std::string group_id,
+                                  std::filesystem::path project_root,
+                                  FullAutoPipelineOptions options = {});
+
     void request_cancel() noexcept;
     void cancel_and_join();
 
@@ -169,6 +211,7 @@ public:
     [[nodiscard]] std::optional<AiBatchSegmentResult> take_finished_ai_segment_result();
     [[nodiscard]] std::optional<AiDownloadJobResult> take_finished_ai_download_result();
     [[nodiscard]] std::optional<VideoImportJobResult> take_finished_video_import_result();
+    [[nodiscard]] std::optional<FullAutoPipelineResult> take_finished_full_auto_result();
 
 private:
     mutable std::mutex mtx_;
@@ -186,6 +229,7 @@ private:
     std::optional<AiBatchSegmentResult> ai_segment_result_;
     std::optional<AiDownloadJobResult> ai_download_result_;
     std::optional<VideoImportJobResult> video_import_result_;
+    std::optional<FullAutoPipelineResult> full_auto_result_;
 };
 
 } // namespace observe::app

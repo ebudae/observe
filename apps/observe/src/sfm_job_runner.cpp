@@ -3,6 +3,7 @@
 #include "asset_importers.hpp"
 #include "observe/core/path_utf8.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <iomanip>
 #include <sstream>
@@ -681,6 +682,311 @@ bool SfmJobRunner::start_video_import(std::string group_id,
     return true;
 }
 
+bool SfmJobRunner::start_full_auto_pipeline(observe::core::Project project_snapshot,
+                                            std::string group_id,
+                                            std::filesystem::path project_root,
+                                            FullAutoPipelineOptions options) {
+    if (running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
+    cancel_.store(false, std::memory_order_release);
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        result_.reset();
+        mvs_result_.reset();
+        mesh_result_.reset();
+        stitch_result_.reset();
+        texture_result_.reset();
+        ai_segment_result_.reset();
+        ai_download_result_.reset();
+        video_import_result_.reset();
+        full_auto_result_.reset();
+        progress_.running = true;
+        progress_.job_kind = ComputeJobKind::FullAutoPipeline;
+        progress_.fraction = 0.0f;
+        progress_.stage = "Pipeline 1-Clic";
+        progress_.detail = "Preparando reconstruccion automatica completa...";
+        progress_.group_id = group_id;
+    }
+    running_.store(true, std::memory_order_release);
+
+    worker_ = std::thread([this,
+                           proj = std::move(project_snapshot),
+                           gid = std::move(group_id),
+                           root = std::move(project_root),
+                           opts = std::move(options)]() mutable {
+        const auto t_all0 = std::chrono::steady_clock::now();
+        FullAutoPipelineResult out;
+        out.group_id = gid;
+        out.sfm_additive_used = opts.sfm_opts.additive_only;
+
+        const float w_ai   = opts.run_ai_segment ? 0.10f : 0.0f;
+        const float w_sfm  = opts.run_sfm        ? 0.24f : 0.0f;
+        const float w_mvs  = opts.run_mvs        ? 0.40f : 0.0f;
+        const float w_mesh = opts.run_mesh       ? 0.14f : 0.0f;
+        const float w_tex  = opts.run_texture    ? 0.12f : 0.0f;
+        const float w_sum  = std::max(1e-4f, w_ai + w_sfm + w_mvs + w_mesh + w_tex);
+
+        const int total_steps =
+            (opts.run_ai_segment ? 1 : 0) +
+            (opts.run_sfm ? 1 : 0) +
+            (opts.run_mvs ? 1 : 0) +
+            (opts.run_mesh ? 1 : 0) +
+            (opts.run_texture ? 1 : 0);
+        int cur_step = 0;
+        float base_frac = 0.0f;
+
+        auto make_step_cb = [this](int step_num, int step_total, const char* tag, float f0, float fw) {
+            return [this, step_num, step_total, tag, f0, fw](const observe::sfm::SfmProgress& p) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                progress_.fraction = std::clamp(f0 + std::clamp(p.fraction, 0.0f, 1.0f) * fw, 0.0f, 0.999f);
+                progress_.stage = "[" + std::to_string(step_num) + "/" + std::to_string(step_total) + "] " +
+                                  std::string(tag) + (p.stage.empty() ? "" : (" - " + p.stage));
+                progress_.detail = p.detail;
+            };
+        };
+
+        std::vector<std::string> step_summaries;
+        bool aborted = false;
+
+        // ==================== STAGE 1: AI Semantic Pre-Segmentation (Rule R-03 safe) ====================
+        if (!aborted && opts.run_ai_segment) {
+            ++cur_step;
+            const float fw = w_ai / w_sum;
+            const auto t0 = std::chrono::steady_clock::now();
+            AiBatchSegmentResult bres;
+            bres.group_id = gid;
+            if (const observe::core::Group* grp = proj.find_group(gid)) {
+                std::vector<observe::core::Photo*> targets;
+                for (const auto& pid : grp->photo_ids) {
+                    if (observe::core::Photo* ph = proj.find_photo(pid)) {
+                        if (ph->excluded_blurry) continue;
+                        if (opts.skip_reviewed_ai &&
+                            ph->mask_review_state == observe::core::MaskReviewState::Reviewed) {
+                            continue;
+                        }
+                        targets.push_back(ph);
+                    }
+                }
+                const std::size_t total = targets.size();
+                for (std::size_t i = 0; i < total; ++i) {
+                    if (cancel_.load(std::memory_order_acquire)) {
+                        bres.cancelled = true;
+                        out.cancelled = true;
+                        aborted = true;
+                        break;
+                    }
+                    observe::core::Photo* ph = targets[i];
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        const float local_f = static_cast<float>(i) / static_cast<float>(std::max<std::size_t>(1, total));
+                        progress_.fraction = std::clamp(base_frac + local_f * fw, 0.0f, 0.999f);
+                        progress_.stage = "[" + std::to_string(cur_step) + "/" + std::to_string(total_steps) +
+                                          "] IA Capas (" + std::to_string(i + 1) + "/" + std::to_string(total) + ")";
+                        progress_.detail = ph->name;
+                    }
+                    ph->ensure_bitmap_mask(768);
+                    if (!ph->class_mask_file_path.empty() && !ph->mask_dirty) {
+                        std::filesystem::path mp = observe::core::path_from_utf8(ph->class_mask_file_path);
+                        if (mp.is_relative() && !root.empty()) mp = root / mp;
+                        (void)load_class_mask_png(ph->bitmap_mask, mp);
+                    }
+                    const int mw = ph->bitmap_mask.width();
+                    const int mh = ph->bitmap_mask.height();
+                    std::vector<unsigned char> img_rgba;
+                    if (!decode_photo_rgba_for_mask(*ph, root, mw, mh, img_rgba)) continue;
+
+                    const AiSceneSegmentResult sres = AiVisionEngine::instance().segment_scene_rgba(
+                        img_rgba.data(), mw, mh, mw, mh, opts.ai_opts);
+                    ++bres.photos_processed;
+                    if (!sres.ok) continue;
+
+                    bres.backend_name = sres.backend_name;
+                    bres.used_neural_model = bres.used_neural_model || sres.used_neural_model;
+                    const std::size_t min_cnt = static_cast<std::size_t>(std::max(16, (mw * mh) / 400));
+                    if (sres.person_px >= min_cnt) ++bres.person_photos;
+                    if (sres.vehicle_px >= min_cnt) ++bres.vehicle_photos;
+                    if (sres.sky_px >= min_cnt) ++bres.sky_photos;
+                    if (sres.tree_px >= min_cnt) ++bres.tree_photos;
+                    if (sres.ground_px >= min_cnt) ++bres.ground_photos;
+                    if (sres.reflective_px >= min_cnt) ++bres.reflective_photos;
+
+                    // Strictly Rule R-03: paints ONLY unassigned pixels!
+                    const std::size_t painted = ph->bitmap_mask.apply_ai_class_suggestions(
+                        sres.labels.data(), sres.labels.size());
+                    if (painted > 0) {
+                        ++bres.photos_updated;
+                        std::string rel_path = ph->class_mask_file_path;
+                        if (rel_path.empty()) {
+                            rel_path = "masks/mask_" + sanitize_filename_component(ph->id) + ".png";
+                        }
+                        ph->class_mask_file_path = rel_path;
+                        if (!root.empty()) {
+                            std::filesystem::path save_p = observe::core::path_from_utf8(rel_path);
+                            if (save_p.is_relative()) save_p = root / save_p;
+                            (void)save_class_mask_png(ph->bitmap_mask, save_p);
+                        }
+                        AiBatchPhotoMaskUpdate upd;
+                        upd.photo_id = ph->id;
+                        upd.width = mw;
+                        upd.height = mh;
+                        upd.class_map = ph->bitmap_mask.class_map();
+                        upd.layer_bits = ph->bitmap_mask.layer_bits();
+                        upd.instance_bits = ph->bitmap_mask.instance_bits();
+                        upd.instance_palette = ph->bitmap_mask.instance_palette();
+                        upd.saved_mask_rel_path = rel_path;
+                        bres.updates.push_back(std::move(upd));
+                    }
+                }
+                bres.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                bres.success = !bres.cancelled;
+                if (bres.success) {
+                    step_summaries.push_back("IA:" + std::to_string(bres.photos_updated) + "f");
+                }
+            }
+            out.ai_result = std::move(bres);
+            base_frac += fw;
+        }
+
+        // ==================== STAGE 2: SfM Calibration & Sparse Cloud ====================
+        if (!aborted && opts.run_sfm) {
+            ++cur_step;
+            const float fw = w_sfm / w_sum;
+            auto cb = make_step_cb(cur_step, total_steps, "SfM", base_frac, fw);
+            observe::sfm::SfmResult sres = observe::sfm::SfmEngine::reconstruct_group(
+                proj, gid, root, opts.sfm_opts, &cancel_, cb);
+            if (sres.cancelled) {
+                out.cancelled = true;
+                aborted = true;
+            } else if (!sres.success) {
+                out.error = "Pipeline detenido en SfM: " + sres.error;
+                aborted = true;
+            } else {
+                observe::sfm::apply_sfm_result_to_project(proj, gid, sres, opts.sfm_opts.additive_only);
+                step_summaries.push_back("SfM:" + std::to_string(sres.registered_photos) + "/" +
+                                         std::to_string(sres.total_active_photos) + "cam");
+            }
+            out.sfm_result = std::move(sres);
+            base_frac += fw;
+        }
+
+        // ==================== STAGE 3: Semantic Dense MVS + Depth Anything V2 ====================
+        if (!aborted && opts.run_mvs) {
+            ++cur_step;
+            const float fw = w_mvs / w_sum;
+            auto cb = make_step_cb(cur_step, total_steps, "MVS Denso", base_frac, fw);
+            observe::sfm::MvsDenseOptions mvs_opts = opts.mvs_opts;
+            if (mvs_opts.enable_ai_depth_fill && !mvs_opts.mono_depth_cb) {
+                const AiVisionStatus ai_st = AiVisionEngine::instance().status();
+                if (ai_st.onnx_compiled && ai_st.depth_model_present) {
+                    static_assert(sizeof(glm::vec3) == 3u * sizeof(float), "glm::vec3 must be 3 packed floats");
+                    mvs_opts.mono_depth_cb = [](const std::string& /*photo_id*/,
+                                                const glm::vec3* rgb01,
+                                                int w,
+                                                int h,
+                                                std::vector<float>& out_rel_inv_depth) -> bool {
+                        if (!rgb01 || w <= 2 || h <= 2) return false;
+                        AiDepthResult dres = AiVisionEngine::instance().estimate_depth_rgb_f32(
+                            reinterpret_cast<const float*>(rgb01), w, h, w, h);
+                        if (!dres.ok || dres.rel_inv_depth.size() != static_cast<std::size_t>(w) * static_cast<std::size_t>(h)) {
+                            return false;
+                        }
+                        out_rel_inv_depth = std::move(dres.rel_inv_depth);
+                        return true;
+                    };
+                }
+            }
+            observe::sfm::MvsDenseResult mres = observe::sfm::MvsDenseEngine::reconstruct_dense_group(
+                proj, gid, root, mvs_opts, &cancel_, cb);
+            if (mres.cancelled) {
+                out.cancelled = true;
+                aborted = true;
+            } else if (!mres.success) {
+                out.error = "Pipeline detenido en MVS: " + mres.error;
+                aborted = true;
+            } else {
+                observe::sfm::apply_mvs_dense_to_project(proj, gid, mres);
+                step_summaries.push_back("MVS:" + std::to_string(mres.dense_points.size()) + "pts");
+            }
+            out.mvs_result = std::move(mres);
+            base_frac += fw;
+        }
+
+        // ==================== STAGE 4: TSDF Surface Mesh Reconstruction ====================
+        if (!aborted && opts.run_mesh) {
+            ++cur_step;
+            const float fw = w_mesh / w_sum;
+            auto cb = make_step_cb(cur_step, total_steps, "Malla TSDF", base_frac, fw);
+            observe::sfm::MeshReconstructResult meshres = observe::sfm::MeshReconstructor::reconstruct_group_mesh(
+                proj, gid, opts.mesh_opts, &cancel_, cb);
+            if (meshres.cancelled) {
+                out.cancelled = true;
+                aborted = true;
+            } else if (!meshres.success) {
+                out.error = "Pipeline detenido en Malla 3D: " + meshres.error;
+                aborted = true;
+            } else {
+                observe::sfm::apply_mesh_result_to_project(proj, gid, meshres);
+                step_summaries.push_back("Malla:" + std::to_string(meshres.triangle_count) + "tris");
+            }
+            out.mesh_result = std::move(meshres);
+            base_frac += fw;
+        }
+
+        // ==================== STAGE 5: UV Photographic Texture Atlas + Seam Levelling ====================
+        if (!aborted && opts.run_texture) {
+            ++cur_step;
+            const float fw = w_tex / w_sum;
+            auto cb = make_step_cb(cur_step, total_steps, "Textura UV", base_frac, fw);
+            observe::sfm::TextureBakeResult tres = observe::sfm::MeshTextureBaker::bake_group_mesh_texture(
+                proj, gid, root, opts.out_atlas_png, opts.tex_opts, &cancel_, cb);
+            if (tres.cancelled) {
+                out.cancelled = true;
+                aborted = true;
+            } else if (!tres.success) {
+                out.error = "Pipeline detenido en Textura UV: " + tres.error;
+                aborted = true;
+            } else {
+                observe::sfm::apply_texture_bake_to_project(proj, gid, tres);
+                step_summaries.push_back("Atlas:" + std::to_string(tres.atlas_width) + "px");
+            }
+            out.texture_result = std::move(tres);
+            base_frac += fw;
+        }
+
+        out.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all0).count();
+        out.success = !aborted && !out.cancelled;
+
+        std::ostringstream oss;
+        oss << (out.success ? "Pipeline 1-Clic completado" : (out.cancelled ? "Pipeline 1-Clic cancelado" : "Pipeline 1-Clic parcial"))
+            << " (" << std::fixed << std::setprecision(1) << out.elapsed_seconds << "s)";
+        if (!step_summaries.empty()) {
+            oss << " — ";
+            for (std::size_t i = 0; i < step_summaries.size(); ++i) {
+                if (i > 0) oss << " | ";
+                oss << step_summaries[i];
+            }
+        }
+        out.summary = oss.str();
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            full_auto_result_ = std::move(out);
+            progress_.running = false;
+            progress_.fraction = 1.0f;
+        }
+        running_.store(false, std::memory_order_release);
+        finished_kind_.store(static_cast<int>(ComputeJobKind::FullAutoPipeline), std::memory_order_release);
+    });
+
+    return true;
+}
+
 void SfmJobRunner::request_cancel() noexcept {
     cancel_.store(true, std::memory_order_release);
 }
@@ -701,6 +1007,7 @@ void SfmJobRunner::cancel_and_join() {
     ai_segment_result_.reset();
     ai_download_result_.reset();
     video_import_result_.reset();
+    full_auto_result_.reset();
     progress_.running = false;
     progress_.job_kind = ComputeJobKind::None;
 }
@@ -814,6 +1121,20 @@ std::optional<VideoImportJobResult> SfmJobRunner::take_finished_video_import_res
     std::lock_guard<std::mutex> lk(mtx_);
     auto out = std::move(video_import_result_);
     video_import_result_.reset();
+    return out;
+}
+
+std::optional<FullAutoPipelineResult> SfmJobRunner::take_finished_full_auto_result() {
+    if (finished_kind_.load(std::memory_order_acquire) != static_cast<int>(ComputeJobKind::FullAutoPipeline)) {
+        return std::nullopt;
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    finished_kind_.store(static_cast<int>(ComputeJobKind::None), std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto out = std::move(full_auto_result_);
+    full_auto_result_.reset();
     return out;
 }
 

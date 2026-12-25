@@ -9,13 +9,14 @@ namespace observe::render {
 
 void OrbitCamera::orbit(float delta_x_px, float delta_y_px) noexcept {
     yaw_deg -= delta_x_px * 0.32f;
-    pitch_deg = std::clamp(pitch_deg + delta_y_px * 0.28f, -85.0f, 85.0f);
+    pitch_deg = std::clamp(pitch_deg + delta_y_px * 0.28f, -89.9f, 89.9f);
 }
 
 void OrbitCamera::pan(float delta_x_px, float delta_y_px) noexcept {
     const glm::vec3 pos = position();
     const glm::vec3 forward = glm::normalize(target - pos);
-    const glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f)));
+    const glm::vec3 up_ref = up_vector();
+    const glm::vec3 right = glm::normalize(glm::cross(forward, up_ref));
     const glm::vec3 up = glm::normalize(glm::cross(right, forward));
 
     const float scale = distance * 0.0018f;
@@ -25,7 +26,7 @@ void OrbitCamera::pan(float delta_x_px, float delta_y_px) noexcept {
 
 void OrbitCamera::zoom(float wheel_steps) noexcept {
     distance *= std::pow(0.88f, wheel_steps);
-    distance = std::clamp(distance, 1.0f, 180.0f);
+    distance = std::clamp(distance, 0.25f, 220.0f);
 }
 
 void OrbitCamera::reset() noexcept {
@@ -33,6 +34,47 @@ void OrbitCamera::reset() noexcept {
     yaw_deg = -35.0f;
     pitch_deg = 24.0f;
     distance = 13.5f;
+    orthographic = false;
+}
+
+void OrbitCamera::apply_preset(CameraViewPreset preset, bool set_orthographic) noexcept {
+    switch (preset) {
+        case CameraViewPreset::Perspective:
+            yaw_deg = -35.0f;
+            pitch_deg = 24.0f;
+            orthographic = false;
+            break;
+        case CameraViewPreset::TopPlanta:
+            yaw_deg = 0.0f;
+            pitch_deg = 90.0f;
+            orthographic = set_orthographic;
+            break;
+        case CameraViewPreset::BottomInferior:
+            yaw_deg = 0.0f;
+            pitch_deg = -90.0f;
+            orthographic = set_orthographic;
+            break;
+        case CameraViewPreset::FrontAlzado:
+            yaw_deg = 0.0f;
+            pitch_deg = 0.0f;
+            orthographic = set_orthographic;
+            break;
+        case CameraViewPreset::BackTrasero:
+            yaw_deg = 180.0f;
+            pitch_deg = 0.0f;
+            orthographic = set_orthographic;
+            break;
+        case CameraViewPreset::RightPerfil:
+            yaw_deg = 90.0f;
+            pitch_deg = 0.0f;
+            orthographic = set_orthographic;
+            break;
+        case CameraViewPreset::LeftIzquierdo:
+            yaw_deg = -90.0f;
+            pitch_deg = 0.0f;
+            orthographic = set_orthographic;
+            break;
+    }
 }
 
 glm::vec3 OrbitCamera::position() const noexcept {
@@ -46,12 +88,34 @@ glm::vec3 OrbitCamera::position() const noexcept {
     return target + offset;
 }
 
+glm::vec3 OrbitCamera::up_vector() const noexcept {
+    // Exact analytical spherical tangent d(offset)/d(pitch): matches +Y for all standard angles
+    // and stays unit-length & orthogonal to forward even at pitch = +-90 deg (Planta / Inferior).
+    const float yaw = glm::radians(yaw_deg);
+    const float pitch = glm::radians(pitch_deg);
+    const float sp = std::sin(pitch);
+    return glm::normalize(glm::vec3(
+        -sp * std::sin(yaw),
+        std::cos(pitch),
+        -sp * std::cos(yaw)));
+}
+
+float OrbitCamera::ortho_half_height() const noexcept {
+    return std::max(0.08f, distance * std::tan(glm::radians(fov_y_deg) * 0.5f));
+}
+
 glm::mat4 OrbitCamera::view_matrix() const noexcept {
-    return glm::lookAt(position(), target, glm::vec3(0.0f, 1.0f, 0.0f));
+    return glm::lookAt(position(), target, up_vector());
 }
 
 glm::mat4 OrbitCamera::projection_matrix(float aspect_ratio) const noexcept {
     const float safe_aspect = aspect_ratio > 0.01f ? aspect_ratio : 16.0f / 9.0f;
+    if (orthographic) {
+        const float half_h = ortho_half_height();
+        const float half_w = half_h * safe_aspect;
+        const float z_range = std::max(far_plane, distance * 4.0f);
+        return glm::ortho(-half_w, half_w, -half_h, half_h, -z_range, z_range);
+    }
     return glm::perspective(glm::radians(fov_y_deg), safe_aspect, near_plane, far_plane);
 }
 
