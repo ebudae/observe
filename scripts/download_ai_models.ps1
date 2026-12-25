@@ -23,6 +23,11 @@ $Models = @(
         Name = "sam_mask_decoder_single.onnx"
         Url  = "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx"
         Desc = "MobileSAM Mask Decoder (Apache-2.0 / MIT License)"
+    },
+    @{
+        Name = "depth_anything_v2_vits.onnx"
+        Url  = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
+        Desc = "Depth Anything V2 Small (Monocular Depth, Apache-2.0 License)"
     }
 )
 

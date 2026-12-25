@@ -55,13 +55,27 @@ struct AiSamClickResult {
     double elapsed_ms = 0.0;
 };
 
+struct AiDepthResult {
+    bool ok = false;
+    std::string backend_name; // "DirectML GPU" | "CPU ONNX"
+    std::string error;
+    int width = 0;
+    int height = 0;
+    std::vector<float> rel_inv_depth; // width * height affine-invariant relative inverse depth (higher = closer)
+    float min_val = 0.0f;
+    float max_val = 0.0f;
+    double elapsed_ms = 0.0;
+};
+
 struct AiVisionStatus {
     bool onnx_compiled = false;
     bool directml_compiled = false;
     bool scene_model_present = false;
     bool sam_models_present = false;
+    bool depth_model_present = false;
     bool scene_session_loaded = false;
     bool sam_session_loaded = false;
+    bool depth_session_loaded = false;
     std::string active_provider = "Heuristica";
     std::filesystem::path models_dir;
 };
@@ -112,6 +126,23 @@ public:
 
     // Clears cached MobileSAM image embedding (e.g. on project switch).
     void clear_sam_cache();
+
+    // Runs Depth Anything V2 Small (Apache-2.0) monocular depth estimation from interleaved RGB float [0..1]
+    // (3 floats per pixel, img_w * img_h * 3) -> resampled relative inverse depth at (out_w x out_h).
+    [[nodiscard]] AiDepthResult estimate_depth_rgb_f32(
+        const float* rgb01,
+        int img_w,
+        int img_h,
+        int out_w,
+        int out_h);
+
+    // Runs Depth Anything V2 Small (Apache-2.0) monocular depth estimation from RGBA uint8 [0..255].
+    [[nodiscard]] AiDepthResult estimate_depth_rgba(
+        const unsigned char* rgba,
+        int img_w,
+        int img_h,
+        int out_w,
+        int out_h);
 
     // Prints exact ONNX session tensor metadata (used by --test-ai diagnostics).
     [[nodiscard]] std::string inspect_loaded_models_report();

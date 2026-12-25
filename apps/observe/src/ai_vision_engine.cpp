@@ -44,6 +44,7 @@ using namespace observe::core;
 constexpr const char* kSceneModelFilename   = "upernet_convnext_tiny_ade20k.onnx";
 constexpr const char* kSamEncoderFilename   = "mobile_sam_image_encoder.onnx";
 constexpr const char* kSamDecoderFilename   = "sam_mask_decoder_single.onnx";
+constexpr const char* kDepthModelFilename   = "depth_anything_v2_vits.onnx";
 
 constexpr const wchar_t* kSceneModelUrl =
     L"https://huggingface.co/JElvis/upernet-convnext-tiny-ade-onnx/resolve/main/model.onnx";
@@ -51,6 +52,8 @@ constexpr const wchar_t* kSamEncoderUrl =
     L"https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx";
 constexpr const wchar_t* kSamDecoderUrl =
     L"https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx";
+constexpr const wchar_t* kDepthModelUrl =
+    L"https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx";
 
 bool file_looks_valid_onnx(const std::filesystem::path& p) {
     std::error_code ec;
@@ -306,7 +309,7 @@ bool download_file_winhttp(const wchar_t* url,
         return false;
     }
 
-    HINTERNET hSession = WinHttpOpen(L"Observe-AI/1.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"Observe-AI/1.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
         if (error_out) *error_out = "WinHttpOpen fallo.";
@@ -460,6 +463,39 @@ void sample_rgba_bilinear(const unsigned char* rgba,
     b = lerp4(2);
 }
 
+// Bilinear sample from interleaved RGB float [0..1] image
+void sample_rgb_f32_bilinear(const float* rgb01,
+                             int w,
+                             int h,
+                             float fx,
+                             float fy,
+                             float& r,
+                             float& g,
+                             float& b) noexcept {
+    const float x = std::clamp(fx, 0.0f, static_cast<float>(w - 1));
+    const float y = std::clamp(fy, 0.0f, static_cast<float>(h - 1));
+    const int x0 = static_cast<int>(x);
+    const int y0 = static_cast<int>(y);
+    const int x1 = std::min(w - 1, x0 + 1);
+    const int y1 = std::min(h - 1, y0 + 1);
+    const float tx = x - static_cast<float>(x0);
+    const float ty = y - static_cast<float>(y0);
+
+    const std::size_t i00 = (static_cast<std::size_t>(y0) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x0)) * 3u;
+    const std::size_t i10 = (static_cast<std::size_t>(y0) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x1)) * 3u;
+    const std::size_t i01 = (static_cast<std::size_t>(y1) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x0)) * 3u;
+    const std::size_t i11 = (static_cast<std::size_t>(y1) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x1)) * 3u;
+
+    auto lerp3 = [&](int ch) -> float {
+        const float top = rgb01[i00 + ch] * (1.0f - tx) + rgb01[i10 + ch] * tx;
+        const float bot = rgb01[i01 + ch] * (1.0f - tx) + rgb01[i11 + ch] * tx;
+        return top * (1.0f - ty) + bot * ty;
+    };
+    r = lerp3(0);
+    g = lerp3(1);
+    b = lerp3(2);
+}
+
 } // namespace
 
 struct AiVisionEngine::Impl {
@@ -482,6 +518,14 @@ struct AiVisionEngine::Impl {
     bool sam_enc_expects_255_range = false;
     bool sam_enc_is_uint8 = false;
     std::string sam_provider_name;
+
+    std::unique_ptr<Ort::Session> depth_sess;
+    std::string depth_input_name;
+    std::string depth_output_name;
+    std::string depth_provider_name;
+    int depth_fixed_h = 518;
+    int depth_fixed_w = 518;
+    bool depth_dynamic_hw = false;
 
     // Cached MobileSAM image embedding for active photo
     std::string cached_sam_photo_id;
@@ -596,6 +640,34 @@ struct AiVisionEngine::Impl {
         }
         return true;
     }
+
+    bool ensure_depth_session_locked(std::string* err_out) {
+        if (depth_sess) return true;
+        const auto p = models_dir / kDepthModelFilename;
+        if (!file_looks_valid_onnx(p)) {
+            if (err_out) *err_out = "Modelo Depth Anything V2 Small no descargado.";
+            return false;
+        }
+        depth_sess = create_session_with_dml_fallback(p, depth_provider_name, err_out, true);
+        if (!depth_sess) return false;
+
+        Ort::AllocatorWithDefaultOptions alloc;
+        depth_input_name = depth_sess->GetInputNameAllocated(0, alloc).get();
+        depth_output_name = depth_sess->GetOutputNameAllocated(0, alloc).get();
+
+        const auto info = depth_sess->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
+        const auto shape = info.GetShape(); // Expected [1, 3, H, W] (possibly dynamic -1)
+        if (shape.size() == 4 && shape[2] > 0 && shape[3] > 0) {
+            depth_fixed_h = static_cast<int>(shape[2]);
+            depth_fixed_w = static_cast<int>(shape[3]);
+            depth_dynamic_hw = false;
+        } else {
+            depth_fixed_h = 518;
+            depth_fixed_w = 518;
+            depth_dynamic_hw = true;
+        }
+        return true;
+    }
 #else
     Impl() : models_dir(AiVisionEngine::default_models_dir()) {}
 #endif
@@ -629,6 +701,7 @@ AiVisionStatus AiVisionEngine::status() const {
     st.onnx_compiled = true;
     st.scene_session_loaded = (impl_->scene_sess != nullptr);
     st.sam_session_loaded = (impl_->sam_enc_sess != nullptr && impl_->sam_dec_sess != nullptr);
+    st.depth_session_loaded = (impl_->depth_sess != nullptr);
 #endif
 #if defined(OBSERVE_HAS_DIRECTML)
     st.directml_compiled = true;
@@ -636,6 +709,7 @@ AiVisionStatus AiVisionEngine::status() const {
     st.scene_model_present = file_looks_valid_onnx(impl_->models_dir / kSceneModelFilename);
     st.sam_models_present = file_looks_valid_onnx(impl_->models_dir / kSamEncoderFilename) &&
                             file_looks_valid_onnx(impl_->models_dir / kSamDecoderFilename);
+    st.depth_model_present = file_looks_valid_onnx(impl_->models_dir / kDepthModelFilename);
     st.active_provider = impl_->active_provider;
     return st;
 }
@@ -654,10 +728,11 @@ bool AiVisionEngine::download_missing_models(
         const wchar_t* url;
         const char* label;
     };
-    const std::array<Item, 3> items = {{
+    const std::array<Item, 4> items = {{
         {kSceneModelFilename, kSceneModelUrl, "ADE20K Escena (227 MB)"},
         {kSamEncoderFilename, kSamEncoderUrl, "MobileSAM Encoder (27 MB)"},
-        {kSamDecoderFilename, kSamDecoderUrl, "MobileSAM Decoder (16 MB)"}
+        {kSamDecoderFilename, kSamDecoderUrl, "MobileSAM Decoder (16 MB)"},
+        {kDepthModelFilename, kDepthModelUrl, "Depth Anything V2 Small (95 MB)"}
     }};
 
     const std::filesystem::path dir = default_models_dir();
@@ -1162,6 +1237,203 @@ void AiVisionEngine::clear_sam_cache() {
 #endif
 }
 
+AiDepthResult AiVisionEngine::estimate_depth_rgb_f32(const float* rgb01,
+                                                     int img_w,
+                                                     int img_h,
+                                                     int out_w,
+                                                     int out_h) {
+    AiDepthResult res;
+    if (!rgb01 || img_w <= 2 || img_h <= 2 || out_w <= 2 || out_h <= 2) {
+        res.error = "Imagen invalida para estimacion de profundidad IA.";
+        return res;
+    }
+
+#if !defined(OBSERVE_HAS_ONNXRUNTIME)
+    res.error = "ONNX Runtime no compilado.";
+    return res;
+#else
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    std::string load_err;
+    if (!impl_->ensure_depth_session_locked(&load_err)) {
+        res.error = load_err;
+        return res;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        // Choose network input size (multiples of 14 for DINOv2 ViT-S; preserve aspect ratio if dynamic)
+        int in_w = impl_->depth_fixed_w;
+        int in_h = impl_->depth_fixed_h;
+        if (impl_->depth_dynamic_hw) {
+            constexpr int kTargetLong = 420; // Multiple of 14: 2.3x faster ViT attention while matching MVS working res
+            const float sc = static_cast<float>(kTargetLong) / static_cast<float>(std::max(img_w, img_h));
+            auto round14 = [](float v) noexcept -> int {
+                const int r = static_cast<int>(std::round(v / 14.0f)) * 14;
+                return std::clamp(r, 140, 420);
+            };
+            in_w = round14(static_cast<float>(img_w) * sc);
+            in_h = round14(static_cast<float>(img_h) * sc);
+        }
+
+        constexpr float kMean[3] = {0.485f, 0.456f, 0.406f};
+        constexpr float kStd[3]  = {0.229f, 0.224f, 0.225f};
+
+        auto run_once = [&](int rw, int rh) -> std::vector<Ort::Value> {
+            const std::size_t plane = static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh);
+            std::vector<float> input_tensor(3u * plane);
+            for (int y = 0; y < rh; ++y) {
+                const float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(img_h) / static_cast<float>(rh) - 0.5f;
+                for (int x = 0; x < rw; ++x) {
+                    const float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(img_w) / static_cast<float>(rw) - 0.5f;
+                    float r = 0.0f, g = 0.0f, b = 0.0f;
+                    sample_rgb_f32_bilinear(rgb01, img_w, img_h, fx, fy, r, g, b);
+                    const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(rw) + static_cast<std::size_t>(x);
+                    input_tensor[0u * plane + idx] = (std::clamp(r, 0.0f, 1.0f) - kMean[0]) / kStd[0];
+                    input_tensor[1u * plane + idx] = (std::clamp(g, 0.0f, 1.0f) - kMean[1]) / kStd[1];
+                    input_tensor[2u * plane + idx] = (std::clamp(b, 0.0f, 1.0f) - kMean[2]) / kStd[2];
+                }
+            }
+
+            const std::array<int64_t, 4> nchw_shape = {1, 3, rh, rw};
+            Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+            Ort::Value in_val = Ort::Value::CreateTensor<float>(
+                mem, input_tensor.data(), input_tensor.size(), nchw_shape.data(), nchw_shape.size());
+
+            const char* in_names[1] = {impl_->depth_input_name.c_str()};
+            const char* out_names[1] = {impl_->depth_output_name.c_str()};
+            return impl_->depth_sess->Run(Ort::RunOptions{nullptr}, in_names, &in_val, 1, out_names, 1);
+        };
+
+        std::vector<Ort::Value> outputs;
+        try {
+            outputs = run_once(in_w, in_h);
+        } catch (...) {
+            // Fallback to canonical 518x518 if dynamic aspect ratio is unsupported by this ONNX export/EP
+            if (in_w != 518 || in_h != 518) {
+                impl_->depth_dynamic_hw = false;
+                impl_->depth_fixed_w = 518;
+                impl_->depth_fixed_h = 518;
+                in_w = 518;
+                in_h = 518;
+                outputs = run_once(in_w, in_h);
+            } else {
+                throw;
+            }
+        }
+
+        auto extract_hw_and_validate = [&](const Ort::Value& out_tensor, int& oh, int& ow,
+                                           float& mn, float& mx, bool& bad) -> const float* {
+            const auto out_info = out_tensor.GetTensorTypeAndShapeInfo();
+            const auto sh = out_info.GetShape();
+            if (sh.size() == 3 && sh[1] > 0 && sh[2] > 0) {
+                oh = static_cast<int>(sh[1]);
+                ow = static_cast<int>(sh[2]);
+            } else if (sh.size() == 4 && sh[2] > 0 && sh[3] > 0) {
+                oh = static_cast<int>(sh[2]);
+                ow = static_cast<int>(sh[3]);
+            } else {
+                bad = true;
+                return nullptr;
+            }
+            const float* ptr = out_tensor.GetTensorData<float>();
+            const std::size_t n = static_cast<std::size_t>(oh) * static_cast<std::size_t>(ow);
+            mn = 1e30f;
+            mx = -1e30f;
+            bad = false;
+            for (std::size_t i = 0; i < n; ++i) {
+                const float v = ptr[i];
+                if (!std::isfinite(v)) { bad = true; break; }
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            if (!bad && (mx - mn) < 1e-5f) bad = true;
+            return ptr;
+        };
+
+        int net_h = 0, net_w = 0;
+        float mn = 0.0f, mx = 0.0f;
+        bool out_bad = false;
+        const float* net_ptr = extract_hw_and_validate(outputs[0], net_h, net_w, mn, mx, out_bad);
+
+        // Guard against DirectML numerical NaN / collapsed disparity on certain DX12 GPUs -> auto-fallback to CPU ONNX
+        if (out_bad && impl_->depth_provider_name == "DirectML GPU") {
+            std::string cpu_err;
+            auto cpu_sess = impl_->create_session_with_dml_fallback(
+                impl_->models_dir / kDepthModelFilename, impl_->depth_provider_name, &cpu_err, false);
+            if (cpu_sess) {
+                impl_->depth_sess = std::move(cpu_sess);
+                outputs = run_once(in_w, in_h);
+                net_ptr = extract_hw_and_validate(outputs[0], net_h, net_w, mn, mx, out_bad);
+            }
+        }
+
+        if (out_bad || !net_ptr || net_w <= 2 || net_h <= 2) {
+            res.error = "Salida numerica invalida de Depth Anything V2.";
+            return res;
+        }
+
+        // Bilinearly resample predicted relative inverse depth to (out_w x out_h)
+        res.width = out_w;
+        res.height = out_h;
+        res.rel_inv_depth.resize(static_cast<std::size_t>(out_w) * static_cast<std::size_t>(out_h));
+        for (int y = 0; y < out_h; ++y) {
+            const float fy = std::clamp(
+                (static_cast<float>(y) + 0.5f) * static_cast<float>(net_h) / static_cast<float>(out_h) - 0.5f,
+                0.0f, static_cast<float>(net_h - 1));
+            const int y0 = static_cast<int>(fy);
+            const int y1 = std::min(net_h - 1, y0 + 1);
+            const float ty = fy - static_cast<float>(y0);
+            const std::size_t r0 = static_cast<std::size_t>(y0) * static_cast<std::size_t>(net_w);
+            const std::size_t r1 = static_cast<std::size_t>(y1) * static_cast<std::size_t>(net_w);
+            const std::size_t dst_row = static_cast<std::size_t>(y) * static_cast<std::size_t>(out_w);
+            for (int x = 0; x < out_w; ++x) {
+                const float fx = std::clamp(
+                    (static_cast<float>(x) + 0.5f) * static_cast<float>(net_w) / static_cast<float>(out_w) - 0.5f,
+                    0.0f, static_cast<float>(net_w - 1));
+                const int x0 = static_cast<int>(fx);
+                const int x1 = std::min(net_w - 1, x0 + 1);
+                const float tx = fx - static_cast<float>(x0);
+                const float top = net_ptr[r0 + static_cast<std::size_t>(x0)] * (1.0f - tx) +
+                                  net_ptr[r0 + static_cast<std::size_t>(x1)] * tx;
+                const float bot = net_ptr[r1 + static_cast<std::size_t>(x0)] * (1.0f - tx) +
+                                  net_ptr[r1 + static_cast<std::size_t>(x1)] * tx;
+                res.rel_inv_depth[dst_row + static_cast<std::size_t>(x)] = top * (1.0f - ty) + bot * ty;
+            }
+        }
+
+        res.min_val = mn;
+        res.max_val = mx;
+        res.ok = true;
+        res.backend_name = impl_->depth_provider_name;
+        res.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return res;
+    } catch (const std::exception& ex) {
+        res.error = std::string("Depth Anything V2 fallo: ") + ex.what();
+        return res;
+    }
+#endif
+}
+
+AiDepthResult AiVisionEngine::estimate_depth_rgba(const unsigned char* rgba,
+                                                  int img_w,
+                                                  int img_h,
+                                                  int out_w,
+                                                  int out_h) {
+    if (!rgba || img_w <= 2 || img_h <= 2) {
+        AiDepthResult bad;
+        bad.error = "Buffer RGBA invalido para estimacion de profundidad IA.";
+        return bad;
+    }
+    const std::size_t n = static_cast<std::size_t>(img_w) * static_cast<std::size_t>(img_h);
+    std::vector<float> rgb01(n * 3u);
+    for (std::size_t i = 0; i < n; ++i) {
+        rgb01[i * 3u + 0u] = static_cast<float>(rgba[i * 4u + 0u]) / 255.0f;
+        rgb01[i * 3u + 1u] = static_cast<float>(rgba[i * 4u + 1u]) / 255.0f;
+        rgb01[i * 3u + 2u] = static_cast<float>(rgba[i * 4u + 2u]) / 255.0f;
+    }
+    return estimate_depth_rgb_f32(rgb01.data(), img_w, img_h, out_w, out_h);
+}
+
 std::string AiVisionEngine::inspect_loaded_models_report() {
     std::ostringstream oss;
 #if !defined(OBSERVE_HAS_ONNXRUNTIME)
@@ -1195,10 +1467,12 @@ std::string AiVisionEngine::inspect_loaded_models_report() {
     std::string err;
     (void)impl_->ensure_scene_session_locked(&err);
     (void)impl_->ensure_sam_sessions_locked(&err);
+    (void)impl_->ensure_depth_session_locked(&err);
     oss << "Provider: " << impl_->active_provider << "\n";
     dump("ADE20K Scene", impl_->scene_sess.get());
     dump("MobileSAM Encoder", impl_->sam_enc_sess.get());
     dump("MobileSAM Decoder", impl_->sam_dec_sess.get());
+    dump("Depth Anything V2 Small", impl_->depth_sess.get());
     return oss.str();
 #endif
 }

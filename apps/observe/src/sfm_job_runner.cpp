@@ -123,8 +123,30 @@ bool SfmJobRunner::start_dense_mvs(observe::core::Project project_snapshot,
             progress_.detail = p.detail;
         };
 
+        observe::sfm::MvsDenseOptions mvs_opts = std::move(opts);
+        if (mvs_opts.enable_ai_depth_fill && !mvs_opts.mono_depth_cb) {
+            const AiVisionStatus ai_st = AiVisionEngine::instance().status();
+            if (ai_st.onnx_compiled && ai_st.depth_model_present) {
+                static_assert(sizeof(glm::vec3) == 3u * sizeof(float), "glm::vec3 must be 3 packed floats");
+                mvs_opts.mono_depth_cb = [](const std::string& /*photo_id*/,
+                                            const glm::vec3* rgb01,
+                                            int w,
+                                            int h,
+                                            std::vector<float>& out_rel_inv_depth) -> bool {
+                    if (!rgb01 || w <= 2 || h <= 2) return false;
+                    AiDepthResult dres = AiVisionEngine::instance().estimate_depth_rgb_f32(
+                        reinterpret_cast<const float*>(rgb01), w, h, w, h);
+                    if (!dres.ok || dres.rel_inv_depth.size() != static_cast<std::size_t>(w) * static_cast<std::size_t>(h)) {
+                        return false;
+                    }
+                    out_rel_inv_depth = std::move(dres.rel_inv_depth);
+                    return true;
+                };
+            }
+        }
+
         observe::sfm::MvsDenseResult res = observe::sfm::MvsDenseEngine::reconstruct_dense_group(
-            proj, gid, root, opts, &cancel_, cb);
+            proj, gid, root, mvs_opts, &cancel_, cb);
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -573,7 +595,7 @@ bool SfmJobRunner::start_ai_model_download() {
         dres.success = ok && !dres.cancelled;
         dres.error = err;
         dres.summary = dres.success
-            ? "Modelos IA listos (ADE20K 150 clases + MobileSAM 1-clic, licencias MIT/Apache-2.0)."
+            ? "Modelos IA listos (ADE20K + MobileSAM + Depth Anything V2 Small, licencias MIT/Apache-2.0)."
             : err;
 
         {

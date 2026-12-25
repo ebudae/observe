@@ -157,10 +157,11 @@ struct MvsView {
     std::vector<std::size_t> src_views;
     std::vector<std::size_t> fusion_views;
 
-    // Estimated per-pixel depth, front-facing camera-space normal (nz > 0), and ZNCC score [-1..1]
+    // Estimated per-pixel depth, front-facing camera-space normal (nz > 0), ZNCC score [-1..1], and AI hole-fill flag
     std::vector<float> depth;
     std::vector<glm::vec3> normal;
     std::vector<float> score;
+    std::vector<std::uint8_t> ai_filled; // 0 = classical PatchMatch MVS, 1 = metric-calibrated AI depth hole-fill (Observe 1.3)
 };
 
 inline float sample_gray_bilinear(const MvsView& v, float x, float y) noexcept {
@@ -1417,7 +1418,8 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         const std::size_t c = views_done.fetch_add(1, std::memory_order_relaxed) + 1;
         if (progress && (c == views.size() || (c % 2 == 0))) {
             std::lock_guard<std::mutex> lk(prog_mtx);
-            report_prog(progress, 0.12f + 0.68f * (static_cast<float>(c) / static_cast<float>(views.size())),
+            const float pm_span = (opts.enable_ai_depth_fill && opts.mono_depth_cb) ? 0.56f : 0.68f;
+            report_prog(progress, 0.12f + pm_span * (static_cast<float>(c) / static_cast<float>(views.size())),
                         "MVS PatchMatch",
                         std::to_string(c) + " / " + std::to_string(views.size()) + " mapas de profundidad");
         }
@@ -1427,6 +1429,393 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         res.cancelled = true;
         res.summary = "MVS denso cancelado.";
         return res;
+    }
+
+    // 3.5. Metric-Calibrated Monocular AI Depth Hole-Filling (Observe 1.3 — Depth Anything V2 Small Apache-2.0)
+    // Strictly preserves 100% of crisp classical PatchMatch MVS pixels (Rule R-03) and ONLY fills low-confidence /
+    // textureless / shadowed holes after per-view 2-point RANSAC + Huber IRLS calibration in inverse-depth (1/Z) space.
+    std::size_t ai_views_calibrated = 0;
+    std::size_t ai_views_attempted = 0;
+    std::size_t ai_pixels_filled_total = 0;
+    if (opts.enable_ai_depth_fill && opts.mono_depth_cb) {
+        report_prog(progress, 0.68f, "IA Profundidad (Relleno Huecos)",
+                    "Calibrando Depth Anything V2 con anclas metricas SfM/MVS...");
+        std::vector<float> ai_disp;
+        std::vector<float> ai_z;
+
+        struct DepthAnchor {
+            float p = 0.0f;
+            float inv_z = 0.0f;
+            float z = 0.0f;
+            float w = 1.0f;
+        };
+        std::vector<DepthAnchor> anchors;
+        std::vector<float> rel_errs;
+
+        const float min_mvs_keep = static_cast<float>(opts.min_zncc * 0.82);
+        const float min_anchor_sc = std::max(0.50f, static_cast<float>(opts.min_zncc + 0.04));
+
+        for (std::size_t vi = 0; vi < views.size(); ++vi) {
+            if (is_cancelled(cancel_flag)) {
+                res.cancelled = true;
+                res.summary = "MVS denso cancelado durante relleno de profundidad IA.";
+                return res;
+            }
+            MvsView& ref = views[vi];
+            const std::size_t npix = static_cast<std::size_t>(ref.w) * static_cast<std::size_t>(ref.h);
+            ref.ai_filled.assign(npix, 0);
+            if (ref.src_views.empty() || ref.w < 32 || ref.h < 32) continue;
+
+            const int p_stride = (std::max(ref.w, ref.h) >= 480 && patch_rad >= 2) ? 2 : 1;
+            const int border = patch_rad * p_stride + 1;
+
+            // Skip views that already have < 2% holes on valid pixels
+            std::size_t valid_cnt = 0;
+            std::size_t hole_cnt = 0;
+            for (int y = border; y < ref.h - border; ++y) {
+                const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.w);
+                for (int x = border; x < ref.w - border; ++x) {
+                    const std::size_t idx = row + static_cast<std::size_t>(x);
+                    if (!ref.valid_mask[idx]) continue;
+                    ++valid_cnt;
+                    const float min_sc_px = (ref.sem_map[idx] == SemanticClass::Reflective)
+                        ? std::max(0.62f, min_mvs_keep) : min_mvs_keep;
+                    if (ref.depth[idx] <= 0.0f || ref.score[idx] < min_sc_px) {
+                        ++hole_cnt;
+                    }
+                }
+            }
+            if (valid_cnt == 0 || hole_cnt * 50u < valid_cnt) continue;
+
+            ++ai_views_attempted;
+            ai_disp.clear();
+            if (!opts.mono_depth_cb(ref.photo_id, ref.rgb.data(), ref.w, ref.h, ai_disp) ||
+                ai_disp.size() != npix) {
+                continue;
+            }
+
+            // Collect spatially balanced metric anchors (sparse BA SfM landmarks + crisp classical MVS)
+            anchors.clear();
+            anchors.reserve(2400);
+            for (const auto& [pidx, sd] : sparse_seed_zbuf[vi]) {
+                if (pidx < 0 || static_cast<std::size_t>(pidx) >= npix) continue;
+                const std::size_t uidx = static_cast<std::size_t>(pidx);
+                if (!ref.valid_mask[uidx] || sd < ref.d_min || sd > ref.d_max) continue;
+                const float pv = ai_disp[uidx];
+                if (!std::isfinite(pv)) continue;
+                anchors.push_back({pv, 1.0f / sd, sd, 2.0f});
+            }
+            const int a_step = std::max(2, std::min(ref.w, ref.h) / 56);
+            for (int y = border; y < ref.h - border; y += a_step) {
+                const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.w);
+                for (int x = border; x < ref.w - border; x += a_step) {
+                    const std::size_t idx = row + static_cast<std::size_t>(x);
+                    if (!ref.valid_mask[idx] || ref.sem_map[idx] == SemanticClass::Reflective) continue;
+                    if (ref.score[idx] < min_anchor_sc) continue;
+                    const float z = ref.depth[idx];
+                    if (z < ref.d_min || z > ref.d_max) continue;
+                    const float pv = ai_disp[idx];
+                    if (!std::isfinite(pv)) continue;
+                    anchors.push_back({pv, 1.0f / z, z, ref.score[idx]});
+                }
+            }
+
+            if (anchors.size() >= 40) {
+                double p_sum = 0.0, invz_sum = 0.0;
+                for (const auto& a : anchors) {
+                    p_sum += static_cast<double>(a.p);
+                    invz_sum += static_cast<double>(a.inv_z);
+                }
+                const float p_mean = static_cast<float>(p_sum / static_cast<double>(anchors.size()));
+                const float invz_mean_all = static_cast<float>(invz_sum / static_cast<double>(anchors.size()));
+                double p_var = 0.0;
+                for (const auto& a : anchors) {
+                    const double dp = static_cast<double>(a.p - p_mean);
+                    p_var += dp * dp;
+                }
+                const float p_std = static_cast<float>(std::sqrt(p_var / static_cast<double>(anchors.size())));
+
+                if (p_std > 1e-5f) {
+                    const float inv_p_std = 1.0f / p_std;
+                    // 96-iteration deterministic 2-point RANSAC in inverse-depth space: 1/Z = a_n * pn + b_n, a_n > 0
+                    MvsRng rrng{0xDA2F1107u ^ static_cast<std::uint32_t>(vi * 1664525u + 1013904223u)};
+                    const std::size_t na = anchors.size();
+                    float best_a = 0.0f, best_b = 0.0f;
+                    float best_score = -1.0f;
+                    int best_inl = 0;
+
+                    for (int it = 0; it < 96; ++it) {
+                        const std::size_t i0 = static_cast<std::size_t>(rrng.next_f() * static_cast<float>(na)) % na;
+                        const std::size_t i1 = static_cast<std::size_t>(rrng.next_f() * static_cast<float>(na)) % na;
+                        if (i0 == i1) continue;
+                        const float pn0 = (anchors[i0].p - p_mean) * inv_p_std;
+                        const float pn1 = (anchors[i1].p - p_mean) * inv_p_std;
+                        const float dp = pn1 - pn0;
+                        if (std::abs(dp) < 0.25f) continue;
+                        const float a_cand = (anchors[i1].inv_z - anchors[i0].inv_z) / dp;
+                        if (a_cand <= 1e-6f) continue; // Depth Anything V2 disparity is positively correlated with 1/Z
+                        const float b_cand = anchors[i0].inv_z - a_cand * pn0;
+
+                        float sc_sum = 0.0f;
+                        int inl = 0;
+                        for (std::size_t k = 0; k < na; ++k) {
+                            const float pnk = (anchors[k].p - p_mean) * inv_p_std;
+                            const float pred_invz = a_cand * pnk + b_cand;
+                            if (pred_invz <= 1e-5f) continue;
+                            const float rel = std::abs((1.0f / pred_invz) - anchors[k].z) / anchors[k].z;
+                            if (rel <= 0.12f) {
+                                ++inl;
+                                sc_sum += anchors[k].w * (1.0f - rel / 0.12f);
+                            }
+                        }
+                        if (sc_sum > best_score) {
+                            best_score = sc_sum;
+                            best_a = a_cand;
+                            best_b = b_cand;
+                            best_inl = inl;
+                        }
+                    }
+
+                    // Refine (a_n, b_n) with 5 iterations of Huber IRLS weighted least squares
+                    if (best_inl >= 35 && best_a > 1e-6f) {
+                        double a_fit = static_cast<double>(best_a);
+                        double b_fit = static_cast<double>(best_b);
+                        const double huber_delta = std::max(1e-4, 0.08 * static_cast<double>(invz_mean_all));
+
+                        for (int irls = 0; irls < 5; ++irls) {
+                            double sw = 0.0, sp = 0.0, spp = 0.0, sy = 0.0, spy = 0.0;
+                            for (const auto& anc : anchors) {
+                                const double pn = static_cast<double>((anc.p - p_mean) * inv_p_std);
+                                const double pred = a_fit * pn + b_fit;
+                                if (pred <= 1e-5) continue;
+                                const double rel_z = std::abs((1.0 / pred) - static_cast<double>(anc.z)) / static_cast<double>(anc.z);
+                                if (rel_z > 0.18) continue; // Gate gross outliers out of IRLS
+                                const double res_y = std::abs(static_cast<double>(anc.inv_z) - pred);
+                                const double hw = (res_y <= huber_delta) ? 1.0 : (huber_delta / res_y);
+                                const double w = static_cast<double>(anc.w) * hw;
+                                sw += w;
+                                sp += w * pn;
+                                spp += w * pn * pn;
+                                sy += w * static_cast<double>(anc.inv_z);
+                                spy += w * pn * static_cast<double>(anc.inv_z);
+                            }
+                            const double det = sw * spp - sp * sp;
+                            if (sw < 20.0 || det <= 1e-12) break;
+                            const double na_fit = (sw * spy - sp * sy) / det;
+                            const double nb_fit = (spp * sy - sp * spy) / det;
+                            if (na_fit <= 1e-6) break;
+                            a_fit = na_fit;
+                            b_fit = nb_fit;
+                        }
+
+                        // Strict calibration acceptance check: inliers, ratio, median relative error & R^2
+                        rel_errs.clear();
+                        rel_errs.reserve(na);
+                        float p_inl_min = 1e30f, p_inl_max = -1e30f;
+                        double ss_res = 0.0, y_inl_sum = 0.0;
+                        std::vector<double> y_inl_vals;
+                        y_inl_vals.reserve(na);
+
+                        for (const auto& anc : anchors) {
+                            const double pn = static_cast<double>((anc.p - p_mean) * inv_p_std);
+                            const double pred = a_fit * pn + b_fit;
+                            if (pred <= 1e-5) continue;
+                            const float rel = static_cast<float>(std::abs((1.0 / pred) - static_cast<double>(anc.z)) / static_cast<double>(anc.z));
+                            if (rel <= 0.16f) {
+                                rel_errs.push_back(rel);
+                                p_inl_min = std::min(p_inl_min, anc.p);
+                                p_inl_max = std::max(p_inl_max, anc.p);
+                                const double dy = static_cast<double>(anc.inv_z) - pred;
+                                ss_res += dy * dy;
+                                y_inl_sum += static_cast<double>(anc.inv_z);
+                                y_inl_vals.push_back(static_cast<double>(anc.inv_z));
+                            }
+                        }
+
+                        const std::size_t n_inl = rel_errs.size();
+                        const float inl_ratio = static_cast<float>(n_inl) / static_cast<float>(na);
+                        if (a_fit > 1e-6 && n_inl >= 40 && inl_ratio >= 0.35f) {
+                            const std::size_t mid = n_inl / 2;
+                            std::nth_element(rel_errs.begin(), rel_errs.begin() + static_cast<std::ptrdiff_t>(mid), rel_errs.end());
+                            const float med_rel = rel_errs[mid];
+
+                            const double y_bar = y_inl_sum / static_cast<double>(n_inl);
+                            double ss_tot = 0.0;
+                            for (double yv : y_inl_vals) {
+                                const double d = yv - y_bar;
+                                ss_tot += d * d;
+                            }
+                            const double r2 = (ss_tot > 1e-12) ? (1.0 - ss_res / ss_tot) : 0.0;
+
+                            // Compare against constant-depth baseline so uncorrelated noise on near-planar views can NEVER pass!
+                            std::vector<float> z_vals;
+                            z_vals.reserve(anchors.size());
+                            for (const auto& anc : anchors) z_vals.push_back(anc.z);
+                            std::nth_element(z_vals.begin(), z_vals.begin() + static_cast<std::ptrdiff_t>(z_vals.size() / 2), z_vals.end());
+                            const float z_const = z_vals[z_vals.size() / 2];
+                            std::vector<float> const_errs;
+                            const_errs.reserve(anchors.size());
+                            for (const auto& anc : anchors) {
+                                const_errs.push_back(std::abs(z_const - anc.z) / anc.z);
+                            }
+                            std::nth_element(const_errs.begin(), const_errs.begin() + static_cast<std::ptrdiff_t>(const_errs.size() / 2), const_errs.end());
+                            const float med_rel_const = const_errs[const_errs.size() / 2];
+
+                            const bool beats_const = (med_rel <= med_rel_const * 0.85f);
+                            const bool nontrivial_slope = (a_fit >= 0.03 * static_cast<double>(invz_mean_all));
+
+                            if (med_rel <= 0.14f && r2 >= 0.42 && nontrivial_slope && (beats_const || r2 >= 0.55)) {
+                                // Calibrated metric depth map for hole-filling (guarded against extrapolation!)
+                                const float p_span = std::max(p_std, p_inl_max - p_inl_min);
+                                const float p_lo = p_inl_min - 0.35f * p_span;
+                                const float p_hi = p_inl_max + 0.35f * p_span;
+
+                                ai_z.assign(npix, 0.0f);
+                                for (std::size_t i = 0; i < npix; ++i) {
+                                    const float pv = ai_disp[i];
+                                    if (!std::isfinite(pv) || pv < p_lo || pv > p_hi) continue;
+                                    const double pred_invz = a_fit * static_cast<double>((pv - p_mean) * inv_p_std) + b_fit;
+                                    if (pred_invz <= 1e-5) continue;
+                                    const float z = static_cast<float>(1.0 / pred_invz);
+                                    if (z >= ref.d_min && z <= ref.d_max) {
+                                        ai_z[i] = z;
+                                    }
+                                }
+
+                                const float inv_fx = 1.0f / static_cast<float>(ref.K.fx);
+                                const float inv_fy = 1.0f / static_cast<float>(ref.K.fy);
+                                const float cx_f = static_cast<float>(ref.K.cx);
+                                const float cy_f = static_cast<float>(ref.K.cy);
+                                const float ai_conf = std::clamp(0.55f - med_rel * 1.5f, 0.34f, 0.54f);
+                                const int fill_border = std::max(border, 4);
+
+                                // Edge-aware 5x5 bilateral depth smoothing for rock-solid normal estimation
+                                // (eliminates 1-pixel ViT upsample micro-ripples that would otherwise tilt normals >45 deg!)
+                                std::vector<float> ai_z_smooth(npix, 0.0f);
+                                for (int y = 2; y < ref.h - 2; ++y) {
+                                    const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.w);
+                                    for (int x = 2; x < ref.w - 2; ++x) {
+                                        const std::size_t idx = row + static_cast<std::size_t>(x);
+                                        const float z0 = ai_z[idx];
+                                        if (z0 <= 0.0f) continue;
+                                        const float tol_s = 0.045f * z0;
+                                        float zsum = 0.0f;
+                                        int zcnt = 0;
+                                        for (int dy = -2; dy <= 2; ++dy) {
+                                            const std::size_t rr = static_cast<std::size_t>(y + dy) * static_cast<std::size_t>(ref.w);
+                                            for (int dx = -2; dx <= 2; ++dx) {
+                                                const float zn = ai_z[rr + static_cast<std::size_t>(x + dx)];
+                                                if (zn > 0.0f && std::abs(zn - z0) <= tol_s) {
+                                                    zsum += zn;
+                                                    ++zcnt;
+                                                }
+                                            }
+                                        }
+                                        ai_z_smooth[idx] = (zcnt > 0) ? (zsum / static_cast<float>(zcnt)) : z0;
+                                    }
+                                }
+
+                                auto backproj_cam = [&](int px, int py, float zz) noexcept -> glm::vec3 {
+                                    const float xn = (static_cast<float>(px) + 0.5f - cx_f) * inv_fx;
+                                    const float yn = (cy_f - (static_cast<float>(py) + 0.5f)) * inv_fy;
+                                    return {zz * xn, zz * yn, -zz};
+                                };
+
+                                std::size_t filled_here = 0;
+                                for (int y = fill_border; y < ref.h - fill_border; ++y) {
+                                    const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.w);
+                                    for (int x = fill_border; x < ref.w - fill_border; ++x) {
+                                        const std::size_t idx = row + static_cast<std::size_t>(x);
+                                        if (!ref.valid_mask[idx]) continue;
+
+                                        // Rule R-03: NEVER overwrite crisp classical PatchMatch MVS pixels!
+                                        const float min_sc_px = (ref.sem_map[idx] == SemanticClass::Reflective)
+                                            ? std::max(0.62f, min_mvs_keep) : min_mvs_keep;
+                                        if (ref.depth[idx] > 0.0f && ref.score[idx] >= min_sc_px) continue;
+
+                                        const float z = ai_z_smooth[idx];
+                                        if (z <= 0.0f) continue;
+
+                                        const float zl = ai_z[idx - 1];
+                                        const float zr = ai_z[idx + 1];
+                                        const float zu = ai_z[idx - static_cast<std::size_t>(ref.w)];
+                                        const float zd = ai_z[idx + static_cast<std::size_t>(ref.w)];
+                                        if (zl <= 0.0f || zr <= 0.0f || zu <= 0.0f || zd <= 0.0f) continue;
+
+                                        // Reject flying silhouette depth discontinuities (prevents rubber webs between foreground & background!)
+                                        const float edge_tol1 = 0.055f * z;
+                                        if (std::abs(zl - z) > edge_tol1 || std::abs(zr - z) > edge_tol1 ||
+                                            std::abs(zu - z) > edge_tol1 || std::abs(zd - z) > edge_tol1) {
+                                            continue;
+                                        }
+                                        const float zl2 = ai_z[idx - 2];
+                                        const float zr2 = ai_z[idx + 2];
+                                        const float zu2 = ai_z[idx - static_cast<std::size_t>(ref.w) * 2u];
+                                        const float zd2 = ai_z[idx + static_cast<std::size_t>(ref.w) * 2u];
+                                        const float edge_tol2 = 0.11f * z;
+                                        if (zl2 <= 0.0f || zr2 <= 0.0f || zu2 <= 0.0f || zd2 <= 0.0f ||
+                                            std::abs(zl2 - z) > edge_tol2 || std::abs(zr2 - z) > edge_tol2 ||
+                                            std::abs(zu2 - z) > edge_tol2 || std::abs(zd2 - z) > edge_tol2) {
+                                            continue;
+                                        }
+
+                                        // Compute smooth front-facing camera-space normal over +/-3 px window on smoothed depth
+                                        const float zsl = ai_z_smooth[idx - 3];
+                                        const float zsr = ai_z_smooth[idx + 3];
+                                        const float zsu = ai_z_smooth[idx - static_cast<std::size_t>(ref.w) * 3u];
+                                        const float zsd = ai_z_smooth[idx + static_cast<std::size_t>(ref.w) * 3u];
+                                        const bool wide_ok = (zsl > 0.0f && zsr > 0.0f && zsu > 0.0f && zsd > 0.0f &&
+                                                              std::abs(zsl - z) <= 0.15f * z && std::abs(zsr - z) <= 0.15f * z &&
+                                                              std::abs(zsu - z) <= 0.15f * z && std::abs(zsd - z) <= 0.15f * z);
+                                        const glm::vec3 pc = backproj_cam(x, y, z);
+                                        const glm::vec3 tx = wide_ok
+                                            ? (backproj_cam(x + 3, y, zsr) - backproj_cam(x - 3, y, zsl))
+                                            : (backproj_cam(x + 1, y, zr) - backproj_cam(x - 1, y, zl));
+                                        const glm::vec3 ty = wide_ok
+                                            ? (backproj_cam(x, y - 3, zsu) - backproj_cam(x, y + 3, zsd))
+                                            : (backproj_cam(x, y - 1, zu) - backproj_cam(x, y + 1, zd));
+                                        glm::vec3 n = glm::cross(tx, ty);
+                                        const float nl = glm::length(n);
+                                        if (nl <= 1e-7f) continue;
+                                        n /= nl;
+                                        if (n.z < 0.0f) n = -n;
+                                        const glm::vec3 to_cam = glm::normalize(-pc);
+                                        if (glm::dot(n, to_cam) < 0.22f) continue;
+
+                                        ref.depth[idx] = z;
+                                        ref.normal[idx] = n;
+                                        ref.score[idx] = ai_conf;
+                                        ref.ai_filled[idx] = 1;
+                                        ++filled_here;
+                                    }
+                                }
+
+                                if (filled_here > 0) {
+                                    ++ai_views_calibrated;
+                                    ai_pixels_filled_total += filled_here;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (progress && (vi + 1 == views.size() || ((vi + 1) % 4 == 0))) {
+                report_prog(progress,
+                            0.68f + 0.14f * (static_cast<float>(vi + 1) / static_cast<float>(views.size())),
+                            "IA Profundidad (Relleno Huecos)",
+                            std::to_string(vi + 1) + " / " + std::to_string(views.size()) +
+                            " vistas (" + std::to_string(ai_views_calibrated) + " calibradas)");
+            }
+        }
+
+        if (ai_views_attempted > 0) {
+            char abuf[256];
+            std::snprintf(abuf, sizeof(abuf),
+                          "Depth Anything V2 Small (IA): %zu/%zu vistas calibradas metricamente (%zu pixeles de huecos rellenados antes de fusion multivista)",
+                          ai_views_calibrated, ai_views_attempted, ai_pixels_filled_total);
+            res.logs.push_back(abuf);
+        }
     }
 
     // 4. Parallel Multi-View Geometric Consistency Filtering & Oriented Voxel Fusion
@@ -1493,6 +1882,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         float zncc_w_sum = 0.0f;
         int count = 0;
         int max_consistent = 0;
+        bool has_mvs = false; // true = contains crisp classical MVS hits (never polluted by AI depth fill!)
         SemanticClass sem_cls = SemanticClass::Static;
         std::string instance_id;
     };
@@ -1517,6 +1907,9 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
             const int p_stride = (std::max(ref.w, ref.h) >= 480 && patch_rad >= 2) ? 2 : 1;
             const int border = patch_rad * p_stride + 1;
             const int req_views = std::min(std::max(1, opts.min_consistent_views), static_cast<int>(check_views.size()));
+            const int req_ai_views = std::min(std::max(2, opts.min_consistent_views), static_cast<int>(check_views.size()));
+            const double ai_depth_tol = std::max(opts.depth_consistency_rel * 2.8, 0.085);
+            const double ai_reproj_tol = std::max(opts.reproj_consistency_px * 4.5, 7.5);
             const glm::dmat3 R_ref_T = glm::transpose(ref.ext.R);
             const std::uint32_t isl_idx = view_island_idx[vi];
 
@@ -1525,10 +1918,15 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                     const std::size_t idx = static_cast<std::size_t>(y) * ref.w + x;
                     if (!ref.valid_mask[idx]) continue;
 
+                    const bool is_ai = (!ref.ai_filled.empty() && ref.ai_filled[idx] != 0);
                     const SemanticClass cls = ref.sem_map[idx];
-                    const double min_sc = (cls == SemanticClass::Reflective) ? std::max(0.62, opts.min_zncc) : opts.min_zncc;
                     const float sc = ref.score[idx];
-                    if (sc < static_cast<float>(min_sc)) continue;
+                    if (!is_ai) {
+                        const double min_sc = (cls == SemanticClass::Reflective) ? std::max(0.62, opts.min_zncc) : opts.min_zncc;
+                        if (sc < static_cast<float>(min_sc)) continue;
+                    } else if (sc <= 0.1f) {
+                        continue;
+                    }
 
                     const float d = ref.depth[idx];
                     if (d < ref.d_min || d > ref.d_max) continue;
@@ -1540,11 +1938,15 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                     const glm::dvec3 Nw = glm::normalize(R_ref_T * glm::dvec3(ref.normal[idx]));
                     const glm::dvec3 to_cam = glm::normalize(ref.center - Xw);
                     const double view_dot = glm::dot(Nw, to_cam);
-                    if (view_dot <= 0.12) continue;
+                    if (view_dot <= (is_ai ? 0.22 : 0.12)) continue;
 
                     int consistent = 0;
                     glm::dvec3 Xw_acc = Xw;
                     glm::dvec3 Nw_acc = Nw;
+                    const double dep_tol = is_ai ? ai_depth_tol : opts.depth_consistency_rel;
+                    const double rep_tol = is_ai ? ai_reproj_tol : opts.reproj_consistency_px;
+                    const double min_ndot = is_ai ? 0.48 : 0.45;
+                    const glm::vec3& ref_col = ref.rgb[idx];
 
                     for (std::size_t si : check_views) {
                         const MvsView& sv = views[si];
@@ -1555,10 +1957,25 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                         const int sy = static_cast<int>(std::floor(ps.y));
                         if (sx < 2 || sx >= sv.w - 2 || sy < 2 || sy >= sv.h - 2) continue;
                         const std::size_t sidx = static_cast<std::size_t>(sy) * sv.w + sx;
-                        if (!sv.valid_mask[sidx] || sv.score[sidx] < static_cast<float>(opts.min_zncc * 0.82)) continue;
+                        if (!sv.valid_mask[sidx]) continue;
+
+                        const bool sv_is_ai = (!sv.ai_filled.empty() && sv.ai_filled[sidx] != 0);
+                        if (!is_ai) {
+                            // Classical MVS points stay strictly verified by classical MVS neighbors only!
+                            if (sv_is_ai || sv.score[sidx] < static_cast<float>(opts.min_zncc * 0.82)) continue;
+                        } else {
+                            if (sv.depth[sidx] <= 0.0f) continue;
+                            if (!sv_is_ai && sv.score[sidx] < static_cast<float>(opts.min_zncc * 0.82)) continue;
+                            // Photometric color check blocks occlusion leaks across foreground/background silhouettes!
+                            const glm::vec3& sc_col = sv.rgb[sidx];
+                            const float cdiff = std::abs(ref_col.r - sc_col.r) +
+                                                std::abs(ref_col.g - sc_col.g) +
+                                                std::abs(ref_col.b - sc_col.b);
+                            if (cdiff > 0.30f) continue;
+                        }
 
                         const glm::dvec3 Nw_s = glm::normalize(glm::transpose(sv.ext.R) * glm::dvec3(sv.normal[sidx]));
-                        if (glm::dot(Nw, Nw_s) < 0.45) continue;
+                        if (glm::dot(Nw, Nw_s) < min_ndot) continue;
 
                         // Plane-interpolate d_src onto exact continuous subpixel ps to remove integer-rounding error!
                         const double d_src0 = static_cast<double>(sv.depth[sidx]);
@@ -1572,18 +1989,18 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                             : d_src0;
 
                         const double d_exp = -Xs.z;
-                        if (std::abs(d_src - d_exp) > opts.depth_consistency_rel * d_exp) continue;
+                        if (std::abs(d_src - d_exp) > dep_tol * d_exp) continue;
 
                         const glm::dvec3 Xw_s = sv.ext.cam_to_world({d_src * snrm.x, d_src * snrm.y, -d_src});
                         const double back_err = reprojection_error_px(ref.ext, ref.K, Xw_s, px_ref);
-                        if (back_err <= opts.reproj_consistency_px) {
+                        if (back_err <= rep_tol) {
                             ++consistent;
                             Xw_acc += Xw_s;
                             Nw_acc += Nw_s;
                         }
                     }
 
-                    if (consistent < req_views) continue;
+                    if (consistent < (is_ai ? req_ai_views : req_views)) continue;
 
                     const double inv_obs = 1.0 / static_cast<double>(consistent + 1);
                     const glm::dvec3 X_fused = Xw_acc * inv_obs;
@@ -1604,8 +2021,15 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                     }
                     auto& acc = local_map[key];
 
+                    // Strict MVS priority: never dilute a classical MVS voxel with AI fill; classical MVS replaces prior AI fill!
+                    if (is_ai && acc.has_mvs) continue;
+                    if (!is_ai && !acc.has_mvs && acc.count > 0) {
+                        acc = VoxelAccum{};
+                    }
+
                     const float view_cos = static_cast<float>(std::clamp(view_dot, 0.20, 1.0));
                     float w = sc * (1.0f + 0.25f * static_cast<float>(consistent)) * ref.sharpness_weight * view_cos;
+                    if (is_ai) w *= 0.45f;
                     if (cls == SemanticClass::Reflective && acc.weight_sum > 1e-4f) {
                         const glm::vec3 cur_rgb = acc.col_sum / acc.weight_sum;
                         const float cur_lum = 0.299f * cur_rgb.r + 0.587f * cur_rgb.g + 0.114f * cur_rgb.b;
@@ -1619,6 +2043,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                     acc.zncc_w_sum += sc * w;
                     acc.count += 1;
                     acc.max_consistent = std::max(acc.max_consistent, consistent);
+                    if (!is_ai) acc.has_mvs = true;
                     if (acc.count == 1 || !ref.inst_palette[ref.inst_map[idx]].empty()) {
                         acc.sem_cls = cls;
                         if (ref.inst_map[idx] != 0) {
@@ -1660,16 +2085,22 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                 voxels.emplace(k, std::move(src_acc));
             } else {
                 auto& dst = it->second;
-                dst.pos_sum += src_acc.pos_sum;
-                dst.norm_sum += src_acc.norm_sum;
-                dst.col_sum += src_acc.col_sum;
-                dst.weight_sum += src_acc.weight_sum;
-                dst.zncc_w_sum += src_acc.zncc_w_sum;
-                dst.count += src_acc.count;
-                dst.max_consistent = std::max(dst.max_consistent, src_acc.max_consistent);
-                if (!src_acc.instance_id.empty()) {
-                    dst.instance_id = src_acc.instance_id;
-                    dst.sem_cls = SemanticClass::Identified;
+                if (dst.has_mvs && !src_acc.has_mvs) {
+                    // Classical MVS dominates AI hole-fill in the same voxel
+                } else if (!dst.has_mvs && src_acc.has_mvs) {
+                    dst = std::move(src_acc);
+                } else {
+                    dst.pos_sum += src_acc.pos_sum;
+                    dst.norm_sum += src_acc.norm_sum;
+                    dst.col_sum += src_acc.col_sum;
+                    dst.weight_sum += src_acc.weight_sum;
+                    dst.zncc_w_sum += src_acc.zncc_w_sum;
+                    dst.count += src_acc.count;
+                    dst.max_consistent = std::max(dst.max_consistent, src_acc.max_consistent);
+                    if (!src_acc.instance_id.empty()) {
+                        dst.instance_id = src_acc.instance_id;
+                        dst.sem_cls = SemanticClass::Identified;
+                    }
                 }
             }
         }
@@ -1686,6 +2117,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         float weight_sum = 0.0f;
         float zncc_w_sum = 0.0f;
         int count = 0;
+        bool has_mvs = true;
         std::uint32_t island_idx = 0;
         SemanticClass sem_cls = SemanticClass::Static;
         std::string instance_id;
@@ -1696,16 +2128,17 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
     fused.reserve(voxels.size());
     for (auto& [k, acc] : voxels) {
         if (acc.weight_sum <= 1e-6f) continue;
+        if (!acc.has_mvs && require_multi_hit_when_1view && acc.count < 2) continue;
         if (require_multi_hit_when_1view && acc.max_consistent < 2 && acc.count < 2) continue;
         fused.push_back({acc.pos_sum, acc.norm_sum, acc.col_sum, acc.weight_sum, acc.zncc_w_sum,
-                         acc.count, k.island_idx, acc.sem_cls, std::move(acc.instance_id)});
+                         acc.count, acc.has_mvs, k.island_idx, acc.sem_cls, std::move(acc.instance_id)});
     }
     if (fused.size() < 200) {
         fused.clear();
         for (auto& [k, acc] : voxels) {
             if (acc.weight_sum <= 1e-6f) continue;
             fused.push_back({acc.pos_sum, acc.norm_sum, acc.col_sum, acc.weight_sum, acc.zncc_w_sum,
-                             acc.count, k.island_idx, acc.sem_cls, acc.instance_id});
+                             acc.count, acc.has_mvs, k.island_idx, acc.sem_cls, acc.instance_id});
         }
     }
     voxels.clear();
@@ -1742,20 +2175,35 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
                 acc.weight_sum = fe.weight_sum;
                 acc.zncc_w_sum = fe.zncc_w_sum;
                 acc.count = fe.count;
+                acc.has_mvs = fe.has_mvs;
                 acc.sem_cls = fe.sem_cls;
                 acc.instance_id = std::move(fe.instance_id);
                 coarse.emplace(key, std::move(acc));
             } else {
                 auto& dst = it->second;
-                dst.pos_sum += fe.pos_sum;
-                dst.norm_sum += fe.norm_sum;
-                dst.col_sum += fe.col_sum;
-                dst.weight_sum += fe.weight_sum;
-                dst.zncc_w_sum += fe.zncc_w_sum;
-                dst.count += fe.count;
-                if (!fe.instance_id.empty()) {
+                if (dst.has_mvs && !fe.has_mvs) {
+                    // Classical MVS dominates AI hole-fill during coarsening
+                } else if (!dst.has_mvs && fe.has_mvs) {
+                    dst.pos_sum = fe.pos_sum;
+                    dst.norm_sum = fe.norm_sum;
+                    dst.col_sum = fe.col_sum;
+                    dst.weight_sum = fe.weight_sum;
+                    dst.zncc_w_sum = fe.zncc_w_sum;
+                    dst.count = fe.count;
+                    dst.has_mvs = true;
+                    dst.sem_cls = fe.sem_cls;
                     dst.instance_id = std::move(fe.instance_id);
-                    dst.sem_cls = SemanticClass::Identified;
+                } else {
+                    dst.pos_sum += fe.pos_sum;
+                    dst.norm_sum += fe.norm_sum;
+                    dst.col_sum += fe.col_sum;
+                    dst.weight_sum += fe.weight_sum;
+                    dst.zncc_w_sum += fe.zncc_w_sum;
+                    dst.count += fe.count;
+                    if (!fe.instance_id.empty()) {
+                        dst.instance_id = std::move(fe.instance_id);
+                        dst.sem_cls = SemanticClass::Identified;
+                    }
                 }
             }
         }
@@ -1763,7 +2211,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         fused.reserve(coarse.size());
         for (auto& [k, acc] : coarse) {
             fused.push_back({acc.pos_sum, acc.norm_sum, acc.col_sum, acc.weight_sum, acc.zncc_w_sum,
-                             acc.count, k.island_idx, acc.sem_cls, std::move(acc.instance_id)});
+                             acc.count, acc.has_mvs, k.island_idx, acc.sem_cls, std::move(acc.instance_id)});
         }
     }
 
@@ -1806,6 +2254,7 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
 
     std::vector<EnvironmentPoint> out_pts;
     out_pts.reserve(fused.size());
+    std::size_t ai_only_out_pts = 0;
     for (auto& fe : fused) {
         EnvironmentPoint ep;
         ep.position = fe.pos_sum / static_cast<double>(fe.weight_sum);
@@ -1816,7 +2265,12 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
         ep.semantic_class = fe.sem_cls;
         ep.instance_id = std::move(fe.instance_id);
         const float mean_zncc = std::clamp(fe.zncc_w_sum / fe.weight_sum, 0.0f, 1.0f);
-        ep.confidence = std::clamp(mean_zncc * (0.65f + 0.35f * std::min(1.0f, static_cast<float>(fe.count) / 4.0f)), 0.30f, 1.0f);
+        if (fe.has_mvs) {
+            ep.confidence = std::clamp(mean_zncc * (0.65f + 0.35f * std::min(1.0f, static_cast<float>(fe.count) / 4.0f)), 0.30f, 1.0f);
+        } else {
+            ++ai_only_out_pts;
+            ep.confidence = std::clamp(0.42f + 0.16f * std::min(1.0f, static_cast<float>(fe.count) / 5.0f), 0.38f, 0.60f);
+        }
         ep.source_group_id = group.id;
         ep.island_id = island_names[fe.island_idx];
         out_pts.push_back(std::move(ep));
@@ -1824,15 +2278,23 @@ MvsDenseResult run_patchmatch_mvs_core(const Project& /*project*/,
 
     res.dense_points = std::move(out_pts);
     res.views_processed = views.size();
+    res.ai_depth_views_calibrated = ai_views_calibrated;
+    res.ai_filled_points = ai_only_out_pts;
     res.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     res.success = !res.dense_points.empty();
     if (!res.success) {
         res.error = "MVS denso no pudo fusionar puntos consistentes. Verifica que las camaras SfM tengan solapamiento.";
     } else {
-        char buf[256];
-        std::snprintf(buf, sizeof(buf),
-                      "MVS denso completado: %zu puntos 3D orientados con color desde %zu vistas (voxel %.3fm, %.1fs)",
-                      res.dense_points.size(), res.views_processed, effective_voxel_size, res.elapsed_seconds);
+        char buf[320];
+        if (ai_only_out_pts > 0) {
+            std::snprintf(buf, sizeof(buf),
+                          "MVS denso completado: %zu puntos 3D (%zu relleno IA Depth Anything V2, %zu vistas calibradas) desde %zu vistas (voxel %.3fm, %.1fs)",
+                          res.dense_points.size(), ai_only_out_pts, ai_views_calibrated, res.views_processed, effective_voxel_size, res.elapsed_seconds);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "MVS denso completado: %zu puntos 3D orientados con color desde %zu vistas (voxel %.3fm, %.1fs)",
+                          res.dense_points.size(), res.views_processed, effective_voxel_size, res.elapsed_seconds);
+        }
         res.summary = buf;
         res.logs.push_back(res.summary);
     }

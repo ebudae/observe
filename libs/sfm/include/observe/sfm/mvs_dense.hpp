@@ -13,6 +13,14 @@
 
 namespace observe::sfm {
 
+// Optional monocular relative inverse-depth predictor callback (keeps observe_sfm pure C++20, zero ONNX dependency — Rule R-02).
+// Receives rectified working RGB float [0..1] (w * h glm::vec3), writes w * h relative inverse depth values (higher = closer).
+using MonoDepthCallback = std::function<bool(const std::string& photo_id,
+                                             const glm::vec3* rgb01,
+                                             int w,
+                                             int h,
+                                             std::vector<float>& out_rel_inv_depth)>;
+
 struct MvsDenseOptions {
     std::string target_island_id;     // Empty = reconstruct all visible islands; non-empty = single island
     int max_image_dim = 400;          // Working depth-map dimension (fast & clean: 30k-140k fused points)
@@ -26,6 +34,8 @@ struct MvsDenseOptions {
     double voxel_size = 0.0;              // 0.0 = auto-computed from median physical pixel footprint
     std::size_t max_output_points = 140000;
     bool enable_coarse_to_fine = true;    // 2-level pyramid (0.5x -> 1.0x) fills smooth/low-texture walls & tabletops (Observe 1.1)
+    bool enable_ai_depth_fill = true;     // Metric-calibrated monocular depth fills smooth/dark MVS holes (Observe 1.3)
+    MonoDepthCallback mono_depth_cb;      // Optional callback (e.g. Depth Anything V2 Small Apache-2.0); nullptr = pure classical MVS
     int max_threads = 0;              // 0 = auto (clamped 1..8)
 };
 
@@ -40,6 +50,8 @@ struct MvsDenseResult {
     // Oriented, semantic, full-RGB dense 3D point cloud (normals oriented toward observing cameras)
     std::vector<observe::core::EnvironmentPoint> dense_points;
     std::size_t views_processed = 0;
+    std::size_t ai_depth_views_calibrated = 0;
+    std::size_t ai_filled_points = 0;
     double elapsed_seconds = 0.0;
 };
 

@@ -497,6 +497,72 @@ void test_end_to_end_multiview_sfm_and_additive() {
     check(mvs_normals_ok, "All Dense MVS points have finite positions and unit outward normals");
     check(mvs_semantic_clean, "Dense MVS enforces Rule R-05 (0 points leaked from Dynamic/Sky classes)");
 
+    // ---- Observe 1.3: Metric-Calibrated Monocular AI Depth Hole-Filling & Rejection Gate ----
+    {
+        // 1. Valid affine inverse-depth oracle (unknown scale 4.2 + offset 1.7) fills smooth/background gaps
+        MvsDenseOptions ai_opts = mvs_opts;
+        ai_opts.enable_ai_depth_fill = true;
+        ai_opts.mono_depth_cb = [&](const std::string& pid, const glm::vec3* /*rgb01*/, int w, int h, std::vector<float>& out) -> bool {
+            std::size_t idx_pose = 0;
+            if (pid.rfind("photo-", 0) != 0) return false;
+            idx_pose = static_cast<std::size_t>(std::atoi(pid.c_str() + 6));
+            if (idx_pose >= gt_poses.size()) return false;
+            const CameraPose& pose = gt_poses[idx_pose];
+            const glm::dmat3 R_c2w = glm::mat3_cast(glm::normalize(pose.orientation));
+            const glm::dvec3 ro = pose.position;
+            IntrinsicsMatrix K_w = K_gt;
+            const double sx = static_cast<double>(w) / static_cast<double>(W);
+            const double sy = static_cast<double>(h) / static_cast<double>(H);
+            K_w.fx *= sx; K_w.fy *= sy; K_w.cx *= sx; K_w.cy *= sy;
+            out.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0.1f);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const glm::dvec2 n = K_w.pixel_to_norm({static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5});
+                    const glm::dvec3 dir_cam = glm::normalize(glm::dvec3(n.x, n.y, -1.0));
+                    const glm::dvec3 rd = R_c2w * dir_cam;
+                    double best_t = 1e9;
+                    for (const auto& box : scene) {
+                        double th = 0.0, bu = 0.0, bv = 0.0;
+                        int fid = 0;
+                        if (ray_intersect_aabb(ro, rd, box, th, fid, bu, bv) && th < best_t) best_t = th;
+                    }
+                    const double z_cam = (best_t < 1e8) ? (best_t * (-dir_cam.z)) : 8.0;
+                    out[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)] =
+                        static_cast<float>(4.2 / std::max(0.1, z_cam) + 1.7);
+                }
+            }
+            return true;
+        };
+        const MvsDenseResult ai_mvs = MvsDenseEngine::reconstruct_dense_from_rgba(proj, "grp-desk", views7, ai_opts);
+        std::cout << "    [Info Dense MVS + AI Depth] " << ai_mvs.summary << "\n";
+        check(ai_mvs.success && ai_mvs.ai_depth_views_calibrated >= 4 && ai_mvs.ai_filled_points > 0,
+              "Observe 1.3 calibrated AI depth filled holes across >= 4 views (cal=" +
+              std::to_string(ai_mvs.ai_depth_views_calibrated) + ", ai_pts=" +
+              std::to_string(ai_mvs.ai_filled_points) + ")");
+        check(ai_mvs.dense_points.size() >= mvs_res.dense_points.size(),
+              "Observe 1.3 AI hole-fill preserves/increases total dense coverage (" +
+              std::to_string(ai_mvs.dense_points.size()) + " >= " + std::to_string(mvs_res.dense_points.size()) + ")");
+
+        // 2. Garbage uncorrelated noise callback MUST be rejected by strict RANSAC + Huber IRLS gate
+        MvsDenseOptions bad_opts = mvs_opts;
+        bad_opts.enable_ai_depth_fill = true;
+        bad_opts.mono_depth_cb = [](const std::string& pid, const glm::vec3* /*rgb01*/, int w, int h, std::vector<float>& out) -> bool {
+            const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+            out.resize(n);
+            std::uint32_t seed = static_cast<std::uint32_t>(std::hash<std::string>{}(pid));
+            for (std::size_t i = 0; i < n; ++i) {
+                seed = hash_u32(seed ^ static_cast<std::uint32_t>(i));
+                out[i] = static_cast<float>(seed & 0xFFFFu) / 65535.0f;
+            }
+            return true;
+        };
+        const MvsDenseResult bad_mvs = MvsDenseEngine::reconstruct_dense_from_rgba(proj, "grp-desk", views7, bad_opts);
+        check(bad_mvs.success && bad_mvs.ai_depth_views_calibrated == 0 && bad_mvs.ai_filled_points == 0,
+              "Observe 1.3 calibration gate rejects noisy/uncalibrated monocular depth (cal=" +
+              std::to_string(bad_mvs.ai_depth_views_calibrated) + ", ai_pts=" +
+              std::to_string(bad_mvs.ai_filled_points) + ")");
+    }
+
     apply_mvs_dense_to_project(proj, "grp-desk", mvs_res);
 
     MeshReconstructOptions mesh_opts;

@@ -179,6 +179,7 @@ struct AppState {
     // Mesh, MVS & UV Texture quality controls (Inspector -> Modelos)
     int mvs_quality_preset = 1; // 0 = Rápido (400px/140k), 1 = Alto (540px/240k), 2 = Ultra (720px/350k)
     bool mvs_coarse_to_fine = true;
+    bool mvs_enable_ai_depth_fill = true; // Depth Anything V2 Small (Apache-2.0) metric-calibrated hole-filling (Observe 1.3)
     int mesh_grid_resolution = 176;
     int mesh_taubin_iterations = 8;
     int mesh_max_hole_edges = 48;
@@ -1232,6 +1233,7 @@ bool action_start_dense_mvs(AppState& state) {
 
     observe::sfm::MvsDenseOptions opts;
     opts.enable_coarse_to_fine = state.mvs_coarse_to_fine;
+    opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
     if (state.mvs_quality_preset == 0) {
         opts.max_image_dim = 400;
         opts.max_output_points = 140000;
@@ -1677,6 +1679,8 @@ int main(int argc, char* argv[]) {
             if (i + 1 < argc) run_folder_out = path_from_utf8(argv[++i]);
         } else if (arg == "--quality") {
             if (i + 1 < argc) run_folder_quality = argv[++i];
+        } else if (arg == "--no-ai-depth") {
+            state.mvs_enable_ai_depth_fill = false;
         } else if (arg == "--test-ai") {
             if (i + 1 < argc) test_ai_image_path = path_from_utf8(argv[++i]);
         }
@@ -1734,8 +1738,34 @@ int main(int argc, char* argv[]) {
                   << " time_ms=" << sam2.elapsed_ms
                   << " mask_px=" << sam2.pixel_indices.size()
                   << " iou=" << sam2.iou_score << "\n";
+
+        const AiDepthResult dres = AiVisionEngine::instance().estimate_depth_rgba(
+            rgba.data(), mw, mh, mw, mh);
+        double top_sum = 0.0, bot_sum = 0.0;
+        std::size_t top_n = 0, bot_n = 0;
+        if (dres.ok && dres.rel_inv_depth.size() == static_cast<std::size_t>(mw) * static_cast<std::size_t>(mh)) {
+            for (int y = 0; y < mh / 4; ++y) {
+                for (int x = 0; x < mw; ++x) {
+                    top_sum += dres.rel_inv_depth[static_cast<std::size_t>(y) * static_cast<std::size_t>(mw) + static_cast<std::size_t>(x)];
+                    ++top_n;
+                }
+            }
+            for (int y = (mh * 3) / 4; y < mh; ++y) {
+                for (int x = 0; x < mw; ++x) {
+                    bot_sum += dres.rel_inv_depth[static_cast<std::size_t>(y) * static_cast<std::size_t>(mw) + static_cast<std::size_t>(x)];
+                    ++bot_n;
+                }
+            }
+        }
+        std::cout << "[AI-Test DepthAnythingV2-Small] ok=" << (dres.ok ? "true" : "false")
+                  << " backend=" << dres.backend_name
+                  << " time_ms=" << dres.elapsed_ms
+                  << " range=[" << dres.min_val << ", " << dres.max_val << "]"
+                  << " top_mean=" << (top_n ? top_sum / static_cast<double>(top_n) : 0.0)
+                  << " bot_mean=" << (bot_n ? bot_sum / static_cast<double>(bot_n) : 0.0)
+                  << (dres.error.empty() ? "" : (" err=" + dres.error)) << "\n";
         shutdown_logging();
-        return (sres.ok && sam1.ok && sam2.ok) ? 0 : 1;
+        return (sres.ok && sam1.ok && sam2.ok && dres.ok) ? 0 : 1;
     }
 
     if (!run_video_path.empty()) {
@@ -1808,6 +1838,27 @@ int main(int argc, char* argv[]) {
         observe::sfm::apply_sfm_result_to_project(state.project, "grp-01", sfm_res, false);
 
         observe::sfm::MvsDenseOptions mvs_opts;
+        mvs_opts.enable_ai_depth_fill = state.mvs_enable_ai_depth_fill;
+        if (mvs_opts.enable_ai_depth_fill) {
+            const AiVisionStatus ai_st = AiVisionEngine::instance().status();
+            if (ai_st.onnx_compiled && ai_st.depth_model_present) {
+                static_assert(sizeof(glm::vec3) == 3u * sizeof(float), "glm::vec3 must be 3 packed floats");
+                mvs_opts.mono_depth_cb = [](const std::string& /*photo_id*/,
+                                            const glm::vec3* rgb01,
+                                            int w,
+                                            int h,
+                                            std::vector<float>& out_rel_inv_depth) -> bool {
+                    if (!rgb01 || w <= 2 || h <= 2) return false;
+                    AiDepthResult dres = AiVisionEngine::instance().estimate_depth_rgb_f32(
+                        reinterpret_cast<const float*>(rgb01), w, h, w, h);
+                    if (!dres.ok || dres.rel_inv_depth.size() != static_cast<std::size_t>(w) * static_cast<std::size_t>(h)) {
+                        return false;
+                    }
+                    out_rel_inv_depth = std::move(dres.rel_inv_depth);
+                    return true;
+                };
+            }
+        }
         if (run_folder_quality == "fast") {
             mvs_opts.max_image_dim = 400; mvs_opts.max_output_points = 140000; mvs_opts.iterations = 3;
         } else if (run_folder_quality == "ultra") {
@@ -2049,7 +2100,7 @@ int main(int argc, char* argv[]) {
     int win_w = 1480;
     int win_h = 900;
     SDL_Window* window = SDL_CreateWindow(
-        "Observe 1.2 — Fotogrametría Studio (IA ADE20K + MobileSAM + Tie Points + MVS + GLB + Vídeo)",
+        "Observe 1.3 — Fotogrametría Studio (Depth V2 + ADE20K + MobileSAM + Bit-Tensor + MVS + Vídeo)",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         win_w,
@@ -4009,12 +4060,12 @@ int main(int argc, char* argv[]) {
                     const AiVisionStatus ai_st = AiVisionEngine::instance().status();
 
                     if (begin_studio_card(state.theme, "##ai_seg_card", "Pre-Segmentación Automática (IA)")) {
-                        if (ai_st.onnx_compiled && ai_st.scene_model_present && ai_st.sam_models_present) {
-                            ImGui::TextColored(tc_cap.success, "IA lista: ADE20K + MobileSAM (%s)", ai_st.active_provider.c_str());
+                        if (ai_st.onnx_compiled && ai_st.scene_model_present && ai_st.sam_models_present && ai_st.depth_model_present) {
+                            ImGui::TextColored(tc_cap.success, "IA lista: ADE20K + MobileSAM + Depth V2 (%s)", ai_st.active_provider.c_str());
                         } else if (ai_st.onnx_compiled) {
-                            ImGui::TextColored(tc_cap.warning, "Modelos IA sin descargar (usando heurística)");
+                            ImGui::TextColored(tc_cap.warning, "Faltan modelos IA por descargar");
                             ImGui::BeginDisabled(busy_cap);
-                            if (studio_accent_button(tc_cap, "Descargar Modelos IA (MIT/Apache, 270 MB)", ImVec2(-1.0f, 0.0f))) {
+                            if (studio_accent_button(tc_cap, "Descargar Modelos IA faltantes (MIT/Apache)", ImVec2(-1.0f, 0.0f))) {
                                 action_start_ai_model_download(state);
                             }
                             ImGui::EndDisabled();
@@ -4603,6 +4654,23 @@ int main(int argc, char* argv[]) {
                         };
                         ImGui::Combo("Calidad MVS", &state.mvs_quality_preset, mvs_presets, 3);
                         ImGui::Checkbox("MVS Piramidal 0.5x->1.0x (superficies lisas)", &state.mvs_coarse_to_fine);
+                        ImGui::Checkbox("Relleno IA huecos (Depth Anything V2 Small)", &state.mvs_enable_ai_depth_fill);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Calibra Depth Anything V2 Small (Apache-2.0) con anclas SfM/MVS por vista\npara cerrar paredes lisas, mesas y zonas oscuras sin alterar el MVS clásico.");
+                        }
+                        if (state.mvs_enable_ai_depth_fill) {
+                            const AiVisionStatus dst = AiVisionEngine::instance().status();
+                            if (dst.onnx_compiled && dst.depth_model_present) {
+                                ImGui::SameLine();
+                                ImGui::TextColored(tc.success, "[ONNX]");
+                            } else if (dst.onnx_compiled) {
+                                ImGui::BeginDisabled(busy_mod);
+                                if (ImGui::SmallButton("Descargar Depth V2 (95 MB, Apache-2.0)")) {
+                                    action_start_ai_model_download(state);
+                                }
+                                ImGui::EndDisabled();
+                            }
+                        }
                         ImGui::SliderInt("Resolución TSDF", &state.mesh_grid_resolution, 96, 384, "%d vox");
                         ImGui::SliderInt("Suavizado Taubin", &state.mesh_taubin_iterations, 0, 16);
                         ImGui::SliderInt("Cierre huecos", &state.mesh_max_hole_edges, 0, 80, "%d aristas");
